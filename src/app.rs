@@ -742,6 +742,17 @@ impl CadApp {
             self.status = "Borrar (B) activo.".into();
             return;
         }
+        if ctx.input(|i| i.key_pressed(Key::D)) && self.mouse_over_canvas {
+            if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
+                self.doc.push_undo();
+                self.doc.segments.retain(|s| s.id != id);
+                self.selected.remove(&id);
+                self.last_f_seg = None;
+                self.doc.mark_changed();
+                self.status = "Tecla D: trazado completo eliminado.".into();
+            }
+            return;
+        }
         if ctx.input(|i| i.key_pressed(Key::T)) && self.mouse_over_canvas {
             self.set_tool(Tool::SmartTrim);
             if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
@@ -2873,7 +2884,7 @@ impl eframe::App for CadApp {
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro · Rueda: ± copias · Ctrl: cada 5° · Shift: cada 1° · 2º clic o Enter.",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
-                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor (o el vector entero si no tiene cruces).",
+                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: borra todo el trazado completo de principio a fin.",
                         Tool::Extend => "F: prolonga el extremo más cercano hasta colisionar · F×2: recorta los extremos salientes que atraviesan otros trazos.",
                         _ => &self.status,
                     };
