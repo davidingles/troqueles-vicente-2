@@ -29,6 +29,7 @@ pub enum ViewMode {
 pub enum Tool {
     Select,
     Move,
+    Stretch,
     Dimension,
     Line,
     Pen,
@@ -50,6 +51,7 @@ pub enum Tool {
     Scale,
     Erase,
     ErasePartial,
+    Zoom,
 }
 
 impl Tool {
@@ -57,6 +59,7 @@ impl Tool {
         match self {
             Tool::Select => "Seleccionar",
             Tool::Move => "Mover",
+            Tool::Stretch => "Desplazar",
             Tool::Dimension => "Acotar",
             Tool::Line => "Línea",
             Tool::Pen => "Pluma",
@@ -78,6 +81,7 @@ impl Tool {
             Tool::Scale => "Escalar",
             Tool::Erase => "Borrar",
             Tool::ErasePartial => "Borrado parcial",
+            Tool::Zoom => "Zoom",
         }
     }
 
@@ -85,6 +89,7 @@ impl Tool {
         match self {
             Tool::Select => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Move => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            Tool::Stretch => Color32::from_rgb(0x14, 0xb8, 0xa6),
             Tool::Dimension => Color32::from_rgb(0x60, 0xa5, 0xfa),
             Tool::Line => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Pen => Color32::from_rgb(0xc0, 0x84, 0xfc),
@@ -106,6 +111,7 @@ impl Tool {
             Tool::Scale => Color32::from_rgb(0xa3, 0xe6, 0x35),
             Tool::Erase => Color32::from_rgb(0xf8, 0x71, 0x71),
             Tool::ErasePartial => Color32::from_rgb(0xfb, 0x71, 0x85),
+            Tool::Zoom => Color32::from_rgb(0x60, 0xa5, 0xfa),
         }
     }
 }
@@ -139,6 +145,11 @@ pub enum Draft {
         fixed_pt: Vec2,
     },
     Marquee { start: Vec2, current: Vec2 },
+    StretchReady {
+        box_min: Vec2,
+        box_max: Vec2,
+        targets: Vec<geometry::StretchTarget>,
+    },
 }
 
 const PALETTE: [([u8; 3], &str); 6] = [
@@ -162,6 +173,9 @@ pub struct CadApp {
     pub active_kind: StrokeKind,
     pub active_rgb: [u8; 3],
     pub show_grid: bool,
+    pub ortho_mode: bool,
+    pub stretch_xy_input: String,
+    pub stretch_focus_input: bool,
     pub status: String,
 
     // Tool parameters (all wheel-adjustable!)
@@ -254,6 +268,9 @@ impl Default for CadApp {
             active_kind: StrokeKind::Cut,
             active_rgb: StrokeKind::Cut.default_rgb(),
             show_grid: false,
+            ortho_mode: false,
+            stretch_xy_input: String::new(),
+            stretch_focus_input: false,
             status: "Troqueles Vicente 2.0 (Rust + wgpu nativo) listo para dibujar.".into(),
             corner_val_mm: 5.0,
             parallel_dist_mm: 20.0,
@@ -293,7 +310,7 @@ impl Default for CadApp {
             preferred_base_pt: None,
             picking_base: false,
             show_faces: true,
-            dims_mode: DimsMode::Principales,
+            dims_mode: DimsMode::Hidden,
             dims_font_size: 11.5,
             show_area_names: true,
             area_name_size: 12.0,
@@ -351,6 +368,8 @@ impl CadApp {
         self.tool = next;
         self.draft = None;
         self.typed_buf.clear();
+        self.stretch_xy_input.clear();
+        self.stretch_focus_input = false;
     }
 
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
@@ -563,6 +582,8 @@ impl CadApp {
             self.selected.clear();
             self.last_anchor = None;
             self.typed_buf.clear();
+            self.stretch_xy_input.clear();
+            self.stretch_focus_input = false;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
             return;
@@ -670,6 +691,21 @@ impl CadApp {
         }
 
         // Single-key CAD shortcuts
+        // Shift + M: Desplazar (Stretch)
+        if shift && ctx.input(|i| i.key_pressed(Key::M)) {
+            self.set_tool(Tool::Stretch);
+            self.status = "Desplazar (Shift+M): arrastra un rectángulo para envolver los trazos/extremos a desplazar.".into();
+            return;
+        }
+        // Q: Encuadrar todo el lienzo en el viewport
+        if ctx.input(|i| i.key_pressed(Key::Q)) {
+            self.pending_fit = true;
+            if self.view_mode != ViewMode::Mode2D {
+                self.cam_3d.auto_fitted = false;
+            }
+            self.status = "Vista encuadrada al contenido (Q).".into();
+            return;
+        }
         if ctx.input(|i| i.key_pressed(Key::G)) {
             if self.tool == Tool::Move && matches!(self.draft, Some(Draft::Move { .. })) {
                 self.cycle_move_mode();
@@ -769,7 +805,12 @@ impl CadApp {
                 }
             }
             Some(Draft::LineStart(start)) if self.line_use_len => {
-                let dir = self.last_world_mouse.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                let target = if self.ortho_mode {
+                    geometry::snap_ortho_45(start, self.last_world_mouse)
+                } else {
+                    self.last_world_mouse
+                };
+                let dir = target.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
                 let end = start.add(dir.scale(self.line_len_mm));
                 self.doc.push_undo();
                 self.doc.add_segment(start, end, self.active_kind, self.current_stroke_color(), None);
@@ -804,21 +845,36 @@ impl CadApp {
         self.typed_buf.clear();
         match self.tool {
             Tool::Select => {
-                let hit = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol)
-                    .or_else(|| self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5));
+                let hit = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY);
                 if let Some(id) = hit {
                     if ctrl {
                         if !self.selected.remove(&id) {
                             self.selected.insert(id);
                             self.last_anchor = Some(id);
+                            self.status = format!("Trazo añadido ({} seleccionado(s)).", self.selected.len());
+                        } else {
+                            self.status = format!("Trazo deseleccionado ({} seleccionado(s)).", self.selected.len());
                         }
-                        self.status = format!("{} trazo(s) seleccionado(s).", self.selected.len());
                     } else if shift {
-                        let start = self.last_anchor.unwrap_or(id);
-                        let chain = geometry::select_shortest_connected_path(&self.doc, start, id, 0.5);
-                        self.selected = chain.into_iter().collect();
-                        self.last_anchor = Some(id);
-                        self.status = format!("{} trazo(s) unidos seleccionados (Shift+clic).", self.selected.len());
+                        let added = geometry::select_progressive_connected(
+                            &self.doc,
+                            &self.selected,
+                            id,
+                            world_raw,
+                            0.5,
+                        );
+                        if added.is_empty() {
+                            self.status = format!(
+                                "Todos los trazos unidos ya están seleccionados ({}). Usa Ctrl+clic para trazos no unidos.",
+                                self.selected.len()
+                            );
+                        } else {
+                            if let Some(&last) = added.last() {
+                                self.last_anchor = Some(last);
+                            }
+                            self.selected.extend(added);
+                            self.status = format!("{} trazo(s) unidos seleccionados (Shift+clic).", self.selected.len());
+                        }
                     } else if self.selected.len() == 1 && self.selected.contains(&id) {
                         self.selected.clear();
                         self.last_anchor = None;
@@ -843,19 +899,14 @@ impl CadApp {
                 } else {
                     self.selected.clear();
                     self.last_anchor = None;
-                    self.status = "Selección limpiada.".into();
+                    self.status = "No hay trazos en el lienzo.".into();
                 }
             }
             Tool::Line => {
                 if let Some(Draft::LineStart(start)) = self.draft {
                     let mut end = world_snap;
-                    if shift {
-                        let d = end.sub(start);
-                        if d.x.abs() >= d.y.abs() {
-                            end.y = start.y;
-                        } else {
-                            end.x = start.x;
-                        }
+                    if self.ortho_mode || shift {
+                        end = geometry::snap_ortho_45(start, end);
                     }
                     if self.line_use_len {
                         let dir = end.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
@@ -869,7 +920,7 @@ impl CadApp {
                     }
                 } else {
                     self.draft = Some(Draft::LineStart(world_snap));
-                    self.status = "Inicio de línea fijado. Haz clic en el extremo final (Shift: ortogonal).".into();
+                    self.status = "Inicio de línea fijado. Haz clic en el extremo final (Shift u Ortogonal: 0°/45°/90°).".into();
                 }
             }
             Tool::Rect => {
@@ -982,7 +1033,12 @@ impl CadApp {
             }
             Tool::Pen => {
                 if let Some(Draft::PenNodes(mut nodes)) = self.draft.take() {
-                    nodes.push(world_snap);
+                    let pt = if (self.ortho_mode || shift) && !nodes.is_empty() {
+                        geometry::snap_ortho_45(*nodes.last().unwrap(), world_snap)
+                    } else {
+                        world_snap
+                    };
+                    nodes.push(pt);
                     self.draft = Some(Draft::PenNodes(nodes));
                     self.status = "Vértice añadido. Siguiente clic o Enter para finalizar.".into();
                 } else {
@@ -1106,10 +1162,11 @@ impl CadApp {
                     self.doc.push_undo();
                     match mode {
                         MoveMode::Whole => {
-                            let mut d = world_snap.sub(origin);
-                            if shift {
-                                if d.x.abs() >= d.y.abs() { d.y = 0.0; } else { d.x = 0.0; }
+                            let mut target = world_snap;
+                            if self.ortho_mode || shift {
+                                target = geometry::snap_ortho_45(origin, target);
                             }
+                            let d = target.sub(origin);
                             let n = geometry::move_segments(&mut self.doc, &ids, d.x, d.y, self.move_copy);
                             self.draft = None;
                             self.selected.clear();
@@ -1118,9 +1175,8 @@ impl CadApp {
                         MoveMode::Endpoint => {
                             if let Some(sid) = single_id {
                                 let mut target = world_snap;
-                                if shift {
-                                    let d = target.sub(fixed_pt);
-                                    if d.x.abs() >= d.y.abs() { target.y = fixed_pt.y; } else { target.x = fixed_pt.x; }
+                                if self.ortho_mode || shift {
+                                    target = geometry::snap_ortho_45(fixed_pt, target);
                                 }
                                 match geometry::move_segment_endpoint(&mut self.doc, sid, move_p1, target) {
                                     Ok(_) => {
@@ -1254,7 +1310,7 @@ impl CadApp {
                     Err(e) => { self.doc.undo(); self.status = e; }
                 }
             }
-            Tool::Group | Tool::ErasePartial => {}
+            Tool::Group | Tool::ErasePartial | Tool::Stretch | Tool::Zoom => {}
         }
     }
 
@@ -1319,9 +1375,8 @@ impl CadApp {
         match draft {
             Draft::LineStart(start) => {
                 let mut end = world_cur;
-                if shift {
-                    let d = end.sub(*start);
-                    if d.x.abs() >= d.y.abs() { end.y = start.y; } else { end.x = start.x; }
+                if self.ortho_mode || shift {
+                    end = geometry::snap_ortho_45(*start, end);
                 }
                 if self.line_use_len {
                     let dir = end.sub(*start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
@@ -1373,7 +1428,12 @@ impl CadApp {
                     );
                 }
                 if let Some(&last) = nodes.last() {
-                    draw_dashed_line(&p, self.cam.world_to_screen(canvas_rect, last), self.cam.world_to_screen(canvas_rect, world_cur), Stroke::new(1.5, active_col), 5.0, 4.0);
+                    let cur = if self.ortho_mode || shift {
+                        geometry::snap_ortho_45(last, world_cur)
+                    } else {
+                        world_cur
+                    };
+                    draw_dashed_line(&p, self.cam.world_to_screen(canvas_rect, last), self.cam.world_to_screen(canvas_rect, cur), Stroke::new(1.5, active_col), 5.0, 4.0);
                 }
             }
             Draft::FirstSeg { id, click } if self.tool == Tool::Intersect => {
@@ -1434,10 +1494,11 @@ impl CadApp {
                 ..
             } => match mode {
                 MoveMode::Whole => {
-                    let mut d = world_cur.sub(*origin);
-                    if shift {
-                        if d.x.abs() >= d.y.abs() { d.y = 0.0; } else { d.x = 0.0; }
+                    let mut target = world_cur;
+                    if self.ortho_mode || shift {
+                        target = geometry::snap_ortho_45(*origin, target);
                     }
+                    let d = target.sub(*origin);
                     let id_set: HashSet<u64> = ids.iter().copied().collect();
                     let col = if self.move_copy { cyan } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
                     for s in &self.doc.segments {
@@ -1452,9 +1513,8 @@ impl CadApp {
                 }
                 MoveMode::Endpoint => {
                     let mut target = world_cur;
-                    if shift {
-                        let d = target.sub(*fixed_pt);
-                        if d.x.abs() >= d.y.abs() { target.y = fixed_pt.y; } else { target.x = fixed_pt.x; }
+                    if self.ortho_mode || shift {
+                        target = geometry::snap_ortho_45(*fixed_pt, target);
                     }
                     let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
                     let n = self.cam.world_to_screen(canvas_rect, target);
@@ -1485,19 +1545,60 @@ impl CadApp {
                 let a = self.cam.world_to_screen(canvas_rect, *start);
                 let b = self.cam.world_to_screen(canvas_rect, *current);
                 let r = Rect::from_two_pos(a, b);
-                let is_erase = matches!(self.tool, Tool::Erase | Tool::ErasePartial);
-                let fill = if is_erase {
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 42)
-                } else {
-                    Color32::from_rgba_unmultiplied(0, 192, 135, 38)
-                };
-                let stroke = if is_erase {
-                    Color32::from_rgb(239, 68, 68)
-                } else {
-                    Color32::from_rgb(0, 192, 135)
+                let (fill, stroke) = match self.tool {
+                    Tool::Erase | Tool::ErasePartial => (
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 42),
+                        Color32::from_rgb(239, 68, 68),
+                    ),
+                    Tool::Stretch => (
+                        Color32::from_rgba_unmultiplied(20, 184, 166, 42),
+                        Color32::from_rgb(20, 184, 166),
+                    ),
+                    Tool::Zoom => (
+                        Color32::from_rgba_unmultiplied(96, 165, 250, 38),
+                        Color32::from_rgb(96, 165, 250),
+                    ),
+                    _ => (
+                        Color32::from_rgba_unmultiplied(0, 192, 135, 38),
+                        Color32::from_rgb(0, 192, 135),
+                    ),
                 };
                 p.rect_filled(r, 0.0, fill);
                 p.rect_stroke(r, 0.0, Stroke::new(1.5, stroke), egui::StrokeKind::Middle);
+            }
+            Draft::StretchReady { box_min, box_max, targets } => {
+                let a = self.cam.world_to_screen(canvas_rect, *box_min);
+                let b = self.cam.world_to_screen(canvas_rect, *box_max);
+                let r = Rect::from_two_pos(a, b);
+                let teal = Color32::from_rgb(0x14, 0xb8, 0xa6);
+                p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(20, 184, 166, 26));
+                p.rect_stroke(r, 0.0, Stroke::new(1.6_f32, teal), egui::StrokeKind::Middle);
+
+                let delta = geometry::parse_xy_pair(&self.stretch_xy_input).map(|(dx, dy)| Vec2::new(dx, dy));
+                for t in targets {
+                    if let Some(idx) = self.doc.find_segment_index(t.seg_id) {
+                        let s = &self.doc.segments[idx];
+                        let sp1 = self.cam.world_to_screen(canvas_rect, s.p1);
+                        let sp2 = self.cam.world_to_screen(canvas_rect, s.p2);
+                        if t.move_p1 {
+                            p.circle_filled(sp1, 4.5, teal);
+                        } else {
+                            p.circle_stroke(sp1, 3.5, Stroke::new(1.3_f32, Color32::WHITE));
+                        }
+                        if t.move_p2 {
+                            p.circle_filled(sp2, 4.5, teal);
+                        } else {
+                            p.circle_stroke(sp2, 3.5, Stroke::new(1.3_f32, Color32::WHITE));
+                        }
+                        if let Some(d) = delta {
+                            let np1 = if t.move_p1 { s.p1.add(d) } else { s.p1 };
+                            let np2 = if t.move_p2 { s.p2.add(d) } else { s.p2 };
+                            let sa = self.cam.world_to_screen(canvas_rect, np1);
+                            let sb = self.cam.world_to_screen(canvas_rect, np2);
+                            draw_dashed_line(&p, sa, sb, Stroke::new(2.0_f32, yellow), 6.0, 4.0);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1573,7 +1674,35 @@ impl SpatialIndex {
 
 impl CadApp {
     fn fit_camera_to_doc(&mut self, canvas_rect: Rect) {
-        let Some((min, max)) = self.planar.bbox else {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut include = |p: Vec2| {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        };
+        for s in &self.doc.segments {
+            include(s.p1);
+            include(s.p2);
+        }
+        for bp in &self.doc.bezier_paths {
+            for n in &bp.nodes {
+                include(n.anchor);
+            }
+        }
+        for d in &self.doc.dimensions {
+            include(d.p1);
+            include(d.p2);
+        }
+        let bbox = if min_x.is_finite() {
+            Some((Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)))
+        } else {
+            self.planar.bbox
+        };
+        let Some((min, max)) = bbox else {
             self.cam = Camera2D::default();
             return;
         };
@@ -1584,6 +1713,23 @@ impl CadApp {
         let zoom = (avail_w / w_mm).min(avail_h / h_mm).clamp(0.05, 80.0);
         self.cam.center = Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
         self.cam.zoom = zoom;
+    }
+
+    fn apply_stretch_from_input(&mut self) {
+        let Some((dx, dy)) = geometry::parse_xy_pair(&self.stretch_xy_input) else {
+            self.status = "Introduce dos medidas X Y separadas por espacio (ej: 15 -20).".into();
+            return;
+        };
+        let Some(Draft::StretchReady { targets, .. }) = self.draft.clone() else {
+            return;
+        };
+        self.doc.push_undo();
+        let moved = geometry::apply_stretch(&mut self.doc, &targets, dx, dy);
+        self.draft = None;
+        self.selected.clear();
+        self.stretch_xy_input.clear();
+        self.stretch_focus_input = false;
+        self.status = format!("Desplazar aplicado sobre {moved} trazo(s): ΔX {dx:+.1} mm, ΔY {dy:+.1} mm.");
     }
 
     fn rotate_dieline_90(&mut self) {
@@ -2280,7 +2426,9 @@ impl eframe::App for CadApp {
         }
 
         // Recompute planar faces / hinges / auto-dims ONLY when geometry revision changes (0 ms idle!)
-        self.planar.ensure_updated(&self.doc, self.preferred_base_pt);
+        // In drawing mode, do NOT auto-assign BASE / Apoyo when closing a contour.
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
         if self.view_mode != ViewMode::Mode2D {
             self.ensure_mesh_3d();
         }
@@ -2315,6 +2463,7 @@ impl eframe::App for CadApp {
                         self.doc = Document::new();
                         self.selected.clear();
                         self.draft = None;
+                        self.preferred_base_pt = None;
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
                     }
@@ -2361,6 +2510,18 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    ui.separator();
+                    let ortho_col = if self.ortho_mode {
+                        Color32::from_rgb(0x38, 0xbd, 0xf8)
+                    } else {
+                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                    };
+                    ui.checkbox(
+                        &mut self.ortho_mode,
+                        RichText::new("Ortogonal").size(12.0).strong().color(ortho_col),
+                    )
+                    .on_hover_text("Fuerza líneas ortogonales y a 45° sin necesidad de pulsar Shift");
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -2380,12 +2541,13 @@ impl eframe::App for CadApp {
 
                 ui.add_space(4.0);
                 let row1 = [
-                    Tool::Select, Tool::Move, Tool::Dimension, Tool::Line, Tool::Pen, Tool::Rect,
-                    Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Guide, Tool::Parallel, Tool::Mirror,
+                    Tool::Select, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line, Tool::Pen,
+                    Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Guide, Tool::Parallel,
+                    Tool::Mirror,
                 ];
                 let row2 = [
                     Tool::Array, Tool::Group, Tool::SmartTrim, Tool::Intersect, Tool::Extend, Tool::Trim,
-                    Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase, Tool::ErasePartial,
+                    Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase, Tool::ErasePartial, Tool::Zoom,
                 ];
 
                 ui.horizontal(|ui| {
@@ -2400,7 +2562,7 @@ impl eframe::App for CadApp {
                                 for &t in row {
                                     let is_active = self.tool == t;
                                     let accent = t.accent();
-                                    let w = if t == Tool::ErasePartial { 116.0 } else { 98.0 };
+                                    let w = if t == Tool::ErasePartial { 112.0 } else { 92.0 };
                                     let (rect, resp) = ui.allocate_exact_size(
                                         EguiVec2::new(w, 26.0),
                                         egui::Sense::click(),
@@ -2503,13 +2665,20 @@ impl eframe::App for CadApp {
             });
 
         // ====================================================================
-        // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR
+        // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR (Expanded)
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_bar")
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12, 0x1a, 0x26)).inner_margin(egui::Margin::symmetric(12, 8)))
+            .min_height(56.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x12, 0x1a, 0x26))
+                    .stroke(Stroke::new(1.5_f32, Color32::from_rgb(0x28, 0x35, 0x48)))
+                    .inner_margin(egui::Margin::symmetric(16, 13)),
+            )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = EguiVec2::new(10.0, 6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(self.tool.label()).strong().size(13.5).color(self.tool.accent()));
+                    ui.label(RichText::new(self.tool.label()).strong().size(15.5).color(self.tool.accent()));
                     ui.separator();
 
                     match self.tool {
@@ -2570,6 +2739,78 @@ impl eframe::App for CadApp {
                         Tool::Move => {
                             ui.checkbox(&mut self.move_copy, "Copiar");
                         }
+                        Tool::Stretch => {
+                            let ready_count = match &self.draft {
+                                Some(Draft::StretchReady { targets, .. }) => Some(targets.len()),
+                                _ => None,
+                            };
+                            if let Some(n) = ready_count {
+                                ui.label(
+                                    RichText::new(format!("({n} trazo(s))  X Y (mm):"))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(0x5e, 0xea, 0xd4)),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.stretch_xy_input)
+                                        .desired_width(150.0)
+                                        .font(FontId::proportional(14.5))
+                                        .hint_text("ej: 10 -25"),
+                                );
+                                if self.stretch_focus_input {
+                                    te.request_focus();
+                                    self.stretch_focus_input = false;
+                                }
+                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                let apply_btn = egui::Button::new(
+                                    RichText::new("Aplicar").size(13.5).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x0d, 0x94, 0x88));
+                                if enter_pressed || ui.add(apply_btn).clicked() {
+                                    self.apply_stretch_from_input();
+                                }
+                                if esc_pressed || ui.button(RichText::new("Cancelar").size(13.5)).clicked() {
+                                    self.draft = None;
+                                    self.selected.clear();
+                                    self.stretch_xy_input.clear();
+                                    self.stretch_focus_input = false;
+                                    self.status = "Desplazar cancelado. Arrastra un nuevo rectángulo.".into();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Arrastra un rectángulo para seleccionar los extremos a desplazar")
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(0x5e, 0xea, 0xd4)),
+                                );
+                            }
+                        }
+                        Tool::Zoom => {
+                            if ui.button(RichText::new("Acercar (+)").size(13.5)).clicked() {
+                                self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 80.0);
+                            }
+                            if ui.button(RichText::new("Alejar (-)").size(13.5)).clicked() {
+                                self.cam.zoom = (self.cam.zoom / 1.35).clamp(0.05, 80.0);
+                            }
+                            let fit_btn = egui::Button::new(
+                                RichText::new("Encuadrar todo (Q)").size(13.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
+                            if ui.add(fit_btn).clicked() {
+                                self.pending_fit = true;
+                                if self.view_mode != ViewMode::Mode2D {
+                                    self.cam_3d.auto_fitted = false;
+                                }
+                            }
+                            if ui.button(RichText::new("100%").size(13.5)).clicked() {
+                                self.cam.zoom = 2.2;
+                            }
+                            ui.label(
+                                RichText::new(format!("Escala: {:.0}%", (self.cam.zoom / 2.2) * 100.0))
+                                    .size(13.5)
+                                    .color(Color32::from_rgb(0x93, 0xc5, 0xfd)),
+                            );
+                        }
                         Tool::Chamfer | Tool::Fillet => {
                             wheel_f64(
                                 ui,
@@ -2588,9 +2829,11 @@ impl eframe::App for CadApp {
 
                     ui.separator();
                     let hint = match self.tool {
-                        Tool::Select => "Clic: 1 trazo · Shift+clic: cadena unida · Ctrl+clic: sumar/quitar · Arrastrar: cuadro delimitador · G: mover selección.",
-                        Tool::Move => "G: mover todo/selección · G×2: mover extremo más cercano · G×3: prolongar en su ángulo · Shift: ortogonal.",
-                        Tool::Line => "L: clic inicio y fin encadenados · Shift: ortogonal · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Select => "Clic (incluso en vacío): trazo más cercano · Shift+clic: añadir unidos progresivamente · Ctrl+clic: sumar/quitar · Arrastrar: cuadro · Q: encuadrar.",
+                        Tool::Move => "G: mover todo/selección · G×2: mover extremo más cercano · G×3: prolongar en su ángulo · Shift u Ortogonal: 0°/45°/90°.",
+                        Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
+                        Tool::Zoom => "Arrastra un rectángulo para enfocar zona · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
+                        Tool::Line => "L: clic inicio y fin encadenados · Shift u Ortogonal: 0°/45°/90° · Escribe cifra + Enter: longitud exacta.",
                         Tool::Parallel => "P: 1º clic referencia · 2º clic o cifra + Enter para distancia.",
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro · Rueda: ± copias · Ctrl: cada 5° · Shift: cada 1° · 2º clic o Enter.",
@@ -2599,7 +2842,7 @@ impl eframe::App for CadApp {
                         Tool::Extend => "F: prolonga el extremo más cercano de la línea hasta la primera colisión.",
                         _ => &self.status,
                     };
-                    ui.label(RichText::new(hint).size(13.5).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
+                    ui.label(RichText::new(hint).size(14.0).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
                 });
             });
 
@@ -2919,10 +3162,11 @@ impl eframe::App for CadApp {
                     });
                 }
 
-                let (ctrl, shift, scroll_y, pointer_pos) = ctx.input(|i| {
+                let (ctrl, shift, alt, scroll_y, pointer_pos) = ctx.input(|i| {
                     (
                         i.modifiers.ctrl,
                         i.modifiers.shift,
+                        i.modifiers.alt,
                         i.smooth_scroll_delta.y,
                         i.pointer.hover_pos(),
                     )
@@ -2991,9 +3235,10 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Left-drag marquee for Select / Erase / ErasePartial
+                // Left-drag marquee for Select / Erase / ErasePartial / Stretch / Zoom
                 let marquee_tool = !self.picking_base
-                    && matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial);
+                    && (matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial | Tool::Zoom)
+                        || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
                         let w = self.cam.screen_to_world(canvas_rect, sp);
@@ -3021,6 +3266,36 @@ impl eframe::App for CadApp {
                                         "{} trazo(s) seleccionados. Pulsa G para mover o Supr para borrar.",
                                         self.selected.len()
                                     );
+                                }
+                                Tool::Stretch => {
+                                    let targets = geometry::collect_stretch_targets(&self.doc, min, max);
+                                    if targets.is_empty() {
+                                        self.selected.clear();
+                                        self.status = "Desplazar: ningún extremo envuelto en el rectángulo. Inténtalo de nuevo.".into();
+                                    } else {
+                                        let full = targets.iter().filter(|t| t.move_p1 && t.move_p2).count();
+                                        let partial = targets.len() - full;
+                                        self.selected = targets.iter().map(|t| t.seg_id).collect();
+                                        self.stretch_xy_input.clear();
+                                        self.stretch_focus_input = true;
+                                        self.draft = Some(Draft::StretchReady {
+                                            box_min: min,
+                                            box_max: max,
+                                            targets,
+                                        });
+                                        self.status = format!(
+                                            "Desplazar: {full} completo(s) y {partial} parcial(es). Escribe X Y separados por espacio + Enter."
+                                        );
+                                    }
+                                }
+                                Tool::Zoom => {
+                                    let w_mm = (max.x - min.x).max(1.0);
+                                    let h_mm = (max.y - min.y).max(1.0);
+                                    let avail_w = (canvas_rect.width() - RULER_SIZE - 24.0).max(80.0) as f64;
+                                    let avail_h = (canvas_rect.height() - RULER_SIZE - 24.0).max(80.0) as f64;
+                                    self.cam.zoom = (avail_w / w_mm).min(avail_h / h_mm).clamp(0.05, 80.0);
+                                    self.cam.center = Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
+                                    self.status = format!("Zoom enfocado ({:.0}%).", (self.cam.zoom / 2.2) * 100.0);
                                 }
                                 Tool::Erase => {
                                     let ids: HashSet<u64> = self.spatial.segments_in_box(&self.doc, min, max).into_iter().collect();
@@ -3076,6 +3351,10 @@ impl eframe::App for CadApp {
                             } else {
                                 self.status = "Haz clic dentro de una cara cerrada para fijar la BASE.".into();
                             }
+                        } else if self.tool == Tool::Zoom {
+                            let factor = if alt || shift { 1.0 / 1.4 } else { 1.4 };
+                            self.cam.zoom_at(canvas_rect, sp, factor);
+                            self.status = format!("Zoom {:.0}%.", (self.cam.zoom / 2.2) * 100.0);
                         } else {
                             let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
                             self.handle_canvas_click(raw, snapped, hit_tol_mm, ctrl, shift);
@@ -3106,8 +3385,10 @@ impl eframe::App for CadApp {
                     self.dims_mode,
                     self.dims_font_size,
                 );
-                if self.mouse_over_canvas {
+                if self.mouse_over_canvas || matches!(self.draft, Some(Draft::StretchReady { .. })) {
                     self.draw_live_draft(&painter, canvas_rect, self.last_snap.point, ctrl, shift);
+                }
+                if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
                 }
                 let ruler_cur = if self.last_snap.kind.is_some() {

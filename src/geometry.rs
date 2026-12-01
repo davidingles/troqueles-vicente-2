@@ -854,6 +854,180 @@ pub fn select_shortest_connected_path(doc: &Document, start_id: u64, end_id: u64
     path
 }
 
+/// Progressive connected selection for `Shift + click`:
+/// - If `current` is empty, returns `[clicked_id]`.
+/// - If `clicked_id` is unselected and directly touches `current`, returns `[clicked_id]`.
+/// - If `clicked_id` is unselected and connected to `current` via a path, returns the shortest unselected path.
+/// - Otherwise (clicked an already-selected segment or an unconnected one), expands by ONE unselected
+///   segment directly connected to `current` that is closest to `click_pt`.
+pub fn select_progressive_connected(
+    doc: &Document,
+    current: &HashSet<u64>,
+    clicked_id: u64,
+    click_pt: Vec2,
+    tol: f64,
+) -> Vec<u64> {
+    if current.is_empty() {
+        return vec![clicked_id];
+    }
+    let touches = |a: &Segment, b: &Segment| {
+        a.p1.dist(b.p1) <= tol
+            || a.p1.dist(b.p2) <= tol
+            || a.p2.dist(b.p1) <= tol
+            || a.p2.dist(b.p2) <= tol
+    };
+
+    // 1. If clicked_id is not yet selected, check direct connection or shortest connected path from `current`.
+    if !current.contains(&clicked_id) {
+        if let Some(target_idx) = doc.find_segment_index(clicked_id) {
+            let target_seg = &doc.segments[target_idx];
+            let touches_current = doc
+                .segments
+                .iter()
+                .any(|s| current.contains(&s.id) && touches(s, target_seg));
+            if touches_current {
+                return vec![clicked_id];
+            }
+
+            // Multi-source BFS from all segments in `current` to `target_idx`.
+            let mut parent: HashMap<usize, Option<usize>> = HashMap::new();
+            let mut queue = VecDeque::new();
+            for (i, s) in doc.segments.iter().enumerate() {
+                if current.contains(&s.id) {
+                    parent.insert(i, None);
+                    queue.push_back(i);
+                }
+            }
+            let mut found = false;
+            while let Some(cur) = queue.pop_front() {
+                if cur == target_idx {
+                    found = true;
+                    break;
+                }
+                for (i, seg) in doc.segments.iter().enumerate() {
+                    if !parent.contains_key(&i) && touches(&doc.segments[cur], seg) {
+                        parent.insert(i, Some(cur));
+                        queue.push_back(i);
+                    }
+                }
+            }
+            if found {
+                let mut added = Vec::new();
+                let mut cur = Some(target_idx);
+                while let Some(idx) = cur {
+                    let sid = doc.segments[idx].id;
+                    if !current.contains(&sid) {
+                        added.push(sid);
+                    }
+                    cur = *parent.get(&idx).unwrap_or(&None);
+                }
+                added.reverse();
+                return added;
+            }
+        }
+    }
+
+    // 2. Expand progressively by ONE unselected connected neighbor closest to `click_pt`.
+    let selected_segs: Vec<&Segment> = doc
+        .segments
+        .iter()
+        .filter(|s| current.contains(&s.id))
+        .collect();
+    let mut best_id: Option<u64> = None;
+    let mut best_d = f64::INFINITY;
+    for seg in &doc.segments {
+        if current.contains(&seg.id) {
+            continue;
+        }
+        if selected_segs.iter().any(|sel| touches(sel, seg)) {
+            let d = dist_point_to_segment(click_pt, seg.p1, seg.p2);
+            if d < best_d {
+                best_d = d;
+                best_id = Some(seg.id);
+            }
+        }
+    }
+    best_id.into_iter().collect()
+}
+
+/// Snaps `target` relative to `origin` to the nearest 45° increment (0°, 45°, 90°, 135°, ...).
+pub fn snap_ortho_45(origin: Vec2, target: Vec2) -> Vec2 {
+    let d = target.sub(origin);
+    if d.len_sq() < 1e-12 {
+        return target;
+    }
+    let ang = d.y.atan2(d.x);
+    let step = std::f64::consts::FRAC_PI_4;
+    let snapped_ang = (ang / step).round() * step;
+    let dir = Vec2::new(snapped_ang.cos(), snapped_ang.sin());
+    let proj = d.dot(dir).max(0.0);
+    origin.add(dir.scale(proj))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StretchTarget {
+    pub seg_id: u64,
+    pub move_p1: bool,
+    pub move_p2: bool,
+}
+
+/// Collects segments and which of their endpoints fall inside `[min, max]`.
+/// Segments completely inside have both `move_p1` and `move_p2` = true;
+/// segments partially inside only move the endpoint(s) inside the box.
+pub fn collect_stretch_targets(doc: &Document, min: Vec2, max: Vec2) -> Vec<StretchTarget> {
+    let in_box = |p: Vec2| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+    let mut targets = Vec::new();
+    for s in &doc.segments {
+        let move_p1 = in_box(s.p1);
+        let move_p2 = in_box(s.p2);
+        if move_p1 || move_p2 {
+            targets.push(StretchTarget {
+                seg_id: s.id,
+                move_p1,
+                move_p2,
+            });
+        }
+    }
+    targets
+}
+
+/// Applies `(dx, dy)` displacement to the wrapped endpoints in `targets`.
+pub fn apply_stretch(doc: &mut Document, targets: &[StretchTarget], dx: f64, dy: f64) -> usize {
+    let delta = Vec2::new(dx, dy);
+    let mut count = 0usize;
+    for t in targets {
+        if let Some(idx) = doc.find_segment_index(t.seg_id) {
+            let s = &mut doc.segments[idx];
+            if t.move_p1 {
+                s.p1 = s.p1.add(delta);
+            }
+            if t.move_p2 {
+                s.p2 = s.p2.add(delta);
+            }
+            count += 1;
+        }
+    }
+    if count > 0 {
+        doc.mark_changed();
+    }
+    count
+}
+
+/// Parses two numbers `"X Y"` separated by whitespace (accepts `.` or `,` as decimal separator).
+pub fn parse_xy_pair(input: &str) -> Option<(f64, f64)> {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let x = parts[0].replace(',', ".").parse::<f64>().ok()?;
+    let y = parts[1].replace(',', ".").parse::<f64>().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 /// Evaluates a cubic Bézier curve into `steps + 1` points.
 pub fn sample_cubic_bezier(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, steps: usize) -> Vec<Vec2> {
     let steps = steps.max(4);
@@ -965,5 +1139,65 @@ mod tests {
         let partial = smart_trim_segment(&mut doc, h, Vec2::new(150.0, 50.0)).unwrap();
         assert!(partial);
         assert_eq!(doc.segments.len(), 4); // 2 verticals + 2 remaining horizontal pieces
+    }
+
+    #[test]
+    fn progressive_shift_click_expands_connected_segments() {
+        let mut doc = Document::new();
+        let ids = add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None).unwrap();
+        let mut sel = HashSet::new();
+        sel.insert(ids[0]); // bottom edge (0,0)-(100,0)
+
+        // Shift+click near right edge (100,0)-(100,80) -> adds only right edge
+        let add1 = select_progressive_connected(&doc, &sel, ids[1], Vec2::new(100.0, 40.0), 0.5);
+        assert_eq!(add1, vec![ids[1]]);
+        sel.extend(add1);
+
+        // Shift+click repeatedly on an already-selected edge near top -> expands progressively one by one
+        let add2 = select_progressive_connected(&doc, &sel, ids[1], Vec2::new(80.0, 80.0), 0.5);
+        assert_eq!(add2.len(), 1);
+        sel.extend(add2);
+        assert_eq!(sel.len(), 3);
+
+        let add3 = select_progressive_connected(&doc, &sel, ids[0], Vec2::new(0.0, 40.0), 0.5);
+        assert_eq!(add3.len(), 1);
+        sel.extend(add3);
+        assert_eq!(sel.len(), 4);
+    }
+
+    #[test]
+    fn stretch_only_moves_wrapped_endpoints() {
+        let mut doc = Document::new();
+        // Horizontal line (0,0) -> (100,0) and vertical line (100,0) -> (100,50)
+        let h_id = doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None).unwrap();
+        let v_id = doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), StrokeKind::Cut, None, None).unwrap();
+
+        // Box wraps x in [80, 120], y in [-10, 60]: wraps v_id completely, and only p2 of h_id!
+        let targets = collect_stretch_targets(&doc, Vec2::new(80.0, -10.0), Vec2::new(120.0, 60.0));
+        assert_eq!(targets.len(), 2);
+        let moved = apply_stretch(&mut doc, &targets, 25.0, -10.0);
+        assert_eq!(moved, 2);
+
+        let h = &doc.segments[doc.find_segment_index(h_id).unwrap()];
+        let v = &doc.segments[doc.find_segment_index(v_id).unwrap()];
+        // Unwrapped endpoint h.p1 stays at (0,0); wrapped endpoint h.p2 moves to (125,-10)
+        assert!((h.p1.x - 0.0).abs() < 1e-6 && (h.p1.y - 0.0).abs() < 1e-6);
+        assert!((h.p2.x - 125.0).abs() < 1e-6 && (h.p2.y - (-10.0)).abs() < 1e-6);
+        // Fully wrapped vertical moves completely
+        assert!((v.p1.x - 125.0).abs() < 1e-6 && (v.p1.y - (-10.0)).abs() < 1e-6);
+        assert!((v.p2.x - 125.0).abs() < 1e-6 && (v.p2.y - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snap_ortho_45_and_parse_xy() {
+        let p_h = snap_ortho_45(Vec2::ZERO, Vec2::new(50.0, 4.0));
+        assert!((p_h.x - 50.0).abs() < 1e-6 && p_h.y.abs() < 1e-6);
+
+        let p_45 = snap_ortho_45(Vec2::ZERO, Vec2::new(40.0, 38.0));
+        assert!((p_45.x - p_45.y).abs() < 1e-6 && p_45.x > 35.0);
+
+        assert_eq!(parse_xy_pair("10 -25.5"), Some((10.0, -25.5)));
+        assert_eq!(parse_xy_pair("  12,5   3,25 "), Some((12.5, 3.25)));
+        assert_eq!(parse_xy_pair("10"), None);
     }
 }

@@ -199,6 +199,29 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([Pos2::new(c.x - r * 0.95, c.y), Pos2::new(rr.min.x, c.y)], s);
             painter.line_segment([Pos2::new(rr.max.x, c.y), Pos2::new(c.x + r * 0.95, c.y)], s);
         }
+        Tool::Stretch => {
+            // Selection box wrapping right vertices + stretch arrow
+            let box_r = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.85, c.y - r * 0.7),
+                Pos2::new(c.x + r * 0.1, c.y + r * 0.7),
+            );
+            painter.rect_stroke(box_r, 0.0, dim, egui::StrokeKind::Middle);
+            painter.circle_filled(Pos2::new(box_r.max.x, box_r.min.y + r * 0.35), 1.6, col);
+            painter.circle_filled(Pos2::new(box_r.max.x, box_r.max.y - r * 0.35), 1.6, col);
+            let tip = Pos2::new(c.x + r * 0.95, c.y);
+            painter.line_segment([Pos2::new(c.x + r * 0.1, c.y), tip], s);
+            painter.line_segment([tip, Pos2::new(tip.x - r * 0.38, tip.y - r * 0.32)], thin);
+            painter.line_segment([tip, Pos2::new(tip.x - r * 0.38, tip.y + r * 0.32)], thin);
+        }
+        Tool::Zoom => {
+            // Magnifying glass with + inside
+            let gc = Pos2::new(c.x - r * 0.18, c.y - r * 0.18);
+            let gr = r * 0.62;
+            painter.circle_stroke(gc, gr, s);
+            painter.line_segment([Pos2::new(gc.x + gr * 0.7, gc.y + gr * 0.7), Pos2::new(c.x + r * 0.88, c.y + r * 0.88)], s);
+            painter.line_segment([Pos2::new(gc.x - gr * 0.42, gc.y), Pos2::new(gc.x + gr * 0.42, gc.y)], thin);
+            painter.line_segment([Pos2::new(gc.x, gc.y - gr * 0.42), Pos2::new(gc.x, gc.y + gr * 0.42)], thin);
+        }
     }
 }
 

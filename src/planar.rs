@@ -50,10 +50,20 @@ pub struct PlanarGraph {
 impl PlanarGraph {
     /// Recomputes planar subdivision ONLY if `doc.revision` changed.
     pub fn ensure_updated(&mut self, doc: &Document, preferred_base_pt: Option<Vec2>) {
+        self.ensure_updated_with_auto_base(doc, preferred_base_pt, true);
+    }
+
+    /// Recomputes planar subdivision ONLY if `doc.revision` changed, with control over auto-picking BASE.
+    pub fn ensure_updated_with_auto_base(
+        &mut self,
+        doc: &Document,
+        preferred_base_pt: Option<Vec2>,
+        auto_pick_base: bool,
+    ) {
         if self.revision == doc.revision && self.revision != 0 {
             return;
         }
-        *self = build_planar_graph(doc, preferred_base_pt);
+        *self = build_planar_graph_with_options(doc, preferred_base_pt, auto_pick_base);
     }
 
     pub fn select_base_at(&mut self, pt: Vec2) -> Option<usize> {
@@ -187,6 +197,14 @@ struct RawSeg {
 }
 
 pub fn build_planar_graph(doc: &Document, preferred_base_pt: Option<Vec2>) -> PlanarGraph {
+    build_planar_graph_with_options(doc, preferred_base_pt, true)
+}
+
+pub fn build_planar_graph_with_options(
+    doc: &Document,
+    preferred_base_pt: Option<Vec2>,
+    auto_pick_base: bool,
+) -> PlanarGraph {
     let mut graph = PlanarGraph {
         revision: doc.revision,
         ..Default::default()
@@ -455,12 +473,12 @@ pub fn build_planar_graph(doc: &Document, preferred_base_pt: Option<Vec2>) -> Pl
         }
     }
 
-    // 6. Pick default Base / Apoyo face
+    // 6. Pick default Base / Apoyo face (only when auto_pick_base is enabled or user explicitly chose one)
     graph.faces = faces;
     graph.hinges = hinges;
     if !graph.faces.is_empty() {
         let mut base_id = preferred_base_pt.and_then(|pt| graph.face_at_point(pt));
-        if base_id.is_none() {
+        if auto_pick_base && base_id.is_none() {
             let max_area = graph
                 .faces
                 .iter()
