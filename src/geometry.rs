@@ -300,6 +300,68 @@ pub fn intersect_segments(
     Ok(prev.vertex)
 }
 
+/// Bidirectional F-key extend/trim from cursor position along `seg_id`:
+/// Casts rays in both directions (`+u` and `-u`) from the cursor's projection onto the segment:
+/// - In each direction, stops at the FIRST collision with another segment (extending if beyond the
+///   current endpoint, or trimming away any part that goes past the collision).
+/// - If there is no collision in a direction, extends to "infinity" (capped at 50 meters = 50,000 mm).
+/// Returns `(hit_pos_dir, hit_neg_dir)`.
+pub fn extend_or_trim_from_cursor_f(
+    doc: &mut Document,
+    seg_id: u64,
+    click: Vec2,
+) -> Result<(bool, bool), String> {
+    const INFINITY_MM: f64 = 50_000.0; // 50 metros máximo
+    let idx = doc
+        .find_segment_index(seg_id)
+        .ok_or_else(|| "Trazo no encontrado.".to_string())?;
+    let s = doc.segments[idx].clone();
+    let seg_vec = s.p2.sub(s.p1);
+    let seg_len = seg_vec.len();
+    if seg_len < EPS {
+        return Err("Trazo demasiado corto.".into());
+    }
+    let u = seg_vec.scale(1.0 / seg_len);
+    let t_click = (click.sub(s.p1).dot(u) / seg_len).clamp(0.0, 1.0);
+    let origin = s.p1.add(seg_vec.scale(t_click));
+
+    let mut best_pos = f64::INFINITY;
+    let mut best_neg = f64::INFINITY;
+
+    for other in &doc.segments {
+        if other.id == seg_id {
+            continue;
+        }
+        let w = other.p2.sub(other.p1);
+        if let Some((t_ray, u_other, _)) = line_line_intersection(origin, u, other.p1, w) {
+            if (-1e-4..=1.0 + 1e-4).contains(&u_other) {
+                if t_ray > 1e-3 && t_ray < best_pos {
+                    best_pos = t_ray;
+                } else if t_ray < -1e-3 && (-t_ray) < best_neg {
+                    best_neg = -t_ray;
+                }
+            }
+        }
+    }
+
+    let hit_pos = best_pos.is_finite();
+    let hit_neg = best_neg.is_finite();
+    let d_pos = if hit_pos { best_pos } else { INFINITY_MM };
+    let d_neg = if hit_neg { best_neg } else { INFINITY_MM };
+
+    let new_p1 = origin.sub(u.scale(d_neg));
+    let new_p2 = origin.add(u.scale(d_pos));
+    if new_p1.dist(new_p2) < 0.05 {
+        return Err("El trazo resultante es demasiado corto.".into());
+    }
+
+    doc.segments[idx].p1 = new_p1;
+    doc.segments[idx].p2 = new_p2;
+    doc.segments[idx].group_id = None;
+    doc.mark_changed();
+    Ok((hit_pos, hit_neg))
+}
+
 /// Extends (key F) or contracts (Contraer) the nearest endpoint of `seg_id` until first collision.
 pub fn collide_segment(
     doc: &mut Document,
@@ -2590,5 +2652,24 @@ mod tests {
         assert!((adj_d.y - (-30.0)).abs() < 0.05);
         assert!((new_c.y - 20.0).abs() < 0.05);
         assert!(touch.y.abs() < 0.05);
+    }
+
+    #[test]
+    fn f_key_on_outside_stub_extends_50m_outward_and_trims_past_collision() {
+        // Foto 6: horizontal/angled line at y=0, vertical line from y=-20 to y=80.
+        // Cursor clicks at (0, -10) on the bottom protruding stub!
+        let mut doc = Document::new();
+        doc.add_segment(Vec2::new(-50.0, 0.0), Vec2::new(50.0, 0.0), StrokeKind::Cut, None, None);
+        let vert = doc
+            .add_segment(Vec2::new(0.0, -20.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None)
+            .unwrap();
+        let (hit_up, hit_down) = extend_or_trim_from_cursor_f(&mut doc, vert, Vec2::new(0.0, -10.0)).unwrap();
+        assert!(hit_up && !hit_down);
+        let s = &doc.segments[doc.find_segment_index(vert).unwrap()];
+        let y_min = s.p1.y.min(s.p2.y);
+        let y_max = s.p1.y.max(s.p2.y);
+        // Trimmed at y = 0 (everything above collision erased) and extended 50,000 mm downward from y=-10!
+        assert!(y_max.abs() < 1e-4, "Expected upper end at collision y=0, got {y_max}");
+        assert!((y_min - (-50_010.0)).abs() < 1e-2, "Expected lower end at -50010 mm, got {y_min}");
     }
 }

@@ -161,6 +161,13 @@ pub enum DimMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimAxisLock {
+    Free,
+    X,
+    Y,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveMode {
     Whole,
     Endpoint,
@@ -214,6 +221,8 @@ pub enum Draft {
         box_min: Vec2,
         box_max: Vec2,
         targets: Vec<geometry::StretchTarget>,
+        drag_origin: Option<Vec2>,
+        ortho_lock: bool,
     },
     TangentTraces(Vec<(u64, Vec2)>),
     RulerGuideDrag { horizontal: bool },
@@ -279,6 +288,7 @@ pub struct CadApp {
     pub tangent_snap_active: bool,
     pub select_same_color: bool,
     pub dim_mode: DimMode,
+    pub dim_axis_lock: DimAxisLock,
     pub dim_scale: f32,
     pub dim_color: [u8; 3],
     pub transform_drag: Option<TransformDragState>,
@@ -387,6 +397,7 @@ impl Default for CadApp {
             tangent_snap_active: false,
             select_same_color: false,
             dim_mode: DimMode::PointToPoint,
+            dim_axis_lock: DimAxisLock::Free,
             dim_scale: 1.0,
             dim_color: crate::model::default_dim_color(),
             transform_drag: None,
@@ -788,16 +799,22 @@ impl CadApp {
                 return Some((delta, dist, base_pt, base_pt.add(delta)));
             }
         }
-        // Multi-selection parallel copy: along cursor direction quantized to 0.5 mm
+        // Multi-selection orthogonal movement/copy: strictly Horizontal or Vertical (0.5 mm step)
         let raw_v = cursor.sub(origin);
+        let horiz = raw_v.x.abs() >= raw_v.y.abs();
         let delta = if let Some(d_over) = dist_override {
-            let dir = raw_v.normalized().unwrap_or(Vec2::new(1.0, 0.0));
             let dist = geometry::quantize_positive_half_mm(d_over);
-            dir.scale(dist)
+            if horiz {
+                Vec2::new(if raw_v.x >= 0.0 { dist } else { -dist }, 0.0)
+            } else {
+                Vec2::new(0.0, if raw_v.y >= 0.0 { dist } else { -dist })
+            }
+        } else if horiz {
+            Vec2::new(geometry::quantize_half_mm(raw_v.x), 0.0)
         } else {
-            geometry::quantize_vec2_half_mm(raw_v)
+            Vec2::new(0.0, geometry::quantize_half_mm(raw_v.y))
         };
-        let dist = geometry::quantize_half_mm(delta.len());
+        let dist = delta.len();
         if dist < 0.5 {
             return None;
         }
@@ -849,10 +866,24 @@ impl CadApp {
             None
         };
         let Some((delta, dist, _, _)) = self.compute_move_parallel_delta(ids, origin, cursor, dist_opt) else {
-            self.status = "Distancia mínima para paralelo: 0,5 mm.".into();
+            self.status = "Distancia mínima: 0,5 mm.".into();
             return;
         };
         self.doc.push_undo();
+        // For multi-selection, middle-click moves orthogonally unless Copiar (or Ctrl+Shift+S) is active;
+        // for single-segment, middle-click acts as parallel copy.
+        let do_copy = ids.len() == 1 || self.move_copy || self.move_repeat_armed;
+        if !do_copy {
+            let ns = geometry::move_segments(&mut self.doc, ids, delta.x, delta.y, false);
+            let ng = geometry::move_guides(&mut self.doc, ids, delta.x, delta.y, false);
+            self.draft = None;
+            self.selected.clear();
+            self.move_dist_mm = dist;
+            self.move_use_dist = false;
+            self.typed_buf.clear();
+            self.status = format!("{} elemento(s) movido(s) ortogonalmente {dist:.1} mm.", ns + ng);
+            return;
+        }
         let new_ids = self.duplicate_elements_by_delta(ids, delta);
         if new_ids.is_empty() {
             self.doc.undo();
@@ -1170,17 +1201,19 @@ impl CadApp {
             return;
         }
 
-        // Ctrl + Shift + S: Step & Repeat parallel copies at the same distance
+        // Ctrl + Shift + S: activates Copiar in Move (single or multi-select) & Step-and-Repeat parallel copies
         if ctrl && shift && !alt && ctx.input(|i| i.key_pressed(Key::S)) {
-            if matches!(self.draft, Some(Draft::Move { mode: MoveMode::Parallel, .. })) {
-                self.move_repeat_armed = !self.move_repeat_armed;
-                self.status = if self.move_repeat_armed {
-                    "Ctrl+Shift+S activado: haz clic para el 1º paralelo y cada clic siguiente repetirá la misma distancia.".into()
+            if self.tool == Tool::Move || matches!(self.draft, Some(Draft::Move { .. })) {
+                self.move_copy = !self.move_copy;
+                self.move_repeat_armed = self.move_copy;
+                self.status = if self.move_copy {
+                    "Ctrl+Shift+S: Copiar activado (☑ Copiar). Haz clic para copiar o clic rueda para paralelo/ortogonal.".into()
                 } else {
-                    "Repetición Ctrl+Shift+S desactivada.".into()
+                    "Ctrl+Shift+S: Copiar desactivado.".into()
                 };
             } else if let Some(rep) = self.last_parallel_repeat.clone() {
                 self.tool = Tool::Move;
+                self.move_copy = true;
                 self.move_repeat_armed = true;
                 self.draft = Some(Draft::ParallelRepeat(rep.clone()));
                 self.status = format!(
@@ -1188,7 +1221,8 @@ impl CadApp {
                     rep.dist_mm
                 );
             } else {
-                self.status = "Haz primero un paralelo (G + clic rueda o Paralelo) para repetir con Ctrl+Shift+S.".into();
+                self.move_copy = true;
+                self.status = "Ctrl+Shift+S: Copiar activado.".into();
             }
             return;
         }
@@ -1255,17 +1289,16 @@ impl CadApp {
             self.doc.push_undo();
             let before_s = self.doc.segments.len();
             let before_g = self.doc.guides.len();
+            let before_d = self.doc.dimensions.len();
             self.doc.segments.retain(|s| !self.selected.contains(&s.id));
             self.doc.guides.retain(|g| !self.selected.contains(&g.id));
-            let removed_s = before_s - self.doc.segments.len();
-            let removed_g = before_g - self.doc.guides.len();
+            self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+            let removed = (before_s - self.doc.segments.len())
+                + (before_g - self.doc.guides.len())
+                + (before_d - self.doc.dimensions.len());
             self.selected.clear();
             self.doc.mark_changed();
-            self.status = match (removed_s, removed_g) {
-                (s, 0) => format!("{s} trazo(s) borrado(s)."),
-                (0, g) => format!("{g} guía(s) borrada(s)."),
-                (s, g) => format!("{s} trazo(s) y {g} guía(s) borrados."),
-            };
+            self.status = format!("{removed} elemento(s) borrado(s).");
             return;
         }
 
@@ -1551,18 +1584,17 @@ impl CadApp {
                 self.doc.push_undo();
                 let before_s = self.doc.segments.len();
                 let before_g = self.doc.guides.len();
+                let before_d = self.doc.dimensions.len();
                 self.doc.segments.retain(|s| !self.selected.contains(&s.id));
                 self.doc.guides.retain(|g| !self.selected.contains(&g.id));
-                let rem_s = before_s - self.doc.segments.len();
-                let rem_g = before_g - self.doc.guides.len();
+                self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+                let rem = (before_s - self.doc.segments.len())
+                    + (before_g - self.doc.guides.len())
+                    + (before_d - self.doc.dimensions.len());
                 self.selected.clear();
                 self.last_f_seg = None;
                 self.doc.mark_changed();
-                self.status = match (rem_s, rem_g) {
-                    (s, 0) => format!("Delete (D): {s} trazo(s) seleccionados eliminados."),
-                    (0, g) => format!("Delete (D): {g} guía(s) seleccionadas eliminadas."),
-                    (s, g) => format!("Delete (D): {s} trazo(s) y {g} guía(s) seleccionados eliminados."),
-                };
+                self.status = format!("Delete (D): {rem} elemento(s) seleccionados eliminados.");
                 return;
             }
             self.set_tool(Tool::Erase);
@@ -1593,43 +1625,19 @@ impl CadApp {
         if ctx.input(|i| i.key_pressed(Key::F)) && self.mouse_over_canvas {
             if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
                 self.doc.push_undo();
-                if self.last_f_seg == Some(id) {
-                    // 2nd press of F on the same segment: trim overhanging ends past crossings
-                    match geometry::trim_overhanging_ends(&mut self.doc, id) {
-                        Ok(n) => {
-                            self.last_f_seg = None;
-                            self.status = format!(
-                                "Extender (F×2): {n} extremo(s) saliente(s) recortado(s) en los cruces."
-                            );
-                        }
-                        Err(e) => {
-                            self.doc.undo();
-                            self.last_f_seg = None;
-                            self.status = e;
-                        }
+                match geometry::extend_or_trim_from_cursor_f(&mut self.doc, id, self.last_world_mouse) {
+                    Ok((hit_a, hit_b)) => {
+                        self.last_f_seg = None;
+                        self.status = match (hit_a, hit_b) {
+                            (true, true) => "Extender (F): ajustado entre ambas colisiones.".into(),
+                            (true, false) | (false, true) => "Extender (F): ajustado a colisión y estirado hasta 50 m en el lado libre.".into(),
+                            (false, false) => "Extender (F): estirado hasta 50 m en ambos extremos.".into(),
+                        };
                     }
-                } else {
-                    match geometry::collide_segment(&mut self.doc, id, self.last_world_mouse, true) {
-                        Ok(_) => {
-                            self.last_f_seg = Some(id);
-                            self.status = "Extender (F): extremo prolongado hasta colisionar. Pulsa F otra vez para recortar salientes.".into();
-                        }
-                        Err(e) => {
-                            // If nothing to extend in front, try trimming overhanging ends directly
-                            match geometry::trim_overhanging_ends(&mut self.doc, id) {
-                                Ok(n) => {
-                                    self.last_f_seg = None;
-                                    self.status = format!(
-                                        "Extender (F): {n} extremo(s) saliente(s) recortado(s) en los cruces."
-                                    );
-                                }
-                                Err(_) => {
-                                    self.doc.undo();
-                                    self.last_f_seg = None;
-                                    self.status = e;
-                                }
-                            }
-                        }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.last_f_seg = None;
+                        self.status = e;
                     }
                 }
             }
@@ -2242,10 +2250,15 @@ impl CadApp {
             Tool::Dimension => match self.dim_mode {
                 DimMode::PointToPoint => {
                     if let Some(Draft::DimStart(start)) = self.draft {
-                        let end = if self.ortho_mode || shift {
+                        let raw_end = if self.ortho_mode || shift {
                             geometry::snap_ortho_45(start, world_snap)
                         } else {
                             world_snap
+                        };
+                        let end = match self.dim_axis_lock {
+                            DimAxisLock::Free => raw_end,
+                            DimAxisLock::X => Vec2::new(raw_end.x, start.y),
+                            DimAxisLock::Y => Vec2::new(start.x, raw_end.y),
                         };
                         let len = start.dist(end);
                         if len >= 0.25 {
@@ -2253,7 +2266,7 @@ impl CadApp {
                                 dims: vec![(start, end, format!("{len:.1} mm"))],
                                 anchor: start.mid(end),
                             });
-                            self.status = format!("Cota {len:.1} mm lista: desplázala donde quieras y haz clic para soltarla.");
+                            self.status = format!("Cota {len:.1} mm lista: clic izq para desplazar en paralelo · clic der para dejarla en su sitio.");
                         }
                     } else {
                         self.draft = Some(Draft::DimStart(world_snap));
@@ -2968,7 +2981,46 @@ impl CadApp {
                     self.status = "Transformar: selecciona trazos, grupos o círculos (clic o cuadro).".into();
                 }
             }
-            Tool::Group | Tool::ErasePartial | Tool::Stretch | Tool::Zoom => {}
+            Tool::Stretch => {
+                if let Some(Draft::StretchReady {
+                    box_min,
+                    box_max,
+                    targets,
+                    drag_origin,
+                    ortho_lock,
+                }) = self.draft.clone()
+                {
+                    if let Some(origin) = drag_origin {
+                        let raw_d = world_snap.sub(origin);
+                        let d = if ortho_lock || shift || self.ortho_mode {
+                            if raw_d.x.abs() >= raw_d.y.abs() {
+                                Vec2::new(geometry::quantize_half_mm(raw_d.x), 0.0)
+                            } else {
+                                Vec2::new(0.0, geometry::quantize_half_mm(raw_d.y))
+                            }
+                        } else {
+                            geometry::quantize_vec2_half_mm(raw_d)
+                        };
+                        self.doc.push_undo();
+                        let moved = geometry::apply_stretch(&mut self.doc, &targets, d.x, d.y);
+                        self.draft = None;
+                        self.selected.clear();
+                        self.stretch_xy_input.clear();
+                        self.stretch_focus_input = false;
+                        self.status = format!("Desplazar manual aplicado sobre {moved} trazo(s): ΔX {:+.1} mm, ΔY {:+.1} mm.", d.x, d.y);
+                    } else {
+                        self.draft = Some(Draft::StretchReady {
+                            box_min,
+                            box_max,
+                            targets,
+                            drag_origin: Some(world_snap),
+                            ortho_lock,
+                        });
+                        self.status = "Desplazar manual: mueve el ratón y haz clic para soltar (clic rueda: ortogonal).".into();
+                    }
+                }
+            }
+            Tool::Group | Tool::ErasePartial | Tool::Zoom => {}
         }
     }
 
@@ -3178,10 +3230,15 @@ impl CadApp {
                 );
             }
             Draft::DimStart(start) => {
-                let end = if self.ortho_mode || shift {
+                let raw_end = if self.ortho_mode || shift {
                     geometry::snap_ortho_45(*start, world_cur)
                 } else {
                     world_cur
+                };
+                let end = match self.dim_axis_lock {
+                    DimAxisLock::Free => raw_end,
+                    DimAxisLock::X => Vec2::new(raw_end.x, start.y),
+                    DimAxisLock::Y => Vec2::new(start.x, raw_end.y),
                 };
                 let len = start.dist(end);
                 renderer_2d::draw_dimension_item(
@@ -3627,7 +3684,13 @@ impl CadApp {
                 p.rect_filled(r, 0.0, fill);
                 p.rect_stroke(r, 0.0, Stroke::new(1.5, stroke), egui::StrokeKind::Middle);
             }
-            Draft::StretchReady { box_min, box_max, targets } => {
+            Draft::StretchReady {
+                box_min,
+                box_max,
+                targets,
+                drag_origin,
+                ortho_lock,
+            } => {
                 let a = self.cam.world_to_screen(canvas_rect, *box_min);
                 let b = self.cam.world_to_screen(canvas_rect, *box_max);
                 let r = Rect::from_two_pos(a, b);
@@ -3635,7 +3698,21 @@ impl CadApp {
                 p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(20, 184, 166, 26));
                 p.rect_stroke(r, 0.0, Stroke::new(1.6_f32, teal), egui::StrokeKind::Middle);
 
-                let delta = geometry::parse_xy_pair(&self.stretch_xy_input).map(|(dx, dy)| Vec2::new(dx, dy));
+                let delta = if let Some(origin) = *drag_origin {
+                    let raw_d = world_cur.sub(origin);
+                    let d = if *ortho_lock || shift || self.ortho_mode {
+                        if raw_d.x.abs() >= raw_d.y.abs() {
+                            Vec2::new(geometry::quantize_half_mm(raw_d.x), 0.0)
+                        } else {
+                            Vec2::new(0.0, geometry::quantize_half_mm(raw_d.y))
+                        }
+                    } else {
+                        geometry::quantize_vec2_half_mm(raw_d)
+                    };
+                    Some(d)
+                } else {
+                    geometry::parse_xy_pair(&self.stretch_xy_input).map(|(dx, dy)| Vec2::new(dx, dy))
+                };
                 for t in targets {
                     if let Some(idx) = self.doc.find_segment_index(t.seg_id) {
                         let s = &self.doc.segments[idx];
@@ -3659,6 +3736,17 @@ impl CadApp {
                             draw_dashed_line(&p, sa, sb, Stroke::new(2.0_f32, yellow), 6.0, 4.0);
                         }
                     }
+                }
+                if let (Some(origin), Some(d)) = (*drag_origin, delta) {
+                    let pos = self.cam.world_to_screen(canvas_rect, origin.add(d));
+                    let ortho_tag = if *ortho_lock || shift || self.ortho_mode { " [Ortogonal]" } else { "" };
+                    p.text(
+                        pos + EguiVec2::new(10.0, -8.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("Desplazar ΔX {:+.1} · ΔY {:+.1} mm{ortho_tag}", d.x, d.y),
+                        FontId::proportional(12.5),
+                        yellow,
+                    );
                 }
             }
             Draft::TangentTraces(traces) if traces.len() == 2 => {
@@ -5082,6 +5170,16 @@ impl eframe::App for CadApp {
                                     };
                                 }
                             }
+                            if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                self.selected.clear();
+                                for dim in &self.doc.dimensions {
+                                    self.selected.insert(dim.id);
+                                }
+                                self.status = format!(
+                                    "{} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas o cambia su color en Acotar.",
+                                    self.selected.len()
+                                );
+                            }
                         }
                         Tool::Dimension => {
                             if opt_mode_btn(
@@ -5092,6 +5190,17 @@ impl eframe::App for CadApp {
                             ) {
                                 self.dim_mode = DimMode::PointToPoint;
                                 self.draft = None;
+                            }
+                            // X / Y orthogonal locks for Punto a punto (M×1)
+                            let mut lock_x = self.dim_axis_lock == DimAxisLock::X;
+                            if opt_check_btn(ui, &mut lock_x, "X", Color32::from_rgb(0xdc, 0x26, 0x26)) {
+                                self.dim_mode = DimMode::PointToPoint;
+                                self.dim_axis_lock = if lock_x { DimAxisLock::X } else { DimAxisLock::Free };
+                            }
+                            let mut lock_y = self.dim_axis_lock == DimAxisLock::Y;
+                            if opt_check_btn(ui, &mut lock_y, "Y", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                self.dim_mode = DimMode::PointToPoint;
+                                self.dim_axis_lock = if lock_y { DimAxisLock::Y } else { DimAxisLock::Free };
                             }
                             if opt_mode_btn(
                                 ui,
@@ -5111,13 +5220,38 @@ impl eframe::App for CadApp {
                                 self.dim_mode = DimMode::ChainLine;
                                 self.draft = None;
                             }
+                            if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                self.selected.clear();
+                                for dim in &self.doc.dimensions {
+                                    self.selected.insert(dim.id);
+                                }
+                                self.status = format!(
+                                    "{} cota(s) seleccionada(s). Pulsa D/Supr para borrar o elige un color.",
+                                    self.selected.len()
+                                );
+                            }
                             ui.separator();
-                            // Compact color swatch button -> opens large interactive color picker popup!
+                            // Compact color swatch button -> opens large interactive color picker popup & updates existing dims!
                             ui.label(RichText::new("Color").size(13.5).strong().color(Color32::from_rgb(0x86, 0xef, 0xac)));
                             ui.scope(|ui| {
                                 ui.spacing_mut().interact_size = EguiVec2::new(36.0, 27.0);
-                                ui.color_edit_button_srgb(&mut self.dim_color)
-                                    .on_hover_text("Haz clic para abrir el selector de color de cotas");
+                                if ui
+                                    .color_edit_button_srgb(&mut self.dim_color)
+                                    .on_hover_text("Haz clic para elegir el color de las cotas (actualiza las existentes)")
+                                    .changed()
+                                {
+                                    let any_sel_dim = self
+                                        .doc
+                                        .dimensions
+                                        .iter()
+                                        .any(|d| self.selected.contains(&d.id));
+                                    for d in &mut self.doc.dimensions {
+                                        if !any_sel_dim || self.selected.contains(&d.id) {
+                                            d.color = self.dim_color;
+                                        }
+                                    }
+                                    self.doc.mark_changed();
+                                }
                             });
                             ui.separator();
                             ui.label(RichText::new("Tamaño").size(13.5).strong().color(Color32::from_rgb(0x7d, 0xd3, 0xfc)));
@@ -5711,19 +5845,41 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Middle-click during G/Move: toggle Parallel-copy mode with live cota!
+                // Middle-click during G/Move or Desplazar/Stretch:
+                // - In Draft::Move: toggles Parallel / Orthogonal mode (single or multi-selection!)
+                // - In Draft::StretchReady: toggles manual Orthogonal displacement without typing!
                 if response.clicked_by(egui::PointerButton::Middle) {
-                    if let Some(Draft::Move { mode, .. }) = &mut self.draft {
-                        self.typed_buf.clear();
-                        self.move_use_dist = false;
-                        if *mode == MoveMode::Parallel {
-                            *mode = MoveMode::Whole;
-                            self.move_repeat_armed = false;
-                            self.status = "Mover: modo desplazamiento normal.".into();
-                        } else {
-                            *mode = MoveMode::Parallel;
-                            self.status = "Mover → Paralelo (clic rueda): escribe distancia o haz clic · Ctrl+Shift+S: repetir copias.".into();
+                    match &mut self.draft {
+                        Some(Draft::Move { mode, ids, .. }) => {
+                            self.typed_buf.clear();
+                            self.move_use_dist = false;
+                            if *mode == MoveMode::Parallel {
+                                *mode = MoveMode::Whole;
+                                self.move_repeat_armed = false;
+                                self.status = "Mover: modo desplazamiento libre.".into();
+                            } else {
+                                *mode = MoveMode::Parallel;
+                                self.status = if ids.len() > 1 {
+                                    "Mover múltiple → Ortogonal (clic rueda): desplaza H/V con cota · Ctrl+Shift+S: copiar.".into()
+                                } else {
+                                    "Mover → Paralelo (clic rueda): escribe distancia o haz clic · Ctrl+Shift+S: copiar/repetir.".into()
+                                };
+                            }
                         }
+                        Some(Draft::StretchReady { drag_origin, ortho_lock, .. }) => {
+                            if drag_origin.is_none() {
+                                *drag_origin = Some(self.last_world_mouse);
+                                *ortho_lock = true;
+                            } else {
+                                *ortho_lock = !*ortho_lock;
+                            }
+                            self.status = if *ortho_lock {
+                                "Desplazar manual ORTOGONAL (clic rueda): mueve el ratón y haz clic para soltar.".into()
+                            } else {
+                                "Desplazar manual libre: mueve el ratón y haz clic para soltar.".into()
+                            };
+                        }
+                        _ => {}
                     }
                 }
 
@@ -5924,9 +6080,11 @@ impl eframe::App for CadApp {
                                             box_min: min,
                                             box_max: max,
                                             targets,
+                                            drag_origin: None,
+                                            ortho_lock: false,
                                         });
                                         self.status = format!(
-                                            "Desplazar: {full} completo(s) y {partial} parcial(es). Escribe X Y separados por espacio + Enter."
+                                            "Desplazar: {full} completo(s) y {partial} parcial(es). Haz clic para mover manual (clic rueda: ortogonal) o escribe X Y + Enter."
                                         );
                                     }
                                 }

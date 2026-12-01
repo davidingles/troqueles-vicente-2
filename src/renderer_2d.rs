@@ -517,7 +517,31 @@ pub fn draw_cad_scene(
         }
     }
 
-    // 5. Segments (with frustum culling — only visible segments submitted to GPU)
+    // 5. User Dimensions (Acotar — ALWAYS drawn UNDERNEATH drawing segments so arrows never cover lines!)
+    for dim in &doc.dimensions {
+        let is_sel = selected_ids.contains(&dim.id);
+        let col = if is_sel { [0x38, 0xbd, 0xf8] } else { dim.color };
+        if is_sel {
+            let (d1, d2) = dim.line_endpoints();
+            let sa = cam.world_to_screen(canvas_rect, d1);
+            let sb = cam.world_to_screen(canvas_rect, d2);
+            p.line_segment([sa, sb], Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)));
+        }
+        draw_dimension_item(
+            &p,
+            canvas_rect,
+            cam,
+            dim.p1,
+            dim.p2,
+            dim.offset,
+            dim.text_pos,
+            &dim.label,
+            col,
+            dim_scale,
+        );
+    }
+
+    // 6. Segments (with frustum culling — drawn ON TOP of dimensions & guides)
     let margin = 10.0 / cam.zoom.max(0.05);
     let c_min_x = min_wx - margin;
     let c_max_x = max_wx + margin;
@@ -540,27 +564,11 @@ pub fn draw_cad_scene(
         if selected_ids.contains(&seg.id) {
             // Fast 2-pass GPU halo glow (no CPU blur!)
             let halo = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 72);
-            p.line_segment([a, b], Stroke::new(6.0, halo));
-            p.line_segment([a, b], Stroke::new(2.4, Color32::from_rgb(0x38, 0xbd, 0xf8)));
+            p.line_segment([a, b], Stroke::new(6.0_f32, halo));
+            p.line_segment([a, b], Stroke::new(2.4_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)));
         } else {
-            p.line_segment([a, b], Stroke::new(1.35, base_col));
+            p.line_segment([a, b], Stroke::new(1.35_f32, base_col));
         }
-    }
-
-    // 6. User Dimensions (Acotar — green by default, with scaled arrows & leader lines)
-    for dim in &doc.dimensions {
-        draw_dimension_item(
-            &p,
-            canvas_rect,
-            cam,
-            dim.p1,
-            dim.p2,
-            dim.offset,
-            dim.text_pos,
-            &dim.label,
-            dim.color,
-            dim_scale,
-        );
     }
 }
 
