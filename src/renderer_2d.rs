@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 
-use crate::model::{Camera2D, Document, Vec2};
+use crate::model::{Camera2D, Document, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
 use crate::spatial::{SnapKind, SnapResult};
 
@@ -50,6 +50,58 @@ pub fn draw_artwork_overlay(
         Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
         Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
     );
+}
+
+/// Renders a crisp, auto-fitted 2D vector dieline preview (Cut #009ee3 / Fold #e5007d) inside any modal card.
+pub fn draw_dieline_preview(painter: &Painter, rect: Rect, segs: &[(Vec2, Vec2, StrokeKind)]) {
+    painter.rect_filled(rect, 5.0, Color32::from_rgb(0x07, 0x0a, 0x0f));
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(0x23, 0x32, 0x4a)),
+        egui::StrokeKind::Inside,
+    );
+    if segs.is_empty() {
+        return;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(a, b, _) in segs {
+        min_x = min_x.min(a.x).min(b.x);
+        max_x = max_x.max(a.x).max(b.x);
+        min_y = min_y.min(a.y).min(b.y);
+        max_y = max_y.max(a.y).max(b.y);
+    }
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    let pad = 8.0_f64;
+    let avail_w = ((rect.width() as f64) - 2.0 * pad).max(10.0);
+    let avail_h = ((rect.height() as f64) - 2.0 * pad).max(10.0);
+    let scale = (avail_w / w).min(avail_h / h);
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let rc = rect.center();
+
+    let to_screen = |pt: Vec2| -> Pos2 {
+        Pos2::new(
+            rc.x + ((pt.x - cx) * scale) as f32,
+            rc.y - ((pt.y - cy) * scale) as f32,
+        )
+    };
+
+    let cut_s = Stroke::new(1.25_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let fold_s = Stroke::new(1.15_f32, Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let p = painter.with_clip_rect(rect.shrink(2.0));
+    for &(a, b, kind) in segs {
+        let s = match kind {
+            StrokeKind::Cut => cut_s,
+            StrokeKind::Fold => fold_s,
+        };
+        p.line_segment([to_screen(a), to_screen(b)], s);
+    }
 }
 
 pub const RULER_SIZE: f32 = 22.0;

@@ -87,6 +87,11 @@ pub struct CatalogEntry {
     pub description: String,
     pub category: CatalogCategory,
     pub source: CatalogSource,
+    pub preview_segs: Vec<(Vec2, Vec2, StrokeKind)>,
+}
+
+pub fn doc_to_preview_segs(doc: &Document) -> Vec<(Vec2, Vec2, StrokeKind)> {
+    doc.segments.iter().map(|s| (s.p1, s.p2, s.kind)).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -644,100 +649,105 @@ pub fn save_doc_to_database(cat: CatalogCategory, name: &str, doc: &Document) ->
 }
 
 pub fn list_database_entries(cat: CatalogCategory) -> Vec<CatalogEntry> {
+    let b1_def = B1Params::default();
+    let tray_def = TrayParams::default();
+    let tuck_def = TuckBoxParams::default();
+    let div_def = DividerParams::default();
+
+    let mk = |code: &str, name: &str, desc: &str, m: BuiltInModel| -> CatalogEntry {
+        let doc = generate_builtin_model(m, &b1_def, &tray_def, &tuck_def, &div_def);
+        CatalogEntry {
+            code: code.into(),
+            name: name.into(),
+            description: desc.into(),
+            category: cat,
+            source: CatalogSource::BuiltIn(m),
+            preview_segs: doc_to_preview_segs(&doc),
+        }
+    };
+
     let mut entries = match cat {
         CatalogCategory::Estuches => vec![
-            CatalogEntry {
-                code: "FEFCO 0215".into(),
-                name: "Estuche con Lengüeta".into(),
-                description: "Estuche estándar con tapa superior/inferior y solapas guardapolvo.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::TuckBox0215),
-            },
-            CatalogEntry {
-                code: "FEFCO 0713".into(),
-                name: "Estuche Fondo Automático".into(),
-                description: "Estuche de montaje rápido con lengüeta reforzada.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::AutoBottom0713),
-            },
+            mk(
+                "FEFCO 0215",
+                "Estuche con Lengüeta",
+                "Estuche estándar con tapa superior/inferior y solapas guardapolvo.",
+                BuiltInModel::TuckBox0215,
+            ),
+            mk(
+                "FEFCO 0713",
+                "Estuche Fondo Automático",
+                "Estuche de montaje rápido con lengüeta reforzada.",
+                BuiltInModel::AutoBottom0713,
+            ),
         ],
         CatalogCategory::Bandejas => vec![
-            CatalogEntry {
-                code: "FEFCO 0421".into(),
-                name: "Bandeja Automontable 4 Paredes".into(),
-                description: "Bandeja con orejas de bloqueo en las 4 esquinas (sin cola).".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::AutoTray0421),
-            },
-            CatalogEntry {
-                code: "FEFCO 0422".into(),
-                name: "Bandeja Expositora Alta".into(),
-                description: "Bandeja automontable de pared alta para lineal / PLV.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::DisplayTray0422),
-            },
-            CatalogEntry {
-                code: "FEFCO 0401".into(),
-                name: "Bandeja Simple 4 Paredes".into(),
-                description: "Base central con 4 paredes plegables a 90°.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::SimpleTray0401),
-            },
+            mk(
+                "FEFCO 0421",
+                "Bandeja Automontable 4 Paredes",
+                "Bandeja con orejas de bloqueo en las 4 esquinas (sin cola).",
+                BuiltInModel::AutoTray0421,
+            ),
+            mk(
+                "FEFCO 0422",
+                "Bandeja Expositora Alta",
+                "Bandeja automontable de pared alta para lineal / PLV.",
+                BuiltInModel::DisplayTray0422,
+            ),
+            mk(
+                "FEFCO 0401",
+                "Bandeja Simple 4 Paredes",
+                "Base central con 4 paredes plegables a 90°.",
+                BuiltInModel::SimpleTray0401,
+            ),
         ],
         CatalogCategory::Cajas => vec![
-            CatalogEntry {
-                code: "FEFCO 0201".into(),
-                name: "Caja Americana B1 (Con Retranqueos)".into(),
-                description: "Caja americana estándar 4 paneles, cola, ranuras y retranqueos.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::B1WithSetback0201),
-            },
-            CatalogEntry {
-                code: "FEFCO 0201-S".into(),
-                name: "Caja Americana B1 (Sin Retranqueos)".into(),
-                description: "Caja americana B1 con solapas al ras sin retranqueo.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::B1NoSetback0201),
-            },
-            CatalogEntry {
-                code: "FEFCO 0203".into(),
-                name: "Caja Solapas Solapadas".into(),
-                description: "Caja de transporte reforzada con ranura estrecha.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::OverlapFlapBox0203),
-            },
+            mk(
+                "FEFCO 0201",
+                "Caja Americana B1 (Con Retranqueos)",
+                "Caja americana estándar 4 paneles, cola, ranuras y retranqueos.",
+                BuiltInModel::B1WithSetback0201,
+            ),
+            mk(
+                "FEFCO 0201-S",
+                "Caja Americana B1 (Sin Retranqueos)",
+                "Caja americana B1 con solapas al ras sin retranqueo.",
+                BuiltInModel::B1NoSetback0201,
+            ),
+            mk(
+                "FEFCO 0203",
+                "Caja Solapas Solapadas",
+                "Caja de transporte reforzada con ranura estrecha.",
+                BuiltInModel::OverlapFlapBox0203,
+            ),
         ],
         CatalogCategory::PackMaster => vec![
-            CatalogEntry {
-                code: "FEFCO 0409".into(),
-                name: "Pack Master Wrap-Around".into(),
-                description: "Envolvente industrial de 4 caras con solapas laterales para encajado automático.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::WrapAround0409),
-            },
-            CatalogEntry {
-                code: "PM-TRAY".into(),
-                name: "Bandeja Pack Master Agrupación".into(),
-                description: "Bandeja robusta de gran formato para agrupación logística.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::PackMasterTray),
-            },
+            mk(
+                "FEFCO 0409",
+                "Pack Master Wrap-Around",
+                "Envolvente industrial de 4 caras con solapas laterales para encajado automático.",
+                BuiltInModel::WrapAround0409,
+            ),
+            mk(
+                "PM-TRAY",
+                "Bandeja Pack Master Agrupación",
+                "Bandeja robusta de gran formato para agrupación logística.",
+                BuiltInModel::PackMasterTray,
+            ),
         ],
         CatalogCategory::Otros => vec![
-            CatalogEntry {
-                code: "DIV-01".into(),
-                name: "Separador / Rejilla con Ranuras".into(),
-                description: "Divisor interior de cartón con ranuras equidistantes.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::SlottedDivider),
-            },
-            CatalogEntry {
-                code: "FEFCO 0501".into(),
-                name: "Funda / Faja Deslizante (Sleeve)".into(),
-                description: "Faja envolvente abierta por los extremos con solapa de pegado.".into(),
-                category: cat,
-                source: CatalogSource::BuiltIn(BuiltInModel::Sleeve0501),
-            },
+            mk(
+                "DIV-01",
+                "Separador / Rejilla con Ranuras",
+                "Divisor interior de cartón con ranuras equidistantes.",
+                BuiltInModel::SlottedDivider,
+            ),
+            mk(
+                "FEFCO 0501",
+                "Funda / Faja Deslizante (Sleeve)",
+                "Faja envolvente abierta por los extremos con solapa de pegado.",
+                BuiltInModel::Sleeve0501,
+            ),
         ],
     };
 
@@ -766,12 +776,24 @@ pub fn list_database_entries(cat: CatalogCategory) -> Vec<CatalogEntry> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("SVG")
                 .to_ascii_uppercase();
+            let preview_segs = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|txt| {
+                    if ext == "DXF" {
+                        io_cad::import_dxf(&txt).ok()
+                    } else {
+                        io_cad::import_svg(&txt).ok()
+                    }
+                })
+                .map(|d| doc_to_preview_segs(&d))
+                .unwrap_or_default();
             entries.push(CatalogEntry {
                 code: ext,
                 name: stem,
                 description: "Archivo guardado en tu base de datos local (1:1 mm).".into(),
                 category: cat,
                 source: CatalogSource::File(path),
+                preview_segs,
             });
         }
     }

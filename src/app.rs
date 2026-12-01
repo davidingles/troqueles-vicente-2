@@ -1983,6 +1983,12 @@ impl CadApp {
                         RichText::new(format!("Pliego estimado: {:.0} × {:.0} mm", total_w, total_h))
                             .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
                     );
+                    ui.add_space(6.0);
+                    // Live 2D vector preview of the B1 box updating in real time!
+                    let b1_preview_doc = templates::generate_b1_box(&self.b1_params);
+                    let b1_preview_segs = templates::doc_to_preview_segs(&b1_preview_doc);
+                    let (prev_rect, _) = ui.allocate_exact_size(EguiVec2::new(340.0, 170.0), egui::Sense::hover());
+                    renderer_2d::draw_dieline_preview(ui.painter(), prev_rect, &b1_preview_segs);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let gen_btn = egui::Button::new(RichText::new("Generar Caja B1").strong().color(Color32::WHITE))
@@ -2137,6 +2143,17 @@ impl CadApp {
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    // Crisp 2D vector dieline thumbnail preview
+                                    let (thumb_rect, _) = ui.allocate_exact_size(
+                                        EguiVec2::new(124.0, 76.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    renderer_2d::draw_dieline_preview(
+                                        ui.painter(),
+                                        thumb_rect,
+                                        &entry.preview_segs,
+                                    );
+                                    ui.add_space(6.0);
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -2948,8 +2965,35 @@ impl eframe::App for CadApp {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
                 }
 
+                // Quick Right-Click: release active draft / release tool to Select / re-pick last tool
+                if response.clicked_by(egui::PointerButton::Secondary) {
+                    if self.picking_base {
+                        self.picking_base = false;
+                        self.status = "Selección de Base cancelada.".into();
+                    } else if self.draft.is_some() {
+                        self.draft = None;
+                        self.typed_buf.clear();
+                        self.status = format!("Trazo soltado. Clic derecho otra vez para soltar {}.", self.tool.label());
+                    } else if self.tool != Tool::Select {
+                        let prev = self.tool;
+                        self.last_tool = Some(prev);
+                        self.tool = Tool::Select;
+                        self.typed_buf.clear();
+                        self.status = format!(
+                            "{} soltada (clic derecho o Espacio para volver a cogerla).",
+                            prev.label()
+                        );
+                    } else if let Some(prev) = self.last_tool {
+                        self.tool = prev;
+                        self.draft = None;
+                        self.typed_buf.clear();
+                        self.status = format!("Herramienta retomada: {}.", prev.label());
+                    }
+                }
+
                 // Left-drag marquee for Select / Erase / ErasePartial
-                let marquee_tool = matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial);
+                let marquee_tool = !self.picking_base
+                    && matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial);
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
                         let w = self.cam.screen_to_world(canvas_rect, sp);
@@ -2963,9 +3007,10 @@ impl eframe::App for CadApp {
                         }
                     }
                 }
+                let mut tiny_drag_as_click = false;
                 if marquee_tool && response.drag_stopped_by(egui::PointerButton::Primary) {
                     if let Some(Draft::Marquee { start, current }) = self.draft.take() {
-                        if start.dist(current) > 2.0 / self.cam.zoom.max(0.05) {
+                        if start.dist(current) > 3.5 / self.cam.zoom.max(0.05) {
                             let min = Vec2::new(start.x.min(current.x), start.y.min(current.y));
                             let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
                             match self.tool {
@@ -2997,13 +3042,30 @@ impl eframe::App for CadApp {
                                 }
                                 _ => {}
                             }
+                        } else {
+                            tiny_drag_as_click = true;
                         }
                     }
                 }
 
-                // Primary Click
-                if response.clicked_by(egui::PointerButton::Primary) {
-                    if let Some(sp) = self.last_screen_mouse {
+                // Instant Primary Click:
+                // - Non-marquee tools (Line, Rect, Circle, Parallel, Mirror, Array, etc.) fire on mouse-down
+                //   so tiny 2px mouse movements NEVER swallow a click!
+                // - Marquee tools fire on release (or tiny drag <= 3.5px).
+                let primary_pressed = response.hovered()
+                    && ctx.input(|i| i.pointer.primary_pressed());
+                let fire_primary = if marquee_tool {
+                    response.clicked_by(egui::PointerButton::Primary) || tiny_drag_as_click
+                } else {
+                    primary_pressed
+                };
+
+                if fire_primary {
+                    let click_pos = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .or(self.last_screen_mouse)
+                        .filter(|p| canvas_rect.contains(*p));
+                    if let Some(sp) = click_pos {
                         let raw = self.cam.screen_to_world(canvas_rect, sp);
                         if self.picking_base {
                             if let Some(fid) = self.planar.select_base_at(raw) {
