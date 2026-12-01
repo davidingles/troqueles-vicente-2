@@ -280,6 +280,7 @@ pub struct CadApp {
     pub select_same_color: bool,
     pub dim_mode: DimMode,
     pub dim_scale: f32,
+    pub dim_color: [u8; 3],
     pub transform_drag: Option<TransformDragState>,
     pub last_canvas_rect: Option<Rect>,
 
@@ -387,6 +388,7 @@ impl Default for CadApp {
             select_same_color: false,
             dim_mode: DimMode::PointToPoint,
             dim_scale: 1.0,
+            dim_color: crate::model::default_dim_color(),
             transform_drag: None,
             last_canvas_rect: None,
             typed_buf: String::new(),
@@ -520,6 +522,41 @@ impl CadApp {
     /// Returns `(id, is_guide)` for the closest segment or guide at `pt`.
     /// When both exist within `hit_tol`, the closer one wins.
     /// If `fallback_any` is true and neither is within `hit_tol`, falls back to the nearest segment (or guide).
+    /// Computes strictly parallel (perpendicular) displacement for a set of dimensions being placed.
+    fn compute_dim_parallel_offset(dims: &[(Vec2, Vec2, String)], anchor: Vec2, cursor: Vec2) -> Vec2 {
+        if let Some((p1, p2, _)) = dims.first() {
+            if let Some(u) = p2.sub(*p1).normalized() {
+                let n = Vec2::new(-u.y, u.x);
+                let signed = geometry::quantize_half_mm(cursor.sub(anchor).dot(n));
+                return n.scale(signed);
+            }
+        }
+        geometry::quantize_vec2_half_mm(cursor.sub(anchor))
+    }
+
+    /// Commits a list of dimensions with the given parallel offset and active `self.dim_color`.
+    fn commit_dimensions(&mut self, dims: Vec<(Vec2, Vec2, String)>, offset: Vec2, msg_suffix: &str) {
+        self.doc.push_undo();
+        let count = dims.len();
+        let col = self.dim_color;
+        for (p1, p2, label) in dims {
+            let id = self.doc.alloc_id();
+            self.doc.dimensions.push(Dimension {
+                id,
+                p1,
+                p2,
+                label,
+                offset,
+                text_pos: None,
+                color: col,
+            });
+        }
+        self.doc.mark_changed();
+        self.draft = None;
+        self.selected.clear();
+        self.status = format!("{count} cota(s) {msg_suffix}. Pulsa N cerca de un número para moverlo.");
+    }
+
     /// Deletes a guide or an ENTIRE connected shape (circle, square, rectangle, group, or chain of joined traces).
     fn delete_connected_or_guide(&mut self, id: u64, is_guide: bool, prefix: &str) {
         self.doc.push_undo();
@@ -1510,6 +1547,24 @@ impl CadApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::D)) {
+            if !self.selected.is_empty() {
+                self.doc.push_undo();
+                let before_s = self.doc.segments.len();
+                let before_g = self.doc.guides.len();
+                self.doc.segments.retain(|s| !self.selected.contains(&s.id));
+                self.doc.guides.retain(|g| !self.selected.contains(&g.id));
+                let rem_s = before_s - self.doc.segments.len();
+                let rem_g = before_g - self.doc.guides.len();
+                self.selected.clear();
+                self.last_f_seg = None;
+                self.doc.mark_changed();
+                self.status = match (rem_s, rem_g) {
+                    (s, 0) => format!("Delete (D): {s} trazo(s) seleccionados eliminados."),
+                    (0, g) => format!("Delete (D): {g} guía(s) seleccionadas eliminadas."),
+                    (s, g) => format!("Delete (D): {s} trazo(s) y {g} guía(s) seleccionados eliminados."),
+                };
+                return;
+            }
             self.set_tool(Tool::Erase);
             if self.mouse_over_canvas {
                 let hit_tol = 18.0 / self.cam.zoom.max(0.05);
@@ -1873,25 +1928,8 @@ impl CadApp {
                 }
             }
             Some(Draft::DimPlace { dims, anchor }) => {
-                let offset = geometry::quantize_vec2_half_mm(self.last_world_mouse.sub(anchor));
-                self.doc.push_undo();
-                let count = dims.len();
-                for (p1, p2, label) in dims {
-                    let id = self.doc.alloc_id();
-                    self.doc.dimensions.push(Dimension {
-                        id,
-                        p1,
-                        p2,
-                        label,
-                        offset,
-                        text_pos: None,
-                        color: crate::model::default_dim_color(),
-                    });
-                }
-                self.doc.mark_changed();
-                self.draft = None;
-                self.selected.clear();
-                self.status = format!("{count} cota(s) fijada(s). Pulsa N cerca de un número para moverlo.");
+                let offset = Self::compute_dim_parallel_offset(&dims, anchor, self.last_world_mouse);
+                self.commit_dimensions(dims, offset, "desplazada(s) en paralelo");
             }
             Some(Draft::DimMoveLabel(dim_id)) => {
                 let target = geometry::quantize_vec2_half_mm(self.last_world_mouse);
@@ -1937,25 +1975,8 @@ impl CadApp {
             return;
         }
         if let Some(Draft::DimPlace { dims, anchor }) = self.draft.clone() {
-            let offset = geometry::quantize_vec2_half_mm(world_raw.sub(anchor));
-            self.doc.push_undo();
-            let count = dims.len();
-            for (p1, p2, label) in dims {
-                let id = self.doc.alloc_id();
-                self.doc.dimensions.push(Dimension {
-                    id,
-                    p1,
-                    p2,
-                    label,
-                    offset,
-                    text_pos: None,
-                    color: crate::model::default_dim_color(),
-                });
-            }
-            self.doc.mark_changed();
-            self.draft = None;
-            self.selected.clear();
-            self.status = format!("{count} cota(s) colocada(s). Pulsa N cerca de un número para moverlo.");
+            let offset = Self::compute_dim_parallel_offset(&dims, anchor, world_raw);
+            self.commit_dimensions(dims, offset, "desplazada(s) en paralelo");
             return;
         }
         if let Some(Draft::ParallelRepeat(rep)) = self.draft.clone() {
@@ -3172,7 +3193,7 @@ impl CadApp {
                     Vec2::ZERO,
                     None,
                     &format!("{len:.1} mm"),
-                    crate::model::default_dim_color(),
+                    self.dim_color,
                     self.dim_scale,
                 );
             }
@@ -3190,7 +3211,7 @@ impl CadApp {
                                     Vec2::ZERO,
                                     None,
                                     &format!("{d:.1} mm"),
-                                    crate::model::default_dim_color(),
+                                    self.dim_color,
                                     self.dim_scale,
                                 );
                             }
@@ -3207,8 +3228,8 @@ impl CadApp {
                 };
                 let sa = self.cam.world_to_screen(canvas_rect, *start);
                 let sb = self.cam.world_to_screen(canvas_rect, end_scan);
-                let green = Color32::from_rgb(0x22, 0xc5, 0x5e);
-                draw_dashed_line(&p, sa, sb, Stroke::new(1.4_f32, green), 6.0, 4.0);
+                let dcol = Color32::from_rgb(self.dim_color[0], self.dim_color[1], self.dim_color[2]);
+                draw_dashed_line(&p, sa, sb, Stroke::new(1.4_f32, dcol), 6.0, 4.0);
                 for (p1, p2, d) in chain {
                     renderer_2d::draw_dimension_item(
                         &p,
@@ -3219,13 +3240,13 @@ impl CadApp {
                         Vec2::ZERO,
                         None,
                         &format!("{d:.1} mm"),
-                        crate::model::default_dim_color(),
+                        self.dim_color,
                         self.dim_scale,
                     );
                 }
             }
             Draft::DimPlace { dims, anchor } => {
-                let offset = geometry::quantize_vec2_half_mm(self.last_world_mouse.sub(*anchor));
+                let offset = Self::compute_dim_parallel_offset(dims, *anchor, self.last_world_mouse);
                 for (p1, p2, label) in dims {
                     renderer_2d::draw_dimension_item(
                         &p,
@@ -3236,7 +3257,7 @@ impl CadApp {
                         offset,
                         None,
                         label,
-                        crate::model::default_dim_color(),
+                        self.dim_color,
                         self.dim_scale,
                     );
                 }
@@ -3769,6 +3790,94 @@ impl CadApp {
             _ => {}
         }
     }
+}
+
+/// Vibrant, larger check-toggle pill button for the bottom tool-options bar.
+fn opt_check_btn(ui: &mut egui::Ui, checked: &mut bool, label: &str, active_bg: Color32) -> bool {
+    let on = *checked;
+    let bg = if on {
+        active_bg
+    } else {
+        Color32::from_rgb(0x1b, 0x28, 0x3d)
+    };
+    let border = if on {
+        Stroke::new(2.0_f32, Color32::WHITE)
+    } else {
+        Stroke::new(
+            1.4_f32,
+            Color32::from_rgba_unmultiplied(active_bg.r(), active_bg.g(), active_bg.b(), 190),
+        )
+    };
+    let txt_col = if on {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+    };
+    let text = if on {
+        format!("☑  {label}")
+    } else {
+        format!("☐  {label}")
+    };
+    let btn = egui::Button::new(RichText::new(text).size(14.0).strong().color(txt_col))
+        .fill(bg)
+        .stroke(border)
+        .min_size(EguiVec2::new(0.0, 29.0));
+    if ui.add(btn).clicked() {
+        *checked = !*checked;
+        true
+    } else {
+        false
+    }
+}
+
+/// Vibrant, larger radio/mode pill button for the bottom tool-options bar.
+fn opt_mode_btn(ui: &mut egui::Ui, label: &str, active: bool, active_bg: Color32) -> bool {
+    let bg = if active {
+        active_bg
+    } else {
+        Color32::from_rgb(0x1b, 0x28, 0x3d)
+    };
+    let border = if active {
+        Stroke::new(2.0_f32, Color32::WHITE)
+    } else {
+        Stroke::new(
+            1.4_f32,
+            Color32::from_rgba_unmultiplied(active_bg.r(), active_bg.g(), active_bg.b(), 190),
+        )
+    };
+    let txt_col = if active {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+    };
+    let text = if active {
+        format!("☑  {label}")
+    } else {
+        format!("☐  {label}")
+    };
+    let btn = egui::Button::new(RichText::new(text).size(14.0).strong().color(txt_col))
+        .fill(bg)
+        .stroke(border)
+        .min_size(EguiVec2::new(0.0, 29.0));
+    ui.add(btn).clicked()
+}
+
+/// Vibrant, larger action pill button for the bottom tool-options bar.
+fn opt_action_btn(ui: &mut egui::Ui, label: &str, bg: Color32) -> bool {
+    let border = Stroke::new(
+        1.5_f32,
+        Color32::from_rgba_unmultiplied(
+            bg.r().saturating_add(75),
+            bg.g().saturating_add(75),
+            bg.b().saturating_add(75),
+            240,
+        ),
+    );
+    let btn = egui::Button::new(RichText::new(label).size(14.0).strong().color(Color32::WHITE))
+        .fill(bg)
+        .stroke(border)
+        .min_size(EguiVec2::new(0.0, 29.0));
+    ui.add(btn).clicked()
 }
 
 /// Wheel-enabled numeric DragValue/input helper: hovering & rolling the mouse wheel adjusts value!
@@ -4902,7 +5011,7 @@ impl eframe::App for CadApp {
         // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR (Expanded)
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_bar")
-            .min_height(56.0)
+            .min_height(62.0)
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(0x12, 0x1a, 0x26))
@@ -4945,7 +5054,6 @@ impl eframe::App for CadApp {
                                 .clicked()
                             {
                                 if !self.selected.is_empty() {
-                                    // Already have a selection: select all same-color traces immediately & stay unchecked (one-shot!)
                                     let colors: HashSet<[u8; 3]> = self
                                         .doc
                                         .segments
@@ -4966,7 +5074,6 @@ impl eframe::App for CadApp {
                                     }
                                     self.select_same_color = false;
                                 } else {
-                                    // Nothing selected yet: arm for a single click, then auto-uncheck
                                     self.select_same_color = !self.select_same_color;
                                     self.status = if self.select_same_color {
                                         "Mismo color armado (1 uso): haz clic en cualquier trazo para seleccionar todos los de ese color.".into()
@@ -4977,23 +5084,43 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Dimension => {
-                            let mut m1 = self.dim_mode == DimMode::PointToPoint;
-                            if ui.checkbox(&mut m1, "Punto a punto (M×1)").clicked() {
+                            if opt_mode_btn(
+                                ui,
+                                "Punto a punto (M×1)",
+                                self.dim_mode == DimMode::PointToPoint,
+                                Color32::from_rgb(0x16, 0xa3, 0x4a),
+                            ) {
                                 self.dim_mode = DimMode::PointToPoint;
                                 self.draft = None;
                             }
-                            let mut m2 = self.dim_mode == DimMode::OrthoVectors;
-                            if ui.checkbox(&mut m2, "Ortogonal vector-vector (M×2)").clicked() {
+                            if opt_mode_btn(
+                                ui,
+                                "Ortogonal vector-vector (M×2)",
+                                self.dim_mode == DimMode::OrthoVectors,
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
                                 self.dim_mode = DimMode::OrthoVectors;
                                 self.draft = None;
                             }
-                            let mut m3 = self.dim_mode == DimMode::ChainLine;
-                            if ui.checkbox(&mut m3, "Línea paralelas (M×3)").clicked() {
+                            if opt_mode_btn(
+                                ui,
+                                "Línea paralelas (M×3)",
+                                self.dim_mode == DimMode::ChainLine,
+                                Color32::from_rgb(0x93, 0x33, 0xea),
+                            ) {
                                 self.dim_mode = DimMode::ChainLine;
                                 self.draft = None;
                             }
                             ui.separator();
-                            ui.label(RichText::new("Tamaño").size(12.5).color(Color32::from_rgb(0xcb, 0xd5, 0xe1)));
+                            // Compact color swatch button -> opens large interactive color picker popup!
+                            ui.label(RichText::new("Color").size(13.5).strong().color(Color32::from_rgb(0x86, 0xef, 0xac)));
+                            ui.scope(|ui| {
+                                ui.spacing_mut().interact_size = EguiVec2::new(36.0, 27.0);
+                                ui.color_edit_button_srgb(&mut self.dim_color)
+                                    .on_hover_text("Haz clic para abrir el selector de color de cotas");
+                            });
+                            ui.separator();
+                            ui.label(RichText::new("Tamaño").size(13.5).strong().color(Color32::from_rgb(0x7d, 0xd3, 0xfc)));
                             ui.add(
                                 egui::Slider::new(&mut self.dim_scale, 0.5..=3.0)
                                     .step_by(0.1)
@@ -5002,31 +5129,31 @@ impl eframe::App for CadApp {
                             );
                         }
                         Tool::Line => {
-                            if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.1, 10000.0) {
+                            if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.5, 10000.0) {
                                 self.line_use_len = true;
                             }
-                            ui.checkbox(&mut self.line_use_len, "Fijar");
-                            ui.checkbox(&mut self.tangent_snap_active, "Imán tangente");
+                            opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
+                            opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
                         }
                         Tool::Circle => {
-                            if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.1, 5000.0) {
+                            if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.5, 5000.0) {
                                 self.circle_use_radius = true;
                             }
-                            ui.checkbox(&mut self.circle_use_radius, "Fijar");
+                            opt_check_btn(ui, &mut self.circle_use_radius, "Fijar radio", Color32::from_rgb(0xea, 0x58, 0x0c));
                         }
                         Tool::Parallel => {
-                            if wheel_f64(ui, "Distancia (mm)", &mut self.parallel_dist_mm, 1.0, 0.1, 5000.0) {
+                            if wheel_f64(ui, "Distancia (mm)", &mut self.parallel_dist_mm, 1.0, 0.5, 5000.0) {
                                 self.parallel_use_dist = true;
                             }
-                            ui.checkbox(&mut self.parallel_use_dist, "Fijar");
-                            ui.checkbox(&mut self.parallel_repeat, "Repetir");
+                            opt_check_btn(ui, &mut self.parallel_use_dist, "Fijar distancia", Color32::from_rgb(0x4f, 0x46, 0xe5));
+                            opt_check_btn(ui, &mut self.parallel_repeat, "Repetir", Color32::from_rgb(0x0d, 0x94, 0x88));
                         }
                         Tool::Guide => {
-                            if ui.selectable_label(!self.guide_use_angle && self.guide_horizontal, "— Horizontal").clicked() {
+                            if opt_mode_btn(ui, "— Horizontal", !self.guide_use_angle && self.guide_horizontal, Color32::from_rgb(0x0d, 0x94, 0x88)) {
                                 self.guide_horizontal = true;
                                 self.guide_use_angle = false;
                             }
-                            if ui.selectable_label(!self.guide_use_angle && !self.guide_horizontal, "| Vertical").clicked() {
+                            if opt_mode_btn(ui, "| Vertical", !self.guide_use_angle && !self.guide_horizontal, Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.guide_horizontal = false;
                                 self.guide_use_angle = false;
                             }
@@ -5035,35 +5162,35 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Mirror => {
-                            if ui.selectable_label(!self.mirror_use_angle && self.mirror_vertical, "| Vertical").clicked() {
+                            if opt_mode_btn(ui, "| Vertical", !self.mirror_use_angle && self.mirror_vertical, Color32::from_rgb(0x93, 0x33, 0xea)) {
                                 self.mirror_vertical = true;
                                 self.mirror_use_angle = false;
                             }
-                            if ui.selectable_label(!self.mirror_use_angle && !self.mirror_vertical, "— Horizontal").clicked() {
+                            if opt_mode_btn(ui, "— Horizontal", !self.mirror_use_angle && !self.mirror_vertical, Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.mirror_vertical = false;
                                 self.mirror_use_angle = false;
                             }
                             if wheel_f64(ui, "Ángulo (°)", &mut self.mirror_angle_deg, 5.0, -360.0, 360.0) {
                                 self.mirror_use_angle = true;
                             }
-                            ui.checkbox(&mut self.mirror_copy, "Copia");
+                            opt_check_btn(ui, &mut self.mirror_copy, "Copia", Color32::from_rgb(0x16, 0xa3, 0x4a));
                             wheel_usize(ui, "Copias", &mut self.mirror_copies, 1, 50);
                         }
                         Tool::Array => {
                             if wheel_f64(ui, "Grados (°)", &mut self.array_angle_deg, 5.0, -360.0, 360.0) {
                                 self.array_use_angle = true;
                             }
-                            ui.checkbox(&mut self.array_use_angle, "Fijar °");
+                            opt_check_btn(ui, &mut self.array_use_angle, "Fijar °", Color32::from_rgb(0x16, 0xa3, 0x4a));
                             wheel_usize(ui, "Copias", &mut self.array_copies, 0, 360);
                         }
                         Tool::Tangent => {
-                            if ui.selectable_label(self.tangent_mode == TangentMode::Circle, "Círculo (3 / 2+R)").clicked() {
+                            if opt_mode_btn(ui, "Círculo (3 / 2+R)", self.tangent_mode == TangentMode::Circle, Color32::from_rgb(0xc0, 0x26, 0xd3)) {
                                 self.tangent_mode = TangentMode::Circle;
                                 self.draft = None;
                                 self.selected.clear();
                                 self.tangent_use_radius = false;
                             }
-                            if ui.selectable_label(self.tangent_mode == TangentMode::LineOrMove, "Línea / Mover tangente").clicked() {
+                            if opt_mode_btn(ui, "Línea / Mover tangente", self.tangent_mode == TangentMode::LineOrMove, Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.tangent_mode = TangentMode::LineOrMove;
                                 self.draft = None;
                             }
@@ -5071,20 +5198,16 @@ impl eframe::App for CadApp {
                                 if wheel_f64(ui, "Radio (mm)", &mut self.tangent_radius_mm, 1.0, 0.5, 5000.0) {
                                     self.tangent_use_radius = true;
                                 }
-                                if matches!(&self.draft, Some(Draft::TangentTraces(v)) if v.len() == 2) {
-                                    let btn = egui::Button::new(
-                                        RichText::new("Crear R (Enter)").size(13.0).strong().color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_rgb(0xa2, 0x1c, 0xaf));
-                                    if ui.add(btn).clicked() {
-                                        self.confirm_active_draft_with_enter();
-                                    }
+                                if matches!(&self.draft, Some(Draft::TangentTraces(v)) if v.len() == 2)
+                                    && opt_action_btn(ui, "Crear R (Enter)", Color32::from_rgb(0xa2, 0x1c, 0xaf))
+                                {
+                                    self.confirm_active_draft_with_enter();
                                 }
                             }
                         }
                         Tool::Move => {
-                            ui.checkbox(&mut self.move_copy, "Copiar");
-                            ui.checkbox(&mut self.tangent_snap_active, "Imán tangente");
+                            opt_check_btn(ui, &mut self.move_copy, "Copiar", Color32::from_rgb(0xd9, 0x77, 0x06));
+                            opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
                         }
                         Tool::Stretch => {
                             let ready_count = match &self.draft {
@@ -5110,14 +5233,10 @@ impl eframe::App for CadApp {
                                 }
                                 let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-                                let apply_btn = egui::Button::new(
-                                    RichText::new("Aplicar").size(13.5).strong().color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(0x0d, 0x94, 0x88));
-                                if enter_pressed || ui.add(apply_btn).clicked() {
+                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0x0d, 0x94, 0x88)) {
                                     self.apply_stretch_from_input();
                                 }
-                                if esc_pressed || ui.button(RichText::new("Cancelar").size(13.5)).clicked() {
+                                if esc_pressed || opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
                                     self.draft = None;
                                     self.selected.clear();
                                     self.stretch_xy_input.clear();
@@ -5133,28 +5252,25 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Zoom => {
-                            if ui.button(RichText::new("Acercar (+)").size(13.5)).clicked() {
+                            if opt_action_btn(ui, "Acercar (+)", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
                                 self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 300.0);
                             }
-                            if ui.button(RichText::new("Alejar (-)").size(13.5)).clicked() {
+                            if opt_action_btn(ui, "Alejar (-)", Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.cam.zoom = (self.cam.zoom / 1.35).clamp(0.05, 300.0);
                             }
-                            let fit_btn = egui::Button::new(
-                                RichText::new("Encuadrar todo (Q)").size(13.5).strong().color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
-                            if ui.add(fit_btn).clicked() {
+                            if opt_action_btn(ui, "Encuadrar todo (Q)", Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.pending_fit = true;
                                 if self.view_mode != ViewMode::Mode2D {
                                     self.cam_3d.auto_fitted = false;
                                 }
                             }
-                            if ui.button(RichText::new("100%").size(13.5)).clicked() {
+                            if opt_action_btn(ui, "100%", Color32::from_rgb(0x4f, 0x46, 0xe5)) {
                                 self.cam.zoom = 2.2;
                             }
                             ui.label(
                                 RichText::new(format!("Escala: {:.0}%", (self.cam.zoom / 2.2) * 100.0))
-                                    .size(13.5)
+                                    .size(14.0)
+                                    .strong()
                                     .color(Color32::from_rgb(0x93, 0xc5, 0xfd)),
                             );
                         }
@@ -5164,7 +5280,7 @@ impl eframe::App for CadApp {
                                 if self.tool == Tool::Fillet { "Radio (mm)" } else { "Distancia (mm)" },
                                 &mut self.corner_val_mm,
                                 1.0,
-                                0.1,
+                                0.5,
                                 500.0,
                             );
                         }
@@ -5176,8 +5292,8 @@ impl eframe::App for CadApp {
 
                     ui.separator();
                     let hint = match self.tool {
-                        Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · Z: zoom rápido al cursor · Q: encuadrar.",
-                        Tool::Dimension => "M×1: punto a punto · M×2: ortogonal vector-vector · M×3: línea H/V acota todas las paralelas · Desplaza antes de soltar · N: mover número con línea.",
+                        Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido.",
+                        Tool::Dimension => "M×1: punto a punto · M×2: ortogonal · M×3: línea paralelas · Clic izq: desplazar en paralelo · Clic der: dejar en su sitio · N: mover número.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic.",
@@ -5566,11 +5682,14 @@ impl eframe::App for CadApp {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
                 }
 
-                // Quick Right-Click: release active draft / release tool to Select / re-pick last tool
+                // Quick Right-Click: keep placed dimensions in-place / release active draft / release tool to Select / re-pick last tool
                 if response.clicked_by(egui::PointerButton::Secondary) {
                     if self.picking_base {
                         self.picking_base = false;
                         self.status = "Selección de Base cancelada.".into();
+                    } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
+                        // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
+                        self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
                     } else if self.draft.is_some() {
                         self.draft = None;
                         self.typed_buf.clear();
