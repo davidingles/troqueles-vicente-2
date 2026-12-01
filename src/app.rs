@@ -150,8 +150,7 @@ pub struct TransformDragState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TangentMode {
     Circle,
-    Line,
-    MoveLine,
+    LineOrMove,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,6 +520,50 @@ impl CadApp {
     /// Returns `(id, is_guide)` for the closest segment or guide at `pt`.
     /// When both exist within `hit_tol`, the closer one wins.
     /// If `fallback_any` is true and neither is within `hit_tol`, falls back to the nearest segment (or guide).
+    /// Deletes a guide or an ENTIRE connected shape (circle, square, rectangle, group, or chain of joined traces).
+    fn delete_connected_or_guide(&mut self, id: u64, is_guide: bool, prefix: &str) {
+        self.doc.push_undo();
+        if is_guide {
+            self.doc.guides.retain(|g| g.id != id);
+            self.selected.remove(&id);
+            self.doc.mark_changed();
+            self.status = format!("{prefix}: guía eliminada.");
+            return;
+        }
+        let mut to_delete: HashSet<u64> = geometry::select_connected_chain(&self.doc, id, 0.45)
+            .into_iter()
+            .collect();
+        to_delete.insert(id);
+        // Also include all members of any group_id touched by the connected chain
+        let group_ids: HashSet<u64> = self
+            .doc
+            .segments
+            .iter()
+            .filter(|s| to_delete.contains(&s.id))
+            .filter_map(|s| s.group_id)
+            .collect();
+        if !group_ids.is_empty() {
+            for s in &self.doc.segments {
+                if let Some(gid) = s.group_id {
+                    if group_ids.contains(&gid) {
+                        to_delete.insert(s.id);
+                    }
+                }
+            }
+        }
+        let before = self.doc.segments.len();
+        self.doc.segments.retain(|s| !to_delete.contains(&s.id));
+        let removed = before - self.doc.segments.len();
+        self.selected.retain(|sid| !to_delete.contains(sid));
+        self.last_f_seg = None;
+        self.doc.mark_changed();
+        self.status = if removed == 1 {
+            format!("{prefix}: trazo completo eliminado.")
+        } else {
+            format!("{prefix}: figura/cadena completa eliminada ({removed} trazos).")
+        };
+    }
+
     fn nearest_segment_or_guide(&mut self, pt: Vec2, hit_tol: f64, fallback_any: bool) -> Option<(u64, bool)> {
         let seg = self.spatial.nearest_segment_with_dist(&self.doc, pt, hit_tol);
         let guide = self.spatial.nearest_guide_with_dist(&self.doc, pt, hit_tol).map(|(g, d)| (g.id, d));
@@ -1213,14 +1256,12 @@ impl CadApp {
                     self.selected.clear();
                     self.tangent_use_radius = false;
                     self.tangent_mode = match self.tangent_mode {
-                        TangentMode::Circle => TangentMode::Line,
-                        TangentMode::Line => TangentMode::MoveLine,
-                        TangentMode::MoveLine => TangentMode::Circle,
+                        TangentMode::Circle => TangentMode::LineOrMove,
+                        TangentMode::LineOrMove => TangentMode::Circle,
                     };
                     self.status = match self.tangent_mode {
-                        TangentMode::Circle => "Tangente: Círculo (3 trazos, o 2 trazos + escribir radio).".into(),
-                        TangentMode::Line => "Tangente: Dibujar línea con imán tangencial a círculos.".into(),
-                        TangentMode::MoveLine => "Tangente: Mover línea con imán tangencial a círculos.".into(),
+                        TangentMode::Circle => "Tangente: Círculo (3 trazos interior, o 2 trazos + escribir radio).".into(),
+                        TangentMode::LineOrMove => "Tangente: Línea / Mover tangente (dibuja o mueve líneas/grupos/círculos con imán tangencial).".into(),
                     };
                 }
                 Tool::Select => {
@@ -1473,22 +1514,10 @@ impl CadApp {
             if self.mouse_over_canvas {
                 let hit_tol = 18.0 / self.cam.zoom.max(0.05);
                 if let Some((id, is_guide)) = self.nearest_segment_or_guide(self.last_world_mouse, hit_tol, true) {
-                    self.doc.push_undo();
-                    if is_guide {
-                        self.doc.guides.retain(|g| g.id != id);
-                        self.selected.remove(&id);
-                        self.doc.mark_changed();
-                        self.status = "Delete (D): guía eliminada.".into();
-                    } else {
-                        self.doc.segments.retain(|s| s.id != id);
-                        self.selected.remove(&id);
-                        self.last_f_seg = None;
-                        self.doc.mark_changed();
-                        self.status = "Delete (D): trazo completo eliminado.".into();
-                    }
+                    self.delete_connected_or_guide(id, is_guide, "Delete (D)");
                 }
             } else {
-                self.status = "Delete (D) activo: clic en cualquier trazo o guía para borrarlo completo.".into();
+                self.status = "Delete (D) activo: clic en cualquier figura, cadena o guía para borrarla completa.".into();
             }
             return;
         }
@@ -2002,6 +2031,8 @@ impl CadApp {
                                 self.last_anchor = Some(id);
                                 self.status = format!("Mismo color: {} trazo(s) seleccionado(s).", self.selected.len());
                             }
+                            // Un solo uso: se desactiva automáticamente tras seleccionar
+                            self.select_same_color = false;
                         }
                     } else if ctrl {
                         if !self.selected.remove(&id) {
@@ -2521,21 +2552,16 @@ impl CadApp {
                                 target.sub(origin)
                             };
                             let mut snapped_tangent = false;
-                            if !self.move_use_dist && self.tangent_snap_active && ids.len() == 1 {
-                                if let Some(idx) = self.doc.find_segment_index(ids[0]) {
-                                    let seg = &self.doc.segments[idx];
-                                    let excl: HashSet<u64> = ids.iter().copied().collect();
-                                    if let Some((adj_d, _, _)) = geometry::snap_moved_line_tangent(
-                                        &self.doc,
-                                        seg.p1,
-                                        seg.p2,
-                                        d,
-                                        hit_tol * 1.5,
-                                        &excl,
-                                    ) {
-                                        d = adj_d;
-                                        snapped_tangent = true;
-                                    }
+                            if !self.move_use_dist && self.tangent_snap_active {
+                                let moving_set: HashSet<u64> = ids.iter().copied().collect();
+                                if let Some((adj_d, _, _)) = geometry::snap_moved_elements_tangent(
+                                    &self.doc,
+                                    &moving_set,
+                                    d,
+                                    hit_tol * 2.4,
+                                ) {
+                                    d = adj_d;
+                                    snapped_tangent = true;
                                 }
                             }
                             if !snapped_tangent && !self.move_use_dist && self.last_snap.kind.is_none() {
@@ -2697,19 +2723,7 @@ impl CadApp {
             }
             Tool::Erase => {
                 if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, false) {
-                    self.doc.push_undo();
-                    if is_guide {
-                        self.doc.guides.retain(|x| x.id != id);
-                        self.selected.remove(&id);
-                        self.doc.mark_changed();
-                        self.status = "Delete: guía eliminada.".into();
-                    } else {
-                        self.doc.segments.retain(|s| s.id != id);
-                        self.selected.remove(&id);
-                        self.last_f_seg = None;
-                        self.doc.mark_changed();
-                        self.status = "Delete: trazo completo eliminado.".into();
-                    }
+                    self.delete_connected_or_guide(id, is_guide, "Delete");
                 }
             }
             Tool::Tangent => match self.tangent_mode {
@@ -2775,12 +2789,12 @@ impl CadApp {
                         }
                     }
                 }
-                TangentMode::Line => {
+                TangentMode::LineOrMove => {
                     if let Some(Draft::LineStart(mut start)) = self.draft {
                         let mut end = world_snap;
                         let mut snapped_tangent = false;
                         if let Some((adj_start, t_end, _)) =
-                            geometry::snap_line_endpoint_tangent(&self.doc, start, world_raw, hit_tol * 1.8)
+                            geometry::snap_line_endpoint_tangent(&self.doc, start, world_raw, hit_tol * 2.2)
                         {
                             start = adj_start;
                             end = t_end;
@@ -2797,13 +2811,7 @@ impl CadApp {
                                 format!("Línea {:.1} mm creada. Acerca el cursor a un círculo para imantar a tangente.", start.dist(end))
                             };
                         }
-                    } else {
-                        self.draft = Some(Draft::LineStart(world_snap));
-                        self.status = "Inicio fijado. Acerca el cursor a un círculo para imantar al punto tangencial.".into();
-                    }
-                }
-                TangentMode::MoveLine => {
-                    if let Some(Draft::Move {
+                    } else if let Some(Draft::Move {
                         ids,
                         origin,
                         mode,
@@ -2825,28 +2833,21 @@ impl CadApp {
                                 }
                                 let mut d = target.sub(origin);
                                 let mut snapped_tangent = false;
-                                if ids.len() == 1 {
-                                    if let Some(idx) = self.doc.find_segment_index(ids[0]) {
-                                        let seg = &self.doc.segments[idx];
-                                        let excl: HashSet<u64> = ids.iter().copied().collect();
-                                        if let Some((adj_d, _, _)) = geometry::snap_moved_line_tangent(
-                                            &self.doc,
-                                            seg.p1,
-                                            seg.p2,
-                                            d,
-                                            hit_tol * 1.8,
-                                            &excl,
-                                        ) {
-                                            d = adj_d;
-                                            snapped_tangent = true;
-                                        }
-                                    }
+                                let moving_set: HashSet<u64> = ids.iter().copied().collect();
+                                if let Some((adj_d, _, _)) = geometry::snap_moved_elements_tangent(
+                                    &self.doc,
+                                    &moving_set,
+                                    d,
+                                    hit_tol * 2.4,
+                                ) {
+                                    d = adj_d;
+                                    snapped_tangent = true;
                                 }
                                 let ns = geometry::move_segments(&mut self.doc, &ids, d.x, d.y, self.move_copy);
                                 let ng = geometry::move_guides(&mut self.doc, &ids, d.x, d.y, self.move_copy);
                                 self.draft = None;
                                 self.selected.clear();
-                                let tag = if snapped_tangent { " (imantado a tangente)" } else { "" };
+                                let tag = if snapped_tangent { " (imantado al punto tangencial)" } else { "" };
                                 self.status = format!("{} elemento(s) movido(s){tag}.", ns + ng);
                             }
                             MoveMode::Endpoint => {
@@ -2858,7 +2859,7 @@ impl CadApp {
                                         &self.doc,
                                         fixed_pt,
                                         world_raw,
-                                        hit_tol * 1.8,
+                                        hit_tol * 2.2,
                                     ) {
                                         target = t_pt;
                                         snapped_tangent = true;
@@ -2894,8 +2895,14 @@ impl CadApp {
                                 }
                             }
                         }
-                    } else {
+                    } else if !self.selected.is_empty()
+                        || self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.4).is_some()
+                    {
                         self.start_move_at(world_raw);
+                        self.status = "Tangente · Elemento/grupo/círculo agarrado: acércalo a un círculo o línea para imantar al punto tangencial.".into();
+                    } else {
+                        self.draft = Some(Draft::LineStart(world_snap));
+                        self.status = "Tangente · Inicio de línea fijado. Acerca el cursor a un círculo para imantar al punto tangencial.".into();
                     }
                 }
             },
@@ -3464,21 +3471,16 @@ impl CadApp {
                     };
                     let id_set: HashSet<u64> = ids.iter().copied().collect();
                     let mut tangent_hit: Option<(Vec2, Vec2)> = None;
-                    let tang_tol = 18.0 / self.cam.zoom.max(0.05);
-                    if !self.move_use_dist && (self.tool == Tool::Tangent || self.tangent_snap_active) && ids.len() == 1 {
-                        if let Some(idx) = self.doc.find_segment_index(ids[0]) {
-                            let seg = &self.doc.segments[idx];
-                            if let Some((adj_d, touch, c_center)) = geometry::snap_moved_line_tangent(
-                                &self.doc,
-                                seg.p1,
-                                seg.p2,
-                                d,
-                                tang_tol,
-                                &id_set,
-                            ) {
-                                d = adj_d;
-                                tangent_hit = Some((touch, c_center));
-                            }
+                    let tang_tol = 24.0 / self.cam.zoom.max(0.05);
+                    if !self.move_use_dist && (self.tool == Tool::Tangent || self.tangent_snap_active) {
+                        if let Some((adj_d, touch, c_center)) = geometry::snap_moved_elements_tangent(
+                            &self.doc,
+                            &id_set,
+                            d,
+                            tang_tol,
+                        ) {
+                            d = adj_d;
+                            tangent_hit = Some((touch, c_center));
                         }
                     }
                     if tangent_hit.is_none() && !self.move_use_dist && self.last_snap.kind.is_none() {
@@ -4915,27 +4917,62 @@ impl eframe::App for CadApp {
 
                     match self.tool {
                         Tool::Select => {
-                            if ui.checkbox(&mut self.select_same_color, "Mismo color").changed()
-                                && self.select_same_color
-                                && !self.selected.is_empty()
+                            let armed = self.select_same_color;
+                            let btn_fill = if armed {
+                                Color32::from_rgb(0xd9, 0x46, 0xef) // Vivid magenta when armed
+                            } else {
+                                Color32::from_rgb(0x02, 0x84, 0xc7) // Bright cyan-blue idle
+                            };
+                            let btn_stroke = if armed {
+                                Stroke::new(2.0_f32, Color32::from_rgb(0xf5, 0xd0, 0xfe))
+                            } else {
+                                Stroke::new(1.5_f32, Color32::from_rgb(0x7d, 0xd3, 0xfc))
+                            };
+                            let label = if armed {
+                                "☑  Mismo color  (clic en trazo)"
+                            } else {
+                                "☐  Mismo color"
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label).size(14.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(btn_fill)
+                            .stroke(btn_stroke)
+                            .min_size(EguiVec2::new(146.0, 30.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_text("Un solo uso: selecciona todos los trazos del mismo color")
+                                .clicked()
                             {
-                                let colors: HashSet<[u8; 3]> = self
-                                    .doc
-                                    .segments
-                                    .iter()
-                                    .filter(|s| self.selected.contains(&s.id))
-                                    .map(|s| s.effective_rgb())
-                                    .collect();
-                                if !colors.is_empty() {
-                                    for s in &self.doc.segments {
-                                        if colors.contains(&s.effective_rgb()) {
-                                            self.selected.insert(s.id);
+                                if !self.selected.is_empty() {
+                                    // Already have a selection: select all same-color traces immediately & stay unchecked (one-shot!)
+                                    let colors: HashSet<[u8; 3]> = self
+                                        .doc
+                                        .segments
+                                        .iter()
+                                        .filter(|s| self.selected.contains(&s.id))
+                                        .map(|s| s.effective_rgb())
+                                        .collect();
+                                    if !colors.is_empty() {
+                                        for s in &self.doc.segments {
+                                            if colors.contains(&s.effective_rgb()) {
+                                                self.selected.insert(s.id);
+                                            }
                                         }
+                                        self.status = format!(
+                                            "Mismo color: {} trazo(s) seleccionado(s).",
+                                            self.selected.len()
+                                        );
                                     }
-                                    self.status = format!(
-                                        "Mismo color: {} trazo(s) seleccionado(s).",
-                                        self.selected.len()
-                                    );
+                                    self.select_same_color = false;
+                                } else {
+                                    // Nothing selected yet: arm for a single click, then auto-uncheck
+                                    self.select_same_color = !self.select_same_color;
+                                    self.status = if self.select_same_color {
+                                        "Mismo color armado (1 uso): haz clic en cualquier trazo para seleccionar todos los de ese color.".into()
+                                    } else {
+                                        "Mismo color cancelado.".into()
+                                    };
                                 }
                             }
                         }
@@ -5026,18 +5063,12 @@ impl eframe::App for CadApp {
                                 self.selected.clear();
                                 self.tangent_use_radius = false;
                             }
-                            if ui.selectable_label(self.tangent_mode == TangentMode::Line, "Línea tangente").clicked() {
-                                self.tangent_mode = TangentMode::Line;
+                            if ui.selectable_label(self.tangent_mode == TangentMode::LineOrMove, "Línea / Mover tangente").clicked() {
+                                self.tangent_mode = TangentMode::LineOrMove;
                                 self.draft = None;
-                                self.selected.clear();
-                            }
-                            if ui.selectable_label(self.tangent_mode == TangentMode::MoveLine, "Mover tangente").clicked() {
-                                self.tangent_mode = TangentMode::MoveLine;
-                                self.draft = None;
-                                self.selected.clear();
                             }
                             if self.tangent_mode == TangentMode::Circle {
-                                if wheel_f64(ui, "Radio (mm)", &mut self.tangent_radius_mm, 1.0, 0.1, 5000.0) {
+                                if wheel_f64(ui, "Radio (mm)", &mut self.tangent_radius_mm, 1.0, 0.5, 5000.0) {
                                     self.tangent_use_radius = true;
                                 }
                                 if matches!(&self.draft, Some(Draft::TangentTraces(v)) if v.len() == 2) {
@@ -5156,8 +5187,8 @@ impl eframe::App for CadApp {
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro (1º giro sin copia) · Rueda: ampliar copias (0 = solo rotar) · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
-                        Tool::Tangent => "Tangente · 3 trazos: círculo tangente interior · 2 trazos + escribir radio + Enter: círculo R · Espacio: Círculo / Línea / Mover tangente.",
-                        Tool::Erase => "D: borra el trazo completo (esté o no atravesado) o guía más cercana · Clic o arrastrar cuadro.",
+                        Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
+                        Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
                         Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
                         Tool::Extend => "F: prolonga el extremo más cercano hasta colisionar · F×2: recorta los extremos salientes que atraviesan otros trazos.",

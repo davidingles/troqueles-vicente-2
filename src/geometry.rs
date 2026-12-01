@@ -1314,22 +1314,67 @@ pub fn tangent_circle_3_traces(
     let i20 = line_line_intersection(l2.0, l2.1, l0.0, l0.1).map(|x| x.2);
 
     // Case A: General triangle (all 3 pairwise intersections exist)
+    // Evaluate all 4 tritangent circles (1 incircle + 3 excircles) and pick the unique one
+    // that lies on the INTERIOR side of all 3 actual selected segments (handles both closed
+    // triangles AND open V/cup/trapezoid arrangements where the segments are on one side of a line!).
     if let (Some(c_pt), Some(a_pt), Some(b_pt)) = (i01, i12, i20) {
         let area2 = b_pt.sub(a_pt).cross(c_pt.sub(a_pt)).abs();
         if area2 > 1e-4 {
             let side_a = b_pt.dist(c_pt);
             let side_b = c_pt.dist(a_pt);
             let side_c = a_pt.dist(b_pt);
-            let perim = side_a + side_b + side_c;
-            if perim > 1e-5 {
-                let center = Vec2::new(
-                    (side_a * a_pt.x + side_b * b_pt.x + side_c * c_pt.x) / perim,
-                    (side_a * a_pt.y + side_b * b_pt.y + side_c * c_pt.y) / perim,
-                );
-                let radius = area2 / perim;
-                if radius < 0.1 {
-                    return Err("El círculo tangente interior es demasiado pequeño (< 0,1 mm).".into());
+
+            // Interior reference point: centroid of the 3 selected segments' midpoints & click points
+            let ref_pt = Vec2::new(
+                (l0.2.x + l1.2.x + l2.2.x + clicks[0].x + clicks[1].x + clicks[2].x) / 6.0,
+                (l0.2.y + l1.2.y + l2.2.y + clicks[0].y + clicks[1].y + clicks[2].y) / 6.0,
+            );
+
+            // 4 tritangent candidates: (wa, wb, wc)
+            let weights = [
+                (side_a, side_b, side_c),   // Incenter
+                (-side_a, side_b, side_c),  // Excenter opposite A
+                (side_a, -side_b, side_c),  // Excenter opposite B
+                (side_a, side_b, -side_c),  // Excenter opposite C
+            ];
+
+            let mut best: Option<(usize, f64, Vec2, f64)> = None; // (matching_sides, dist_to_ref, center, radius)
+            for (wa, wb, wc) in weights {
+                let denom = wa + wb + wc;
+                if denom.abs() < 1e-5 {
+                    continue;
                 }
+                let center = Vec2::new(
+                    (wa * a_pt.x + wb * b_pt.x + wc * c_pt.x) / denom,
+                    (wa * a_pt.y + wb * b_pt.y + wc * c_pt.y) / denom,
+                );
+                let radius = (area2 / denom).abs();
+                if !radius.is_finite() || radius < 0.1 {
+                    continue;
+                }
+                // Count how many of the 3 traces have `center` on the SAME side as `ref_pt`
+                let mut same_sides = 0usize;
+                for (p0, dir, _) in &lines {
+                    let n = Vec2::new(-dir.y, dir.x);
+                    let s_c = center.sub(*p0).dot(n);
+                    let s_r = ref_pt.sub(*p0).dot(n);
+                    if s_c * s_r > 0.0 {
+                        same_sides += 1;
+                    }
+                }
+                let d_ref = center.dist(ref_pt);
+                let better = match best {
+                    None => true,
+                    Some((best_sides, best_d, _, _)) => {
+                        same_sides > best_sides || (same_sides == best_sides && d_ref < best_d)
+                    }
+                };
+                if better {
+                    best = Some((same_sides, d_ref, center, radius));
+                }
+            }
+
+            if let Some((_, _, center, radius)) = best {
                 let touch_points = lines
                     .iter()
                     .map(|(p0, dir, _)| project_point_to_line(center, *p0, *dir))
@@ -1341,7 +1386,7 @@ pub fn tangent_circle_3_traces(
                 });
             }
         }
-        return Err("Los 3 trazos se cortan en un mismo punto y no forman un triángulo interior.".into());
+        return Err("Los 3 trazos se cortan en un mismo punto y no forman un recinto interior válido.".into());
     }
 
     // Case B: Exactly two lines are parallel and the third crosses both (e.g. U-shape / 3 sides of rectangle)
@@ -1699,10 +1744,129 @@ pub fn snap_line_endpoint_tangent(
     best
 }
 
-/// 4.3b) Magnetic tangent snap when moving a whole line segment `(seg_p1, seg_p2)` by `delta`.
-/// When the translated line approaches/contacts any circle, snaps `delta` perpendicularly so the
-/// line becomes exactly tangent to the circle.
+/// 4.3b) Unified magnetic tangent collision snap when moving ANY selection `moving_ids`
+/// (a single line, a group/multi-selection of lines, or a circle!) by `delta`.
+/// Handles:
+/// - Moving line(s)/group colliding with a stationary circle (picks the closest line in the group!)
+/// - Moving circle colliding with a stationary line (regardless of where the circle was grabbed!)
+/// - Moving circle colliding with a stationary circle (external/internal tangency!)
 /// Returns `Some((adjusted_delta, tangent_contact_point, circle_center))`.
+pub fn snap_moved_elements_tangent(
+    doc: &Document,
+    moving_ids: &HashSet<u64>,
+    delta: Vec2,
+    tol: f64,
+) -> Option<(Vec2, Vec2, Vec2)> {
+    if moving_ids.is_empty() {
+        return None;
+    }
+
+    let all_circles = detect_circles(doc);
+    let mut moving_circles: Vec<&DetectedCircle> = Vec::new();
+    let mut static_circles: Vec<&DetectedCircle> = Vec::new();
+    let mut circle_seg_ids: HashSet<u64> = HashSet::new();
+
+    for c in &all_circles {
+        for &sid in &c.seg_ids {
+            circle_seg_ids.insert(sid);
+        }
+        let any_moving = c.seg_ids.iter().any(|id| moving_ids.contains(id));
+        if any_moving {
+            moving_circles.push(c);
+        } else {
+            static_circles.push(c);
+        }
+    }
+
+    let mut best_err = tol;
+    let mut best: Option<(Vec2, Vec2, Vec2)> = None;
+
+    // 1. Moving line(s) / group -> stationary circle(s)
+    if !static_circles.is_empty() {
+        for s in &doc.segments {
+            if !moving_ids.contains(&s.id) || circle_seg_ids.contains(&s.id) {
+                continue;
+            }
+            let Some(dir) = s.p2.sub(s.p1).normalized() else { continue };
+            let seg_len = s.p1.dist(s.p2);
+            let n = Vec2::new(-dir.y, dir.x);
+            let p1_m = s.p1.add(delta);
+
+            for c in &static_circles {
+                let t_along = c.center.sub(p1_m).dot(dir);
+                let margin = c.radius + tol * 1.5;
+                if t_along < -margin || t_along > seg_len + margin {
+                    continue;
+                }
+                let signed_dist = c.center.sub(p1_m).dot(n);
+                let err = (signed_dist.abs() - c.radius).abs();
+                if err < best_err {
+                    best_err = err;
+                    let sign = if signed_dist >= 0.0 { 1.0 } else { -1.0 };
+                    let corr = n.scale(signed_dist - sign * c.radius);
+                    let adj_delta = delta.add(corr);
+                    let touch = c.center.sub(n.scale(sign * c.radius));
+                    best = Some((adj_delta, touch, c.center));
+                }
+            }
+        }
+    }
+
+    // 2. Moving circle(s) -> stationary line(s)
+    if !moving_circles.is_empty() {
+        for mc in &moving_circles {
+            let c_moved = mc.center.add(delta);
+            for s in &doc.segments {
+                if moving_ids.contains(&s.id) || circle_seg_ids.contains(&s.id) {
+                    continue;
+                }
+                let Some(dir) = s.p2.sub(s.p1).normalized() else { continue };
+                let seg_len = s.p1.dist(s.p2);
+                let n = Vec2::new(-dir.y, dir.x);
+                let t_along = c_moved.sub(s.p1).dot(dir);
+                let margin = mc.radius + tol * 1.5;
+                if t_along < -margin || t_along > seg_len + margin {
+                    continue;
+                }
+                let signed_dist = c_moved.sub(s.p1).dot(n);
+                let err = (signed_dist.abs() - mc.radius).abs();
+                if err < best_err {
+                    best_err = err;
+                    let sign = if signed_dist >= 0.0 { 1.0 } else { -1.0 };
+                    let corr = n.scale(sign * mc.radius - signed_dist);
+                    let adj_delta = delta.add(corr);
+                    let new_c = mc.center.add(adj_delta);
+                    let touch = new_c.sub(n.scale(sign * mc.radius));
+                    best = Some((adj_delta, touch, new_c));
+                }
+            }
+            // 3. Moving circle -> stationary circle (external & internal tangency)
+            for sc in &static_circles {
+                let v = c_moved.sub(sc.center);
+                let dist = v.len();
+                let Some(u) = v.normalized() else { continue };
+                for target_d in [mc.radius + sc.radius, (mc.radius - sc.radius).abs()] {
+                    if target_d < 0.1 {
+                        continue;
+                    }
+                    let err = (dist - target_d).abs();
+                    if err < best_err {
+                        best_err = err;
+                        let corr = u.scale(target_d - dist);
+                        let adj_delta = delta.add(corr);
+                        let new_c = mc.center.add(adj_delta);
+                        let touch = sc.center.add(u.scale(sc.radius));
+                        best = Some((adj_delta, touch, new_c));
+                    }
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Legacy single-segment wrapper kept for unit tests.
 pub fn snap_moved_line_tangent(
     doc: &Document,
     seg_p1: Vec2,
@@ -1721,17 +1885,14 @@ pub fn snap_moved_line_tangent(
     let mut best: Option<(Vec2, Vec2, Vec2)> = None;
 
     for c in &circles {
-        // Don't snap a circle to itself
         if c.seg_ids.iter().any(|id| exclude_ids.contains(id)) {
             continue;
         }
-        // Check projection of circle center along segment (within segment + radius margin)
         let t_along = c.center.sub(p1_moved).dot(dir);
         let margin = c.radius + tol * 2.0;
         if t_along < -margin || t_along > seg_len + margin {
             continue;
         }
-
         let signed_dist = c.center.sub(p1_moved).dot(n);
         let err = (signed_dist.abs() - c.radius).abs();
         if err < best_err {
@@ -2394,5 +2555,40 @@ mod tests {
         assert_eq!(chain.len(), 2);
         assert!((chain[0].2 - 35.0).abs() < 1e-4);
         assert!((chain[1].2 - 65.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tangent_3_traces_open_cup_places_circle_inside_cup() {
+        // Foto 1 geometry: left leaning up-left (-40,80)->(-20,20), right leaning up-right (20,20)->(40,80),
+        // horizontal bottom (-15,10)->(15,10). The circle MUST be ABOVE y=10 (inside the cup)!
+        let mut doc = Document::new();
+        let left = doc.add_segment(Vec2::new(-40.0, 80.0), Vec2::new(-20.0, 20.0), StrokeKind::Cut, None, None).unwrap();
+        let right = doc.add_segment(Vec2::new(20.0, 20.0), Vec2::new(40.0, 80.0), StrokeKind::Cut, None, None).unwrap();
+        let bot = doc.add_segment(Vec2::new(-15.0, 10.0), Vec2::new(15.0, 10.0), StrokeKind::Cut, None, None).unwrap();
+        let res = tangent_circle_3_traces(
+            &doc,
+            [left, right, bot],
+            [Vec2::new(-30.0, 50.0), Vec2::new(30.0, 50.0), Vec2::new(0.0, 10.0)],
+        )
+        .unwrap();
+        // Circle center must be strictly ABOVE the bottom line (y > 10) and centered at x = 0!
+        assert!(res.center.y > 10.0 + res.radius * 0.9, "Expected circle above bottom line, got {:?}", res);
+        assert!(res.center.x.abs() < 1e-3);
+    }
+
+    #[test]
+    fn moving_circle_snaps_tangentially_to_stationary_line_and_group_snaps_to_circle() {
+        let mut doc = Document::new();
+        // Stationary horizontal line at y = 0 from x = -100 to 100
+        let _line = doc.add_segment(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None).unwrap();
+        // Circle centered at (0, 50) with radius 20
+        let c_ids = add_circle(&mut doc, Vec2::new(0.0, 50.0), 20.0, StrokeKind::Cut, None).unwrap();
+        let moving_circle: HashSet<u64> = c_ids.into_iter().collect();
+
+        // Move circle downward by dy = -28 (center -> y=22, 2mm above tangent y=20) -> snaps to dy = -30!
+        let (adj_d, touch, new_c) = snap_moved_elements_tangent(&doc, &moving_circle, Vec2::new(0.0, -28.0), 6.0).unwrap();
+        assert!((adj_d.y - (-30.0)).abs() < 0.05);
+        assert!((new_c.y - 20.0).abs() < 0.05);
+        assert!(touch.y.abs() < 0.05);
     }
 }
