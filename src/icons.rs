@@ -5,6 +5,39 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use crate::app::Tool;
 use crate::templates::CatalogCategory;
 
+/// Draws the classic curved Undo (back arrow) or Redo (forward arrow) icon inside `rect`.
+pub fn draw_undo_redo_icon(painter: &Painter, rect: Rect, is_redo: bool, col: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.42).max(4.0);
+    let s = Stroke::new(1.7_f32, col);
+    let dir = if is_redo { 1.0_f32 } else { -1.0_f32 };
+
+    // Classic curved arrow: starts at bottom-opposite side, arcs over the top, ends pointing in `dir`
+    let steps = 12;
+    let mut pts = Vec::with_capacity(steps + 1);
+    let a0 = -0.45_f32;
+    let a1 = std::f32::consts::PI * 0.92;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let ang = a0 + t * (a1 - a0);
+        let x = c.x - dir * ang.cos() * r * 0.78;
+        let y = c.y - ang.sin() * r * 0.72 + r * 0.16;
+        pts.push(Pos2::new(x, y));
+    }
+    if pts.len() >= 2 {
+        let tip = *pts.last().unwrap();
+        let prev = pts[pts.len() - 2];
+        let fwd = (tip - prev).normalized();
+        let perp = EguiVec2::new(-fwd.y, fwd.x);
+        painter.add(egui::Shape::line(pts, s));
+        let ah = r * 0.56;
+        let p1 = tip - fwd * ah + perp * (ah * 0.65);
+        let p2 = tip - fwd * ah - perp * (ah * 0.65);
+        painter.line_segment([tip, p1], s);
+        painter.line_segment([tip, p2], s);
+    }
+}
+
 /// Draws a crisp, high-DPI GPU vector icon for each of the 23 CAD tools inside `rect`.
 pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
     let c = rect.center();

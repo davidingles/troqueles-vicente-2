@@ -4,6 +4,24 @@ use crate::model::{Document, GuideOrientation, Segment, StrokeKind, Vec2};
 
 pub const EPS: f64 = 1e-7;
 
+/// Quantizes a millimeter value to the nearest 0.5 mm increment.
+#[inline]
+pub fn quantize_half_mm(val: f64) -> f64 {
+    (val * 2.0).round() * 0.5
+}
+
+/// Quantizes a positive millimeter measure to 0.5 mm increments with a minimum of 0.5 mm.
+#[inline]
+pub fn quantize_positive_half_mm(val: f64) -> f64 {
+    quantize_half_mm(val).max(0.5)
+}
+
+/// Quantizes a 2D displacement vector to 0.5 mm increments on both axes.
+#[inline]
+pub fn quantize_vec2_half_mm(v: Vec2) -> Vec2 {
+    Vec2::new(quantize_half_mm(v.x), quantize_half_mm(v.y))
+}
+
 /// Intersection of infinite lines (p + t*v) and (q + u*w).
 pub fn line_line_intersection(p: Vec2, v: Vec2, q: Vec2, w: Vec2) -> Option<(f64, f64, Vec2)> {
     let den = v.cross(w);
@@ -1978,5 +1996,17 @@ mod tests {
         .unwrap();
         assert!((adj_d.y - 30.0).abs() < 0.05);
         assert!((touch.x - 50.0).abs() < 0.05 && (touch.y - 30.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn half_mm_quantization_enforces_0_5_mm_step() {
+        assert_eq!(quantize_half_mm(12.24), 12.0);
+        assert_eq!(quantize_half_mm(12.26), 12.5);
+        assert_eq!(quantize_half_mm(-3.76), -4.0);
+        assert_eq!(quantize_positive_half_mm(0.1), 0.5);
+        assert_eq!(quantize_positive_half_mm(0.4), 0.5);
+        assert_eq!(quantize_positive_half_mm(7.3), 7.5);
+        let v = quantize_vec2_half_mm(Vec2::new(10.3, -4.8));
+        assert_eq!(v, Vec2::new(10.5, -5.0));
     }
 }
