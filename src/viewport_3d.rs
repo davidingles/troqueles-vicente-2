@@ -102,8 +102,8 @@ fn draw_floor_grid(
     let cy = (center_xy.y / step).round() * step;
     let z0 = -2.0;
 
-    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 28));
-    let axis_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 52));
+    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 12));
+    let axis_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 32));
 
     for i in -half..=half {
         let offset = (i as f64) * step;
@@ -137,8 +137,8 @@ pub fn show_3d_viewport(
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
-    // Background
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x14, 0x1b, 0x26));
+    // Pure deep black studio background matching 2D canvas
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x05, 0x06, 0x08));
 
     if !cam.auto_fitted && !mesh_3d.tris.is_empty() {
         cam.fit(mesh_3d);

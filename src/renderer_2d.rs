@@ -14,6 +14,44 @@ pub enum DimsMode {
     Todas,
 }
 
+pub struct ArtworkOverlay {
+    pub texture: egui::TextureHandle,
+    pub center: Vec2,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub opacity: f32,
+    pub visible: bool,
+    pub name: String,
+}
+
+pub fn draw_artwork_overlay(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    art: &ArtworkOverlay,
+) {
+    if !art.visible {
+        return;
+    }
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+    let hw = art.width_mm * 0.5;
+    let hh = art.height_mm * 0.5;
+    let tl = cam.world_to_screen(canvas_rect, Vec2::new(art.center.x - hw, art.center.y + hh));
+    let br = cam.world_to_screen(canvas_rect, Vec2::new(art.center.x + hw, art.center.y - hh));
+    let img_rect = Rect::from_min_max(tl, br);
+    let alpha = (art.opacity.clamp(0.05, 1.0) * 255.0) as u8;
+    p.image(
+        art.texture.id(),
+        img_rect,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+    );
+}
+
 pub const RULER_SIZE: f32 = 22.0;
 
 #[derive(Default)]
@@ -188,8 +226,8 @@ pub fn draw_cad_scene(
     selected_ids: &HashSet<u64>,
     show_grid: bool,
 ) {
-    // 1. AutoCAD dark slate background
-    painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(0x21, 0x28, 0x30));
+    // 1. Pure deep black CAD background
+    painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(0x05, 0x06, 0x08));
 
     let draw_rect = Rect::from_min_max(
         Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
@@ -204,20 +242,20 @@ pub fn draw_cad_scene(
     let min_wy = w_tl.y.min(w_br.y);
     let max_wy = w_tl.y.max(w_br.y);
 
-    // 2. Adaptive AutoCAD Grid
+    // 2. Ultra-subtle near-transparent CAD Grid
     if show_grid {
         let nice = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
         let mut minor = *nice.last().unwrap();
         for s in nice {
-            if s * cam.zoom >= 22.0 {
+            if s * cam.zoom >= 24.0 {
                 minor = s;
                 break;
             }
         }
         let major = minor * 5.0;
 
-        let minor_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 168, 192, 22));
-        let major_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 168, 192, 48));
+        let minor_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 8));
+        let major_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 18));
 
         let sx_start = (min_wx / minor).floor() as i64;
         let sx_end = (max_wx / minor).ceil() as i64;

@@ -8,6 +8,7 @@ mod model;
 mod planar;
 mod renderer_2d;
 mod spatial;
+mod templates;
 mod viewport_3d;
 
 use app::CadApp;

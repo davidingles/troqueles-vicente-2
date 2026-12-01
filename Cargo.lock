@@ -1268,6 +1268,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2745,6 +2747,7 @@ version = "2.0.0"
 dependencies = [
  "eframe",
  "egui",
+ "image",
  "rfd",
  "rstar",
  "serde",

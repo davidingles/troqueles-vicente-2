@@ -9,8 +9,9 @@ use crate::geometry;
 use crate::io_cad;
 use crate::model::{Camera2D, Dimension, Document, GuideOrientation, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
-use crate::renderer_2d::{self, draw_dashed_line, DimsMode, RULER_SIZE};
+use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
 use crate::spatial::{SnapResult, SpatialIndex};
+use crate::templates::{self, B1Params, DividerParams, TrayParams, TuckBoxParams};
 use crate::viewport_3d::{self, Camera3D};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +219,18 @@ pub struct CadApp {
     pub board_material: BoardMaterial,
     cached_mesh_3d: FoldedMesh3D,
     mesh_3d_key: (u64, u64, u64, BoardMaterial, Option<usize>),
+
+    // Fase 4: Catalog, Parametric B1, Piezas & Artwork Overlay
+    pub show_b1_modal: bool,
+    pub b1_params: B1Params,
+    pub show_catalog_modal: bool,
+    pub catalog_tab: usize,
+    pub tray_params: TrayParams,
+    pub tuck_params: TuckBoxParams,
+    pub divider_params: DividerParams,
+    pub piece_name_input: String,
+    pub saved_pieces: Vec<(String, PathBuf)>,
+    pub artwork: Option<ArtworkOverlay>,
 }
 
 impl Default for CadApp {
@@ -288,6 +301,16 @@ impl Default for CadApp {
             board_material: BoardMaterial::Kraft,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: (u64::MAX, 0, 0, BoardMaterial::Kraft, None),
+            show_b1_modal: false,
+            b1_params: B1Params::default(),
+            show_catalog_modal: false,
+            catalog_tab: 0,
+            tray_params: TrayParams::default(),
+            tuck_params: TuckBoxParams::default(),
+            divider_params: DividerParams::default(),
+            piece_name_input: String::new(),
+            saved_pieces: templates::list_pieces(),
+            artwork: None,
         }
     }
 }
@@ -1786,6 +1809,309 @@ impl CadApp {
             Err(e) => self.status = format!("Error exportando OBJ: {e}"),
         }
     }
+
+    fn load_template_doc(&mut self, new_doc: Document, label: &str) {
+        let n = new_doc.segments.len();
+        self.doc = new_doc;
+        self.selected.clear();
+        self.draft = None;
+        self.preferred_base_pt = None;
+        self.picking_base = false;
+        self.pending_fit = true;
+        self.cam_3d.auto_fitted = false;
+        self.status = format!("Plantilla generada: {label} ({n} trazos, 1:1 mm).");
+    }
+
+    fn action_load_artwork(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Colocar imagen de gráfica / referencia (PNG / JPG)")
+            .add_filter("Imágenes (PNG / JPG)", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Error leyendo imagen: {e}");
+                return;
+            }
+        };
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i.to_rgba8(),
+            Err(e) => {
+                self.status = format!("Imagen no soportada: {e}");
+                return;
+            }
+        };
+        let size = [img.width() as usize, img.height() as usize];
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("imagen")
+            .to_string();
+        let tex = ctx.load_texture(&name, color_img, egui::TextureOptions::LINEAR);
+        let aspect = (size[0].max(1) as f64) / (size[1].max(1) as f64);
+        let (center, target_w) = if let Some((a, b)) = self.planar.bbox {
+            (
+                Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
+                (b.x - a.x).max(100.0),
+            )
+        } else {
+            (self.cam.center, 200.0)
+        };
+        self.artwork = Some(ArtworkOverlay {
+            texture: tex,
+            center,
+            width_mm: target_w,
+            height_mm: target_w / aspect,
+            opacity: 0.45,
+            visible: true,
+            name: name.clone(),
+        });
+        self.status = format!("Imagen '{name}' colocada sobre el lienzo.");
+    }
+
+    fn action_save_selected_piece(&mut self) {
+        let segs: Vec<crate::model::Segment> = self
+            .doc
+            .segments
+            .iter()
+            .filter(|s| self.selected.contains(&s.id))
+            .cloned()
+            .collect();
+        if segs.is_empty() {
+            self.status = "Selecciona uno o más trazos antes de guardar como Pieza.".into();
+            return;
+        }
+        let name = if self.piece_name_input.trim().is_empty() {
+            format!("pieza_{}", self.saved_pieces.len() + 1)
+        } else {
+            self.piece_name_input.trim().to_string()
+        };
+        match templates::save_piece(&name, &segs) {
+            Ok(_) => {
+                self.saved_pieces = templates::list_pieces();
+                self.piece_name_input.clear();
+                self.status = format!("Pieza '{name}' guardada en librería.");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn action_insert_piece(&mut self, name: &str, path: &std::path::Path) {
+        match templates::load_piece_segments(path) {
+            Ok(segs) => {
+                self.doc.push_undo();
+                let center = self.cam.center;
+                self.selected.clear();
+                for s in segs {
+                    if let Some(id) = self.doc.add_segment(
+                        s.p1 + center,
+                        s.p2 + center,
+                        s.kind,
+                        s.stroke_color,
+                        None,
+                    ) {
+                        self.selected.insert(id);
+                    }
+                }
+                self.status = format!("Pieza '{name}' insertada ({} trazos). Pulsa G para moverla.", self.selected.len());
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn show_fase4_modals(&mut self, ctx: &egui::Context) {
+        // --- MODAL: NUEVA CAJA B1 (FEFCO 0201) ---
+        if self.show_b1_modal {
+            let mut open = self.show_b1_modal;
+            let mut do_generate = false;
+            let mut do_cancel = false;
+            egui::Window::new("Nueva Caja Americana B1 (FEFCO 0201)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Medidas interiores en milímetros (usa la rueda del ratón sobre cada campo):")
+                            .size(12.0)
+                            .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                    );
+                    ui.add_space(6.0);
+                    egui::Grid::new("b1_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Largo (L) mm:");
+                        wheel_f64(ui, "", &mut self.b1_params.length_mm, 5.0, 20.0, 3000.0);
+                        ui.end_row();
+
+                        ui.label("Ancho (A) mm:");
+                        wheel_f64(ui, "", &mut self.b1_params.width_mm, 5.0, 20.0, 3000.0);
+                        ui.end_row();
+
+                        ui.label("Alto (H) mm:");
+                        wheel_f64(ui, "", &mut self.b1_params.height_mm, 5.0, 20.0, 3000.0);
+                        ui.end_row();
+
+                        ui.label("Solapa pegado (mm):");
+                        wheel_f64(ui, "", &mut self.b1_params.glue_tab_mm, 1.0, 10.0, 120.0);
+                        ui.end_row();
+
+                        ui.label("Ranura solapas (mm):");
+                        wheel_f64(ui, "", &mut self.b1_params.slot_gap_mm, 0.5, 0.0, 20.0);
+                        ui.end_row();
+
+                        ui.label("Retranqueo (mm):");
+                        wheel_f64(ui, "", &mut self.b1_params.setback_mm, 0.5, 0.0, 25.0);
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    let total_w = 2.0 * self.b1_params.length_mm + 2.0 * self.b1_params.width_mm + self.b1_params.glue_tab_mm;
+                    let total_h = self.b1_params.height_mm + self.b1_params.width_mm;
+                    ui.label(
+                        RichText::new(format!("Pliego estimado: {:.0} × {:.0} mm", total_w, total_h))
+                            .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let gen_btn = egui::Button::new(RichText::new("Generar Caja B1").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
+                        if ui.add_sized([150.0, 28.0], gen_btn).clicked() {
+                            do_generate = true;
+                        }
+                        if ui.add_sized([90.0, 28.0], egui::Button::new("Cancelar")).clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            if do_cancel {
+                open = false;
+            }
+            if do_generate {
+                let doc = templates::generate_b1_box(&self.b1_params);
+                let lbl = format!(
+                    "Caja B1 {:.0}×{:.0}×{:.0} mm",
+                    self.b1_params.length_mm, self.b1_params.width_mm, self.b1_params.height_mm
+                );
+                self.load_template_doc(doc, &lbl);
+                open = false;
+            }
+            self.show_b1_modal = open;
+        }
+
+        // --- MODAL: CATÁLOGO DE TROQUELES (NUEVO TROQUEL) ---
+        if self.show_catalog_modal {
+            let mut open = self.show_catalog_modal;
+            let mut generated: Option<(Document, String)> = None;
+            egui::Window::new("Catálogo de Troqueles Paramétricos")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (idx, title) in [
+                            (0usize, "Bandeja Automontable"),
+                            (1usize, "Estuche FEFCO 0215"),
+                            (2usize, "Separador / Rejilla"),
+                        ] {
+                            let active = self.catalog_tab == idx;
+                            let btn = egui::Button::new(
+                                RichText::new(title).color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgb(0x02, 0x84, 0xc7)
+                            } else {
+                                Color32::from_rgb(0x18, 0x22, 0x33)
+                            });
+                            if ui.add(btn).clicked() {
+                                self.catalog_tab = idx;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    match self.catalog_tab {
+                        0 => {
+                            egui::Grid::new("tray_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Largo base (mm):");
+                                wheel_f64(ui, "", &mut self.tray_params.length_mm, 5.0, 30.0, 2500.0);
+                                ui.end_row();
+                                ui.label("Ancho base (mm):");
+                                wheel_f64(ui, "", &mut self.tray_params.width_mm, 5.0, 30.0, 2500.0);
+                                ui.end_row();
+                                ui.label("Alto pared (mm):");
+                                wheel_f64(ui, "", &mut self.tray_params.height_mm, 2.0, 15.0, 600.0);
+                                ui.end_row();
+                                ui.label("Orejas bloqueo (mm):");
+                                wheel_f64(ui, "", &mut self.tray_params.ear_mm, 2.0, 10.0, 200.0);
+                                ui.end_row();
+                            });
+                            ui.add_space(8.0);
+                            if ui.add_sized([180.0, 28.0], egui::Button::new(RichText::new("Generar Bandeja").strong().color(Color32::WHITE)).fill(Color32::from_rgb(0x02, 0x84, 0xc7))).clicked() {
+                                generated = Some((
+                                    templates::generate_tray(&self.tray_params),
+                                    format!("Bandeja {:.0}×{:.0}×{:.0} mm", self.tray_params.length_mm, self.tray_params.width_mm, self.tray_params.height_mm),
+                                ));
+                            }
+                        }
+                        1 => {
+                            egui::Grid::new("tuck_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Largo (mm):");
+                                wheel_f64(ui, "", &mut self.tuck_params.length_mm, 5.0, 25.0, 1500.0);
+                                ui.end_row();
+                                ui.label("Fondo (mm):");
+                                wheel_f64(ui, "", &mut self.tuck_params.width_mm, 5.0, 20.0, 1000.0);
+                                ui.end_row();
+                                ui.label("Alto (mm):");
+                                wheel_f64(ui, "", &mut self.tuck_params.height_mm, 5.0, 30.0, 2000.0);
+                                ui.end_row();
+                                ui.label("Lengüeta (mm):");
+                                wheel_f64(ui, "", &mut self.tuck_params.tuck_mm, 1.0, 10.0, 60.0);
+                                ui.end_row();
+                            });
+                            ui.add_space(8.0);
+                            if ui.add_sized([180.0, 28.0], egui::Button::new(RichText::new("Generar Estuche").strong().color(Color32::WHITE)).fill(Color32::from_rgb(0x02, 0x84, 0xc7))).clicked() {
+                                generated = Some((
+                                    templates::generate_tuck_box(&self.tuck_params),
+                                    format!("Estuche {:.0}×{:.0}×{:.0} mm", self.tuck_params.length_mm, self.tuck_params.width_mm, self.tuck_params.height_mm),
+                                ));
+                            }
+                        }
+                        _ => {
+                            egui::Grid::new("div_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Largo (mm):");
+                                wheel_f64(ui, "", &mut self.divider_params.length_mm, 5.0, 30.0, 2500.0);
+                                ui.end_row();
+                                ui.label("Alto (mm):");
+                                wheel_f64(ui, "", &mut self.divider_params.height_mm, 5.0, 20.0, 1000.0);
+                                ui.end_row();
+                                ui.label("Nº ranuras:");
+                                wheel_usize(ui, "", &mut self.divider_params.slots, 1, 20);
+                                ui.end_row();
+                                ui.label("Ancho ranura (mm):");
+                                wheel_f64(ui, "", &mut self.divider_params.slot_width_mm, 0.5, 1.0, 15.0);
+                                ui.end_row();
+                            });
+                            ui.add_space(8.0);
+                            if ui.add_sized([180.0, 28.0], egui::Button::new(RichText::new("Generar Separador").strong().color(Color32::WHITE)).fill(Color32::from_rgb(0x02, 0x84, 0xc7))).clicked() {
+                                generated = Some((
+                                    templates::generate_divider(&self.divider_params),
+                                    format!("Separador {:.0}×{:.0} mm ({} ranuras)", self.divider_params.length_mm, self.divider_params.height_mm, self.divider_params.slots),
+                                ));
+                            }
+                        }
+                    }
+                });
+            if let Some((doc, lbl)) = generated {
+                self.load_template_doc(doc, &lbl);
+                open = false;
+            }
+            self.show_catalog_modal = open;
+        }
+    }
 }
 
 impl eframe::App for CadApp {
@@ -1835,11 +2161,11 @@ impl eframe::App for CadApp {
                     ui.separator();
 
                     // Undo / Redo / Reset
-                    if ui.add_enabled(self.doc.can_undo(), egui::Button::new("↶ Deshacer")).clicked() {
+                    if ui.add_enabled(self.doc.can_undo(), egui::Button::new("Deshacer")).clicked() {
                         self.doc.undo();
                         self.selected.clear();
                     }
-                    if ui.add_enabled(self.doc.can_redo(), egui::Button::new("↷ Rehacer")).clicked() {
+                    if ui.add_enabled(self.doc.can_redo(), egui::Button::new("Rehacer")).clicked() {
                         self.doc.redo();
                         self.selected.clear();
                     }
@@ -1936,7 +2262,7 @@ impl eframe::App for CadApp {
                                 Stroke::new(1.0, Color32::from_rgb(0x28, 0x35, 0x48))
                             };
                             let btn = egui::Button::new(
-                                RichText::new(format!("● {}", t.label()))
+                                RichText::new(format!("• {}", t.label()))
                                     .size(12.5)
                                     .color(if is_active { Color32::WHITE } else { accent }),
                             )
@@ -2076,32 +2402,67 @@ impl eframe::App for CadApp {
                     card_frame.show(ui, |ui| {
                         ui.label(RichText::new("ARCHIVO (1:1 mm)").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
                         ui.add_space(4.0);
-                        if ui.add_sized([164.0, 26.0], egui::Button::new("📂 Importar SVG / DXF")).clicked() {
+                        if ui.add_sized([164.0, 25.0], egui::Button::new("Importar SVG / DXF")).clicked() {
                             self.action_import_cad();
                         }
                         ui.horizontal(|ui| {
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ SVG")).on_hover_text("Exportar SVG 1:1 en milímetros").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. SVG")).on_hover_text("Exportar SVG 1:1 en milímetros").clicked() {
                                 self.action_export_svg();
                             }
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ DXF")).on_hover_text("Exportar DXF R12 1:1 en milímetros").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. DXF")).on_hover_text("Exportar DXF R12 1:1 en milímetros").clicked() {
                                 self.action_export_dxf();
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("💾 Guardar")).on_hover_text("Guardar proyecto .tv2.json").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Guardar")).on_hover_text("Guardar proyecto .tv2.json").clicked() {
                                 self.action_save_project();
                             }
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("📄 Abrir")).on_hover_text("Abrir proyecto .tv2.json").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Abrir")).on_hover_text("Abrir proyecto .tv2.json").clicked() {
                                 self.action_open_project();
                             }
                         });
+                        if ui.add_sized([164.0, 23.0], egui::Button::new("Colocar imagen (PNG/JPG)")).clicked() {
+                            self.action_load_artwork(ctx);
+                        }
+                        let mut remove_art = false;
+                        if let Some(art) = &mut self.artwork {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut art.visible, "Imagen");
+                                if ui.small_button("Quitar").clicked() {
+                                    remove_art = true;
+                                }
+                            });
+                            ui.add(egui::Slider::new(&mut art.opacity, 0.05..=1.0).text("Opac."));
+                            let old_w = art.width_mm.max(1.0);
+                            let mut new_w = old_w;
+                            if wheel_f64(ui, "Ancho mm", &mut new_w, 5.0, 10.0, 4000.0) {
+                                let ratio = new_w / old_w;
+                                art.width_mm = new_w;
+                                art.height_mm *= ratio;
+                            }
+                        }
+                        if remove_art {
+                            self.artwork = None;
+                        }
                     });
 
                     ui.add_space(8.0);
 
-                    // --- TROQUEL Y BASE ---
+                    // --- NUEVOS TROQUELES (CAJA B1 + CATÁLOGO) ---
                     card_frame.show(ui, |ui| {
                         ui.label(RichText::new("TROQUEL Y BASE").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        let b1_btn = egui::Button::new(
+                            RichText::new("+ NUEVA CAJA B1").strong().size(12.0).color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
+                        if ui.add_sized([164.0, 28.0], b1_btn).clicked() {
+                            self.show_b1_modal = true;
+                        }
+                        if ui.add_sized([164.0, 25.0], egui::Button::new("Nuevo Troquel (Catálogo)")).clicked() {
+                            self.show_catalog_modal = true;
+                        }
                         ui.add_space(4.0);
                         let (w_mm, h_mm) = self
                             .planar
@@ -2131,24 +2492,24 @@ impl eframe::App for CadApp {
                         };
                         let base_btn = egui::Button::new(
                             RichText::new(if self.picking_base {
-                                "🎯 Clic en una cara..."
+                                "Clic en una cara..."
                             } else {
-                                "🎯 Elegir Base / Apoyo"
+                                "Elegir Base / Apoyo"
                             })
                             .color(Color32::WHITE),
                         )
                         .fill(base_btn_bg);
-                        if ui.add_sized([164.0, 26.0], base_btn).clicked() {
+                        if ui.add_sized([164.0, 25.0], base_btn).clicked() {
                             self.picking_base = !self.picking_base;
                             if self.picking_base {
                                 self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE / Apoyo.".into();
                             }
                         }
 
-                        if ui.add_sized([164.0, 24.0], egui::Button::new("↻ Girar troquel 90°")).clicked() {
+                        if ui.add_sized([164.0, 23.0], egui::Button::new("Girar troquel 90°")).clicked() {
                             self.rotate_dieline_90();
                         }
-                        if ui.add_sized([164.0, 24.0], egui::Button::new("⛶ Encajar vista")).clicked() {
+                        if ui.add_sized([164.0, 23.0], egui::Button::new("Encajar vista")).clicked() {
                             self.pending_fit = true;
                         }
                         ui.checkbox(&mut self.show_faces, "Mostrar caras");
@@ -2163,7 +2524,7 @@ impl eframe::App for CadApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).size(11.5));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let play_lbl = if self.fold_animating { "⏸" } else { "▶" };
+                                let play_lbl = if self.fold_animating { "Pausa" } else { "Animar" };
                                 if ui.small_button(play_lbl).on_hover_text("Animar plegado 3D").clicked() {
                                     self.fold_animating = !self.fold_animating;
                                     if self.fold_animating && self.view_mode == ViewMode::Mode2D {
@@ -2201,10 +2562,10 @@ impl eframe::App for CadApp {
                         wheel_f64(ui, "Grosor (mm)", &mut self.board_thickness_mm, 0.5, 0.3, 10.0);
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ .GLB")).on_hover_text("Exportar 3D glTF Binary (.glb)").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. GLB")).on_hover_text("Exportar 3D glTF Binary (.glb)").clicked() {
                                 self.action_export_glb();
                             }
-                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ .OBJ")).on_hover_text("Exportar 3D Wavefront (.obj)").clicked() {
+                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. OBJ")).on_hover_text("Exportar 3D Wavefront (.obj)").clicked() {
                                 self.action_export_obj();
                             }
                         });
@@ -2243,6 +2604,34 @@ impl eframe::App for CadApp {
                         ui.add_space(4.0);
                         ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
                         ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).show_value(false));
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- PIEZAS REUTILIZABLES ---
+                    card_frame.show(ui, |ui| {
+                        ui.label(RichText::new("PIEZAS").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.piece_name_input)
+                                .desired_width(160.0)
+                                .hint_text("Nombre de pieza..."),
+                        );
+                        if ui.add_sized([164.0, 23.0], egui::Button::new("Guardar selección")).clicked() {
+                            self.action_save_selected_piece();
+                        }
+                        if !self.saved_pieces.is_empty() {
+                            ui.add_space(4.0);
+                            let mut insert_req: Option<(String, PathBuf)> = None;
+                            for (pname, ppath) in &self.saved_pieces {
+                                if ui.add_sized([164.0, 22.0], egui::Button::new(format!("+ {pname}"))).clicked() {
+                                    insert_req = Some((pname.clone(), ppath.clone()));
+                                }
+                            }
+                            if let Some((pname, ppath)) = insert_req {
+                                self.action_insert_piece(&pname, &ppath);
+                            }
+                        }
                     });
                 });
             });
@@ -2422,7 +2811,7 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Render GPU 2D CAD Scene + Planar Faces/Cotas + Live Previews + Snap Marker + Rulers
+                // Render GPU 2D CAD Scene + Artwork Overlay + Planar Faces/Cotas + Live Previews + Snap + Rulers
                 renderer_2d::draw_cad_scene(
                     &painter,
                     canvas_rect,
@@ -2431,6 +2820,9 @@ impl eframe::App for CadApp {
                     &self.selected,
                     self.show_grid,
                 );
+                if let Some(art) = &self.artwork {
+                    renderer_2d::draw_artwork_overlay(&painter, canvas_rect, &self.cam, art);
+                }
                 renderer_2d::draw_planar_overlay(
                     &painter,
                     canvas_rect,
@@ -2453,6 +2845,8 @@ impl eframe::App for CadApp {
                 };
                 renderer_2d::draw_rulers(&painter, canvas_rect, &self.cam, ruler_cur, &mut self.ruler_cache);
             });
+
+        self.show_fase4_modals(ctx);
 
         let cpu_ms = update_start.elapsed().as_secs_f32() * 1000.0;
         self.cpu_ms_smooth = self.cpu_ms_smooth * 0.85 + cpu_ms * 0.15;
