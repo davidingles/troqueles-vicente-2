@@ -270,6 +270,112 @@ pub fn draw_dashed_line(
     }
 }
 
+/// Draws a single CAD dimension (green by default) with extension lines, scaled arrowheads,
+/// and an optional leader line when the label has been repositioned with `N`.
+pub fn draw_dimension_item(
+    p: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    p1: Vec2,
+    p2: Vec2,
+    offset: Vec2,
+    text_pos: Option<Vec2>,
+    label: &str,
+    rgb: [u8; 3],
+    dim_scale: f32,
+) {
+    let d1 = p1.add(offset);
+    let d2 = p2.add(offset);
+    let sa = cam.world_to_screen(canvas_rect, d1);
+    let sb = cam.world_to_screen(canvas_rect, d2);
+    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let ext_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 125);
+    let text_col = Color32::from_rgb(
+        rgb[0].saturating_add(45),
+        rgb[1].saturating_add(30),
+        rgb[2].saturating_add(45),
+    );
+    let stroke_w = (1.3 * dim_scale.sqrt()).clamp(1.0, 3.0);
+    let dim_stroke = Stroke::new(stroke_w, col);
+
+    // Extension lines from anchor points to displaced dimension line
+    if offset.len() > 0.15 {
+        let a0 = cam.world_to_screen(canvas_rect, p1);
+        let b0 = cam.world_to_screen(canvas_rect, p2);
+        let ext_s = Stroke::new(0.95_f32, ext_col);
+        p.line_segment([a0, sa], ext_s);
+        p.line_segment([b0, sb], ext_s);
+    }
+
+    // Main dimension line
+    p.line_segment([sa, sb], dim_stroke);
+
+    // Arrowheads at both ends scaled by `dim_scale`
+    let delta = sb - sa;
+    let len_px = delta.length();
+    let arrow_len = (9.0 * dim_scale).clamp(4.0, 32.0);
+    let arrow_w = (3.4 * dim_scale).clamp(1.6, 12.0);
+    if len_px > 2.0 {
+        let u = delta / len_px;
+        let perp = EguiVec2::new(-u.y, u.x);
+        // Arrow pointing toward sa
+        let a_base = sa + u * arrow_len;
+        p.add(egui::Shape::convex_polygon(
+            vec![sa, a_base + perp * arrow_w, a_base - perp * arrow_w],
+            col,
+            Stroke::NONE,
+        ));
+        // Arrow pointing toward sb
+        let b_base = sb - u * arrow_len;
+        p.add(egui::Shape::convex_polygon(
+            vec![sb, b_base + perp * arrow_w, b_base - perp * arrow_w],
+            col,
+            Stroke::NONE,
+        ));
+    } else {
+        p.circle_filled(sa, 2.5 * dim_scale.clamp(0.6, 2.5), col);
+        p.circle_filled(sb, 2.5 * dim_scale.clamp(0.6, 2.5), col);
+    }
+
+    let font_sz = (12.0 * dim_scale).clamp(7.5, 40.0);
+    let mid_s = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
+
+    if let Some(tp_w) = text_pos {
+        let tp_s = cam.world_to_screen(canvas_rect, tp_w);
+        // Leader line indicating where the moved number originates
+        let leader_s = Stroke::new((1.05 * dim_scale.sqrt()).clamp(0.9, 2.2), ext_col);
+        p.line_segment([mid_s, tp_s], leader_s);
+        p.circle_filled(mid_s, (2.6 * dim_scale.sqrt()).clamp(2.0, 5.0), col);
+        p.text(
+            tp_s + EguiVec2::new(0.0, -4.0),
+            Align2::CENTER_BOTTOM,
+            label,
+            FontId::proportional(font_sz),
+            text_col,
+        );
+    } else {
+        let off = (6.0 * dim_scale).clamp(4.0, 22.0);
+        let label_pos = if len_px > 2.0 {
+            let u = delta / len_px;
+            let mut n = EguiVec2::new(-u.y, u.x);
+            // Prefer above/left in screen coords (screen Y increases downward)
+            if n.y > 0.0 || (n.y.abs() < 0.01 && n.x > 0.0) {
+                n = -n;
+            }
+            mid_s + n * off
+        } else {
+            Pos2::new(mid_s.x, mid_s.y - off)
+        };
+        p.text(
+            label_pos,
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(font_sz),
+            text_col,
+        );
+    }
+}
+
 pub fn draw_cad_scene(
     painter: &Painter,
     canvas_rect: Rect,
@@ -277,6 +383,7 @@ pub fn draw_cad_scene(
     doc: &Document,
     selected_ids: &HashSet<u64>,
     show_grid: bool,
+    dim_scale: f32,
 ) {
     // 1. Pure deep black CAD background
     painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(0x05, 0x06, 0x08));
@@ -440,22 +547,19 @@ pub fn draw_cad_scene(
         }
     }
 
-    // 6. User Dimensions (Acotar)
-    let dim_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
-    let dim_stroke = Stroke::new(1.3, dim_col);
+    // 6. User Dimensions (Acotar — green by default, with scaled arrows & leader lines)
     for dim in &doc.dimensions {
-        let a = cam.world_to_screen(canvas_rect, dim.p1);
-        let b = cam.world_to_screen(canvas_rect, dim.p2);
-        p.line_segment([a, b], dim_stroke);
-        p.circle_filled(a, 2.5, dim_col);
-        p.circle_filled(b, 2.5, dim_col);
-        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
-        p.text(
-            mid,
-            Align2::CENTER_BOTTOM,
+        draw_dimension_item(
+            &p,
+            canvas_rect,
+            cam,
+            dim.p1,
+            dim.p2,
+            dim.offset,
+            dim.text_pos,
             &dim.label,
-            FontId::proportional(11.5),
-            Color32::from_rgb(0x7d, 0xd3, 0xfc),
+            dim.color,
+            dim_scale,
         );
     }
 }

@@ -94,7 +94,7 @@ impl Tool {
             Tool::Select => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Move => Color32::from_rgb(0xf5, 0x9e, 0x0b),
             Tool::Stretch => Color32::from_rgb(0x14, 0xb8, 0xa6),
-            Tool::Dimension => Color32::from_rgb(0x60, 0xa5, 0xfa),
+            Tool::Dimension => Color32::from_rgb(0x22, 0xc5, 0x5e),
             Tool::Line => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Pen => Color32::from_rgb(0xc0, 0x84, 0xfc),
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
@@ -155,6 +155,13 @@ pub enum TangentMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimMode {
+    PointToPoint,
+    OrthoVectors,
+    ChainLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveMode {
     Whole,
     Endpoint,
@@ -176,6 +183,13 @@ pub enum Draft {
     CircleCenter(Vec2),
     HandleStart(Vec2),
     DimStart(Vec2),
+    DimFirstVec(u64),
+    DimChainStart(Vec2),
+    DimPlace {
+        dims: Vec<(Vec2, Vec2, String)>,
+        anchor: Vec2,
+    },
+    DimMoveLabel(u64),
     PenNodes(Vec<Vec2>),
     FirstSeg { id: u64, click: Vec2 },
     ParallelSeg(u64),
@@ -264,6 +278,9 @@ pub struct CadApp {
     pub tangent_radius_mm: f64,
     pub tangent_use_radius: bool,
     pub tangent_snap_active: bool,
+    pub select_same_color: bool,
+    pub dim_mode: DimMode,
+    pub dim_scale: f32,
     pub transform_drag: Option<TransformDragState>,
     pub last_canvas_rect: Option<Rect>,
 
@@ -368,6 +385,9 @@ impl Default for CadApp {
             tangent_radius_mm: 20.0,
             tangent_use_radius: false,
             tangent_snap_active: false,
+            select_same_color: false,
+            dim_mode: DimMode::PointToPoint,
+            dim_scale: 1.0,
             transform_drag: None,
             last_canvas_rect: None,
             typed_buf: String::new(),
@@ -1313,11 +1333,76 @@ impl CadApp {
             return;
         }
 
+        // Tab in Tool::Select: toggle Blue (Cut) <-> Red/Magenta (Fold), or return to Blue from other colors
+        if !ctrl && !alt && self.tool == Tool::Select && ctx.input(|i| i.key_pressed(Key::Tab)) {
+            let cut_rgb = StrokeKind::Cut.default_rgb();
+            let fold_rgb = StrokeKind::Fold.default_rgb();
+            let next_rgb = if self.active_rgb == cut_rgb {
+                fold_rgb
+            } else {
+                cut_rgb
+            };
+            self.set_active_color(next_rgb, false);
+            self.status = if next_rgb == cut_rgb {
+                "Tab: color de trazo cambiado a Azul (Corte).".into()
+            } else {
+                "Tab: color de trazo cambiado a Rojo/Magenta (Hendido).".into()
+            };
+            return;
+        }
+
         // Single-key CAD shortcuts
         // Shift + M: Desplazar (Stretch)
         if shift && ctx.input(|i| i.key_pressed(Key::M)) {
             self.set_tool(Tool::Stretch);
             self.status = "Desplazar (Shift+M): arrastra un rectángulo para envolver los trazos/extremos a desplazar.".into();
+            return;
+        }
+        // M: Acotar (M×1: punto a punto · M×2: ortogonal vector-vector · M×3: línea paralelas)
+        if !shift && ctx.input(|i| i.key_pressed(Key::M)) {
+            if self.tool != Tool::Dimension {
+                self.set_tool(Tool::Dimension);
+                self.dim_mode = DimMode::PointToPoint;
+                self.status = "Acotar (M×1): Punto a punto. Pulsa M otra vez para Ortogonal vector-vector.".into();
+            } else {
+                self.draft = None;
+                self.dim_mode = match self.dim_mode {
+                    DimMode::PointToPoint => {
+                        self.status = "Acotar (M×2): Ortogonal de vector a vector. Pulsa M otra vez para Línea continua.".into();
+                        DimMode::OrthoVectors
+                    }
+                    DimMode::OrthoVectors => {
+                        self.status = "Acotar (M×3): Línea larga H/V que acota todas las paralelas que cruce.".into();
+                        DimMode::ChainLine
+                    }
+                    DimMode::ChainLine => {
+                        self.status = "Acotar (M×1): Punto a punto.".into();
+                        DimMode::PointToPoint
+                    }
+                };
+            }
+            return;
+        }
+        // N: Desplazar el número de la cota más cercana con línea indicadora
+        if !shift && ctx.input(|i| i.key_pressed(Key::N)) && self.mouse_over_canvas {
+            let pt = self.last_world_mouse;
+            let mut best: Option<(u64, f64)> = None;
+            for dim in &self.doc.dimensions {
+                let (a, b) = dim.line_endpoints();
+                let label_pt = dim.text_pos.unwrap_or_else(|| a.mid(b));
+                let d_lbl = pt.dist(label_pt);
+                let d_seg = geometry::dist_point_to_segment(pt, a, b);
+                let d = d_lbl.min(d_seg);
+                if best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((dim.id, d));
+                }
+            }
+            if let Some((dim_id, _)) = best {
+                self.draft = Some(Draft::DimMoveLabel(dim_id));
+                self.status = "Tecla N: mueve el número de la cota al lugar deseado y haz clic (o Enter). Esc: cancelar.".into();
+            } else {
+                self.status = "No hay cotas en el lienzo para mover su número.".into();
+            }
             return;
         }
         // Q: Encuadrar todo el lienzo en el viewport
@@ -1329,14 +1414,15 @@ impl CadApp {
             self.status = "Vista encuadrada al contenido (Q).".into();
             return;
         }
-        // Z: Zoom apuntando al cursor en incrementos como la ruleta del ratón (Shift+Z: alejar)
+        // Z: Zoom rápido apuntando al cursor (5 pulsaciones ≈ 10 mm en todo el viewport · Shift+Z: alejar)
         if ctx.input(|i| i.key_pressed(Key::Z)) {
             if let Some(rect) = self.last_canvas_rect {
                 let target = self.last_screen_mouse.unwrap_or_else(|| rect.center());
-                let factor = if shift { 1.0 / 1.12 } else { 1.12 };
+                let factor = if shift { 1.0 / 2.15 } else { 2.15 };
                 self.cam.zoom_at(rect, target, factor);
+                let span_mm = ((rect.width() as f64) / self.cam.zoom.max(0.05)).round();
                 self.status = format!(
-                    "Zoom {:.0}% (Z: acercar · Shift+Z: alejar).",
+                    "Zoom {:.0}% (~{span_mm:.0} mm visibles · Z: acercar · Shift+Z: alejar).",
                     (self.cam.zoom / 2.2) * 100.0
                 );
             }
@@ -1757,6 +1843,40 @@ impl CadApp {
                     }
                 }
             }
+            Some(Draft::DimPlace { dims, anchor }) => {
+                let offset = geometry::quantize_vec2_half_mm(self.last_world_mouse.sub(anchor));
+                self.doc.push_undo();
+                let count = dims.len();
+                for (p1, p2, label) in dims {
+                    let id = self.doc.alloc_id();
+                    self.doc.dimensions.push(Dimension {
+                        id,
+                        p1,
+                        p2,
+                        label,
+                        offset,
+                        text_pos: None,
+                        color: crate::model::default_dim_color(),
+                    });
+                }
+                self.doc.mark_changed();
+                self.draft = None;
+                self.selected.clear();
+                self.status = format!("{count} cota(s) fijada(s). Pulsa N cerca de un número para moverlo.");
+            }
+            Some(Draft::DimMoveLabel(dim_id)) => {
+                let target = geometry::quantize_vec2_half_mm(self.last_world_mouse);
+                if let Some(dim) = self.doc.dimensions.iter().find(|d| d.id == dim_id).cloned() {
+                    let _ = dim;
+                    self.doc.push_undo();
+                    if let Some(d_mut) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d_mut.text_pos = Some(target);
+                    }
+                    self.doc.mark_changed();
+                    self.draft = None;
+                    self.status = "Número de cota recolocado con línea indicadora.".into();
+                }
+            }
             Some(Draft::PenNodes(nodes)) if nodes.len() >= 2 => {
                 self.doc.push_undo();
                 for i in 0..(nodes.len() - 1) {
@@ -1772,6 +1892,43 @@ impl CadApp {
     fn handle_canvas_click(&mut self, world_raw: Vec2, world_snap: Vec2, hit_tol: f64, ctrl: bool, shift: bool) {
         self.typed_buf.clear();
         self.last_f_seg = None;
+        if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
+            let target = geometry::quantize_vec2_half_mm(world_raw);
+            if self.doc.dimensions.iter().any(|d| d.id == dim_id) {
+                self.doc.push_undo();
+                if let Some(d_mut) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d_mut.text_pos = Some(target);
+                }
+                self.doc.mark_changed();
+                self.draft = None;
+                self.status = "Número de cota recolocado con línea indicadora.".into();
+            } else {
+                self.draft = None;
+            }
+            return;
+        }
+        if let Some(Draft::DimPlace { dims, anchor }) = self.draft.clone() {
+            let offset = geometry::quantize_vec2_half_mm(world_raw.sub(anchor));
+            self.doc.push_undo();
+            let count = dims.len();
+            for (p1, p2, label) in dims {
+                let id = self.doc.alloc_id();
+                self.doc.dimensions.push(Dimension {
+                    id,
+                    p1,
+                    p2,
+                    label,
+                    offset,
+                    text_pos: None,
+                    color: crate::model::default_dim_color(),
+                });
+            }
+            self.doc.mark_changed();
+            self.draft = None;
+            self.selected.clear();
+            self.status = format!("{count} cota(s) colocada(s). Pulsa N cerca de un número para moverlo.");
+            return;
+        }
         if let Some(Draft::ParallelRepeat(rep)) = self.draft.clone() {
             self.doc.push_undo();
             let new_ids = self.duplicate_elements_by_delta(&rep.ids, rep.step_delta);
@@ -1817,6 +1974,34 @@ impl CadApp {
                             self.selected.insert(id);
                             self.last_anchor = None;
                             self.status = "Guía seleccionada (G: mover · P: paralelo · D/Supr: borrar).".into();
+                        }
+                    } else if self.select_same_color {
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            let target_rgb = self.doc.segments[idx].effective_rgb();
+                            let same_ids: Vec<u64> = self
+                                .doc
+                                .segments
+                                .iter()
+                                .filter(|s| s.effective_rgb() == target_rgb)
+                                .map(|s| s.id)
+                                .collect();
+                            if ctrl {
+                                let all_in = same_ids.iter().all(|sid| self.selected.contains(sid));
+                                if all_in {
+                                    for sid in &same_ids {
+                                        self.selected.remove(sid);
+                                    }
+                                    self.status = format!("Color deseleccionado ({} seleccionado(s)).", self.selected.len());
+                                } else {
+                                    self.selected.extend(same_ids);
+                                    self.status = format!("Mismo color añadido ({} trazo(s) seleccionado(s)).", self.selected.len());
+                                }
+                            } else {
+                                self.selected.clear();
+                                self.selected.extend(same_ids);
+                                self.last_anchor = Some(id);
+                                self.status = format!("Mismo color: {} trazo(s) seleccionado(s).", self.selected.len());
+                            }
                         }
                     } else if ctrl {
                         if !self.selected.remove(&id) {
@@ -2002,33 +2187,87 @@ impl CadApp {
                     self.status = "Primera esquina del asa fijada. Clic en la esquina opuesta.".into();
                 }
             }
-            Tool::Dimension => {
-                if let Some(Draft::DimStart(start)) = self.draft {
-                    let d = world_snap.sub(start);
-                    let end = if d.x.abs() >= d.y.abs() {
-                        Vec2::new(world_snap.x, start.y)
+            Tool::Dimension => match self.dim_mode {
+                DimMode::PointToPoint => {
+                    if let Some(Draft::DimStart(start)) = self.draft {
+                        let end = if self.ortho_mode || shift {
+                            geometry::snap_ortho_45(start, world_snap)
+                        } else {
+                            world_snap
+                        };
+                        let len = start.dist(end);
+                        if len >= 0.25 {
+                            self.draft = Some(Draft::DimPlace {
+                                dims: vec![(start, end, format!("{len:.1} mm"))],
+                                anchor: start.mid(end),
+                            });
+                            self.status = format!("Cota {len:.1} mm lista: desplázala donde quieras y haz clic para soltarla.");
+                        }
                     } else {
-                        Vec2::new(start.x, world_snap.y)
-                    };
-                    let len = start.dist(end);
-                    if len >= 0.5 {
-                        self.doc.push_undo();
-                        let id = self.doc.alloc_id();
-                        self.doc.dimensions.push(Dimension {
-                            id,
-                            p1: start,
-                            p2: end,
-                            label: format!("{len:.1} mm"),
-                        });
-                        self.doc.mark_changed();
-                        self.draft = None;
-                        self.status = format!("Cota {:.1} mm añadida.", len);
+                        self.draft = Some(Draft::DimStart(world_snap));
+                        self.status = "Acotar (M×1): 1º punto fijado. Haz clic en el 2º punto.".into();
                     }
-                } else {
-                    self.draft = Some(Draft::DimStart(world_snap));
-                    self.status = "Inicio de cota fijado. Clic en el extremo final.".into();
                 }
-            }
+                DimMode::OrthoVectors => {
+                    if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
+                        if let Some(Draft::DimFirstVec(id1)) = self.draft {
+                            if id1 == id {
+                                self.status = "Selecciona un segundo vector distinto.".into();
+                                return;
+                            }
+                            if let (Some(i1), Some(i2)) = (self.doc.find_segment_index(id1), self.doc.find_segment_index(id)) {
+                                let s1 = self.doc.segments[i1].clone();
+                                let s2 = self.doc.segments[i2].clone();
+                                if let Some((p1, p2, d)) = geometry::ortho_dimension_between_segments(&s1, &s2) {
+                                    self.selected.clear();
+                                    self.draft = Some(Draft::DimPlace {
+                                        dims: vec![(p1, p2, format!("{d:.1} mm"))],
+                                        anchor: p1.mid(p2),
+                                    });
+                                    self.status = format!("Cota ortogonal {d:.1} mm lista: desplázala y haz clic para soltarla.");
+                                } else {
+                                    self.draft = None;
+                                    self.selected.clear();
+                                    self.status = "Los dos vectores están superpuestos (distancia 0 mm).".into();
+                                }
+                            }
+                        } else {
+                            self.draft = Some(Draft::DimFirstVec(id));
+                            self.selected.clear();
+                            self.selected.insert(id);
+                            self.status = "Acotar (M×2): 1º vector seleccionado. Haz clic cerca del 2º vector.".into();
+                        }
+                    } else {
+                        self.status = "No hay vectores en el lienzo.".into();
+                    }
+                }
+                DimMode::ChainLine => {
+                    if let Some(Draft::DimChainStart(start)) = self.draft {
+                        let (is_horiz, chain) = geometry::chain_parallel_dimensions(&self.doc, start, world_raw);
+                        if chain.is_empty() {
+                            self.draft = None;
+                            self.status = "La línea no cruzó al menos 2 trazos paralelos. Inténtalo de nuevo.".into();
+                        } else {
+                            let dims: Vec<(Vec2, Vec2, String)> = chain
+                                .iter()
+                                .map(|&(p1, p2, d)| (p1, p2, format!("{d:.1} mm")))
+                                .collect();
+                            let first_p = chain.first().unwrap().0;
+                            let last_p = chain.last().unwrap().1;
+                            let anchor = first_p.mid(last_p);
+                            let count = dims.len();
+                            self.draft = Some(Draft::DimPlace { dims, anchor });
+                            self.status = format!(
+                                "Cadena {} ({count} cotas) lista: desplázala y haz clic para soltarla.",
+                                if is_horiz { "horizontal" } else { "vertical" }
+                            );
+                        }
+                    } else {
+                        self.draft = Some(Draft::DimChainStart(world_snap));
+                        self.status = "Acotar (M×3): inicio fijado. Traza una línea larga H o V cruzando las líneas paralelas.".into();
+                    }
+                }
+            },
             Tool::Pen => {
                 if let Some(Draft::PenNodes(mut nodes)) = self.draft.take() {
                     let pt = if (self.ortho_mode || shift) && !nodes.is_empty() {
@@ -2911,12 +3150,108 @@ impl CadApp {
                 );
             }
             Draft::DimStart(start) => {
-                let d = world_cur.sub(*start);
-                let end = if d.x.abs() >= d.y.abs() { Vec2::new(world_cur.x, start.y) } else { Vec2::new(start.x, world_cur.y) };
-                let a = self.cam.world_to_screen(canvas_rect, *start);
-                let b = self.cam.world_to_screen(canvas_rect, end);
-                p.line_segment([a, b], Stroke::new(1.6, cyan));
-                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} mm", start.dist(end)), FontId::proportional(12.0), cyan);
+                let end = if self.ortho_mode || shift {
+                    geometry::snap_ortho_45(*start, world_cur)
+                } else {
+                    world_cur
+                };
+                let len = start.dist(end);
+                renderer_2d::draw_dimension_item(
+                    &p,
+                    canvas_rect,
+                    &self.cam,
+                    *start,
+                    end,
+                    Vec2::ZERO,
+                    None,
+                    &format!("{len:.1} mm"),
+                    crate::model::default_dim_color(),
+                    self.dim_scale,
+                );
+            }
+            Draft::DimFirstVec(id1) => {
+                if let Some(id2) = self.spatial.clone_nearest_readonly(&self.doc, self.last_world_mouse) {
+                    if id2 != *id1 {
+                        if let (Some(i1), Some(i2)) = (self.doc.find_segment_index(*id1), self.doc.find_segment_index(id2)) {
+                            if let Some((p1, p2, d)) = geometry::ortho_dimension_between_segments(&self.doc.segments[i1], &self.doc.segments[i2]) {
+                                renderer_2d::draw_dimension_item(
+                                    &p,
+                                    canvas_rect,
+                                    &self.cam,
+                                    p1,
+                                    p2,
+                                    Vec2::ZERO,
+                                    None,
+                                    &format!("{d:.1} mm"),
+                                    crate::model::default_dim_color(),
+                                    self.dim_scale,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Draft::DimChainStart(start) => {
+                let (is_horiz, chain) = geometry::chain_parallel_dimensions(&self.doc, *start, self.last_world_mouse);
+                let end_scan = if is_horiz {
+                    Vec2::new(self.last_world_mouse.x, start.y)
+                } else {
+                    Vec2::new(start.x, self.last_world_mouse.y)
+                };
+                let sa = self.cam.world_to_screen(canvas_rect, *start);
+                let sb = self.cam.world_to_screen(canvas_rect, end_scan);
+                let green = Color32::from_rgb(0x22, 0xc5, 0x5e);
+                draw_dashed_line(&p, sa, sb, Stroke::new(1.4_f32, green), 6.0, 4.0);
+                for (p1, p2, d) in chain {
+                    renderer_2d::draw_dimension_item(
+                        &p,
+                        canvas_rect,
+                        &self.cam,
+                        p1,
+                        p2,
+                        Vec2::ZERO,
+                        None,
+                        &format!("{d:.1} mm"),
+                        crate::model::default_dim_color(),
+                        self.dim_scale,
+                    );
+                }
+            }
+            Draft::DimPlace { dims, anchor } => {
+                let offset = geometry::quantize_vec2_half_mm(self.last_world_mouse.sub(*anchor));
+                for (p1, p2, label) in dims {
+                    renderer_2d::draw_dimension_item(
+                        &p,
+                        canvas_rect,
+                        &self.cam,
+                        *p1,
+                        *p2,
+                        offset,
+                        None,
+                        label,
+                        crate::model::default_dim_color(),
+                        self.dim_scale,
+                    );
+                }
+            }
+            Draft::DimMoveLabel(dim_id) => {
+                if let Some(dim) = self.doc.dimensions.iter().find(|d| d.id == *dim_id) {
+                    let target = geometry::quantize_vec2_half_mm(self.last_world_mouse);
+                    let mid = dim.line_midpoint();
+                    let sm = self.cam.world_to_screen(canvas_rect, mid);
+                    let st = self.cam.world_to_screen(canvas_rect, target);
+                    let col = Color32::from_rgb(0x4a, 0xde, 0x80);
+                    draw_dashed_line(&p, sm, st, Stroke::new(1.4_f32, col), 5.0, 3.0);
+                    p.circle_filled(sm, 3.0, col);
+                    let font_sz = (12.0 * self.dim_scale).clamp(7.5, 40.0);
+                    p.text(
+                        st + EguiVec2::new(0.0, -4.0),
+                        Align2::CENTER_BOTTOM,
+                        &dim.label,
+                        FontId::proportional(font_sz),
+                        col,
+                    );
+                }
             }
             Draft::PenNodes(nodes) => {
                 for i in 0..nodes.len().saturating_sub(1) {
@@ -4579,6 +4914,56 @@ impl eframe::App for CadApp {
                     ui.separator();
 
                     match self.tool {
+                        Tool::Select => {
+                            if ui.checkbox(&mut self.select_same_color, "Mismo color").changed()
+                                && self.select_same_color
+                                && !self.selected.is_empty()
+                            {
+                                let colors: HashSet<[u8; 3]> = self
+                                    .doc
+                                    .segments
+                                    .iter()
+                                    .filter(|s| self.selected.contains(&s.id))
+                                    .map(|s| s.effective_rgb())
+                                    .collect();
+                                if !colors.is_empty() {
+                                    for s in &self.doc.segments {
+                                        if colors.contains(&s.effective_rgb()) {
+                                            self.selected.insert(s.id);
+                                        }
+                                    }
+                                    self.status = format!(
+                                        "Mismo color: {} trazo(s) seleccionado(s).",
+                                        self.selected.len()
+                                    );
+                                }
+                            }
+                        }
+                        Tool::Dimension => {
+                            let mut m1 = self.dim_mode == DimMode::PointToPoint;
+                            if ui.checkbox(&mut m1, "Punto a punto (M×1)").clicked() {
+                                self.dim_mode = DimMode::PointToPoint;
+                                self.draft = None;
+                            }
+                            let mut m2 = self.dim_mode == DimMode::OrthoVectors;
+                            if ui.checkbox(&mut m2, "Ortogonal vector-vector (M×2)").clicked() {
+                                self.dim_mode = DimMode::OrthoVectors;
+                                self.draft = None;
+                            }
+                            let mut m3 = self.dim_mode == DimMode::ChainLine;
+                            if ui.checkbox(&mut m3, "Línea paralelas (M×3)").clicked() {
+                                self.dim_mode = DimMode::ChainLine;
+                                self.draft = None;
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Tamaño").size(12.5).color(Color32::from_rgb(0xcb, 0xd5, 0xe1)));
+                            ui.add(
+                                egui::Slider::new(&mut self.dim_scale, 0.5..=3.0)
+                                    .step_by(0.1)
+                                    .show_value(true)
+                                    .suffix("×"),
+                            );
+                        }
                         Tool::Line => {
                             if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.1, 10000.0) {
                                 self.line_use_len = true;
@@ -4718,10 +5103,10 @@ impl eframe::App for CadApp {
                         }
                         Tool::Zoom => {
                             if ui.button(RichText::new("Acercar (+)").size(13.5)).clicked() {
-                                self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 80.0);
+                                self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 300.0);
                             }
                             if ui.button(RichText::new("Alejar (-)").size(13.5)).clicked() {
-                                self.cam.zoom = (self.cam.zoom / 1.35).clamp(0.05, 80.0);
+                                self.cam.zoom = (self.cam.zoom / 1.35).clamp(0.05, 300.0);
                             }
                             let fit_btn = egui::Button::new(
                                 RichText::new("Encuadrar todo (Q)").size(13.5).strong().color(Color32::WHITE),
@@ -4760,7 +5145,8 @@ impl eframe::App for CadApp {
 
                     ui.separator();
                     let hint = match self.tool {
-                        Tool::Select => "Clic (incluso en vacío): trazo más cercano · Shift+clic: añadir unidos progresivamente · Ctrl+clic: sumar/quitar · Arrastrar: cuadro · Z: zoom al cursor · Q: encuadrar.",
+                        Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · Z: zoom rápido al cursor · Q: encuadrar.",
+                        Tool::Dimension => "M×1: punto a punto · M×2: ortogonal vector-vector · M×3: línea H/V acota todas las paralelas · Desplaza antes de soltar · N: mover número con línea.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic.",
@@ -5319,9 +5705,11 @@ impl eframe::App for CadApp {
                 // Left-drag marquee for Select / Transform (outside box) / Erase / ErasePartial / Stretch / Zoom
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
+                let is_dim_modal = matches!(self.draft, Some(Draft::DimMoveLabel(_) | Draft::DimPlace { .. }));
                 let marquee_tool = !self.picking_base
                     && !is_ruler_drag
                     && !is_parallel_repeat
+                    && !is_dim_modal
                     && !transform_handle_active
                     && (matches!(
                         self.tool,
@@ -5485,6 +5873,7 @@ impl eframe::App for CadApp {
                     &self.doc,
                     &self.selected,
                     self.show_grid,
+                    self.dim_scale,
                 );
                 if let Some(art) = &self.artwork {
                     renderer_2d::draw_artwork_overlay(&painter, canvas_rect, &self.cam, art);

@@ -187,12 +187,41 @@ pub struct BezierPath {
     pub closed: bool,
 }
 
+pub fn default_dim_color() -> [u8; 3] {
+    [0x22, 0xc5, 0x5e] // #22c55e Verde por defecto para cotas
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dimension {
     pub id: u64,
     pub p1: Vec2,
     pub p2: Vec2,
     pub label: String,
+    #[serde(default)]
+    pub offset: Vec2,
+    #[serde(default)]
+    pub text_pos: Option<Vec2>,
+    #[serde(default = "default_dim_color")]
+    pub color: [u8; 3],
+}
+
+impl Default for Vec2 {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl Dimension {
+    #[inline]
+    pub fn line_endpoints(&self) -> (Vec2, Vec2) {
+        (self.p1.add(self.offset), self.p2.add(self.offset))
+    }
+
+    #[inline]
+    pub fn line_midpoint(&self) -> Vec2 {
+        let (a, b) = self.line_endpoints();
+        a.mid(b)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -406,7 +435,7 @@ impl Camera2D {
 
     pub fn zoom_at(&mut self, rect: egui::Rect, screen_pos: egui::Pos2, factor: f64) {
         let before = self.screen_to_world(rect, screen_pos);
-        self.zoom = (self.zoom * factor).clamp(0.05, 80.0);
+        self.zoom = (self.zoom * factor).clamp(0.05, 300.0);
         let after = self.screen_to_world(rect, screen_pos);
         self.center.x += before.x - after.x;
         self.center.y += before.y - after.y;

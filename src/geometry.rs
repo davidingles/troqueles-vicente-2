@@ -1964,6 +1964,135 @@ pub fn add_polygon_contour(
     ids
 }
 
+// ============================================================================
+// DIMENSIONS (M×2: ORTHO VECTOR-TO-VECTOR, M×3: CHAIN PARALLEL SCAN)
+// ============================================================================
+
+/// M×2) Computes an orthogonal dimension `(p1, p2, dist)` between two segments.
+pub fn ortho_dimension_between_segments(s1: &Segment, s2: &Segment) -> Option<(Vec2, Vec2, f64)> {
+    let u1 = s1.p2.sub(s1.p1).normalized()?;
+    let u2 = s2.p2.sub(s2.p1).normalized()?;
+    let m1 = s1.midpoint();
+    let m2 = s2.midpoint();
+
+    // Parallel segments -> exact perpendicular distance between their supporting lines
+    if u1.cross(u2).abs() < 0.05 {
+        // Pick anchor along overlapping projection span for a clean visual placement
+        let t1_a = s1.p1.sub(s1.p1).dot(u1);
+        let t1_b = s1.p2.sub(s1.p1).dot(u1);
+        let t2_a = s2.p1.sub(s1.p1).dot(u1);
+        let t2_b = s2.p2.sub(s1.p1).dot(u1);
+        let lo = t1_a.min(t1_b).max(t2_a.min(t2_b));
+        let hi = t1_a.max(t1_b).min(t2_a.max(t2_b));
+        let t_mid = if hi >= lo {
+            0.5 * (lo + hi)
+        } else {
+            0.5 * (t1_a + t1_b)
+        };
+        let p1 = s1.p1.add(u1.scale(t_mid));
+        let p2 = project_point_to_line(p1, s2.p1, u2);
+        let d = p1.dist(p2);
+        if d < 0.05 {
+            return None;
+        }
+        return Some((p1, p2, d));
+    }
+
+    // Non-parallel: orthogonal H or V distance between midpoints
+    let dx = (m2.x - m1.x).abs();
+    let dy = (m2.y - m1.y).abs();
+    if dx >= dy && dx >= 0.05 {
+        let y = 0.5 * (m1.y + m2.y);
+        let p1 = Vec2::new(m1.x, y);
+        let p2 = Vec2::new(m2.x, y);
+        Some((p1, p2, dx))
+    } else if dy >= 0.05 {
+        let x = 0.5 * (m1.x + m2.x);
+        let p1 = Vec2::new(x, m1.y);
+        let p2 = Vec2::new(x, m2.y);
+        Some((p1, p2, dy))
+    } else {
+        None
+    }
+}
+
+/// M×3) Casts a long Horizontal or Vertical scan line from `a` to `b`, finds all parallel
+/// segments crossed along the way, and returns `(is_horizontal, consecutive_dims)`.
+pub fn chain_parallel_dimensions(doc: &Document, a: Vec2, b: Vec2) -> (bool, Vec<(Vec2, Vec2, f64)>) {
+    let d = b.sub(a);
+    let is_horiz = d.x.abs() >= d.y.abs();
+    let mut hits: Vec<(f64, Vec2)> = Vec::new();
+
+    if is_horiz {
+        let y0 = a.y;
+        let x_min = a.x.min(b.x);
+        let x_max = a.x.max(b.x);
+        if x_max - x_min < 0.5 {
+            return (true, Vec::new());
+        }
+        for s in &doc.segments {
+            let dir = s.p2.sub(s.p1);
+            // Must be predominantly vertical (parallel vertical lines crossed by horizontal scan)
+            if dir.y.abs() < 0.2 || dir.x.abs() > dir.y.abs() * 0.35 {
+                continue;
+            }
+            let sy_min = s.p1.y.min(s.p2.y);
+            let sy_max = s.p1.y.max(s.p2.y);
+            if y0 < sy_min - 0.1 || y0 > sy_max + 0.1 {
+                continue;
+            }
+            let t = (y0 - s.p1.y) / dir.y;
+            let xc = s.p1.x + t * dir.x;
+            if xc >= x_min - 0.1 && xc <= x_max + 0.1 {
+                hits.push((xc, Vec2::new(xc, y0)));
+            }
+        }
+    } else {
+        let x0 = a.x;
+        let y_min = a.y.min(b.y);
+        let y_max = a.y.max(b.y);
+        if y_max - y_min < 0.5 {
+            return (false, Vec::new());
+        }
+        for s in &doc.segments {
+            let dir = s.p2.sub(s.p1);
+            // Must be predominantly horizontal (parallel horizontal lines crossed by vertical scan)
+            if dir.x.abs() < 0.2 || dir.y.abs() > dir.x.abs() * 0.35 {
+                continue;
+            }
+            let sx_min = s.p1.x.min(s.p2.x);
+            let sx_max = s.p1.x.max(s.p2.x);
+            if x0 < sx_min - 0.1 || x0 > sx_max + 0.1 {
+                continue;
+            }
+            let t = (x0 - s.p1.x) / dir.x;
+            let yc = s.p1.y + t * dir.y;
+            if yc >= y_min - 0.1 && yc <= y_max + 0.1 {
+                hits.push((yc, Vec2::new(x0, yc)));
+            }
+        }
+    }
+
+    hits.sort_by(|u, v| u.0.partial_cmp(&v.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Deduplicate crossings closer than 0.25 mm
+    let mut unique: Vec<Vec2> = Vec::new();
+    for (_, pt) in hits {
+        if unique.last().map_or(true, |last| last.dist(pt) > 0.25) {
+            unique.push(pt);
+        }
+    }
+    let mut dims = Vec::new();
+    for i in 0..unique.len().saturating_sub(1) {
+        let p1 = unique[i];
+        let p2 = unique[i + 1];
+        let dist = p1.dist(p2);
+        if dist >= 0.25 {
+            dims.push((p1, p2, dist));
+        }
+    }
+    (is_horiz, dims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2246,5 +2375,24 @@ mod tests {
 
         // Inward -35 mm -> collapses (height 60 -> -10)
         assert!(offset_closed_polygon(&rect, -35.0).is_err());
+    }
+
+    #[test]
+    fn ortho_and_chain_dimensions_measure_parallel_lines() {
+        let mut doc = Document::new();
+        let v1 = doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        let v2 = doc.add_segment(Vec2::new(35.0, 0.0), Vec2::new(35.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        let _v3 = doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+
+        let (p1, p2, d) = ortho_dimension_between_segments(&doc.segments[0], &doc.segments[1]).unwrap();
+        assert!((d - 35.0).abs() < 1e-4);
+        assert!((p1.y - p2.y).abs() < 1e-4);
+        let _ = (v1, v2);
+
+        let (is_h, chain) = chain_parallel_dimensions(&doc, Vec2::new(-10.0, 50.0), Vec2::new(120.0, 50.0));
+        assert!(is_h);
+        assert_eq!(chain.len(), 2);
+        assert!((chain[0].2 - 35.0).abs() < 1e-4);
+        assert!((chain[1].2 - 65.0).abs() < 1e-4);
     }
 }
