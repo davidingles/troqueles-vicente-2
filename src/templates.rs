@@ -1,7 +1,93 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::io_cad;
 use crate::model::{Document, Segment, StrokeKind, Vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatalogCategory {
+    Estuches,
+    Bandejas,
+    Cajas,
+    PackMaster,
+    Otros,
+}
+
+impl CatalogCategory {
+    pub const ALL: [Self; 5] = [
+        Self::Estuches,
+        Self::Bandejas,
+        Self::Cajas,
+        Self::PackMaster,
+        Self::Otros,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Estuches => "Estuches",
+            Self::Bandejas => "Bandejas",
+            Self::Cajas => "Cajas",
+            Self::PackMaster => "Pack Master",
+            Self::Otros => "Otros",
+        }
+    }
+
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            Self::Estuches => "estuches",
+            Self::Bandejas => "bandejas",
+            Self::Cajas => "cajas",
+            Self::PackMaster => "pack-master",
+            Self::Otros => "otros",
+        }
+    }
+
+    pub fn accent_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Estuches => [0xc0, 0x84, 0xfc],   // Violeta
+            Self::Bandejas => [0x34, 0xd3, 0x99],   // Esmeralda
+            Self::Cajas => [0x38, 0xbd, 0xf8],      // Cian
+            Self::PackMaster => [0xfb, 0x92, 0x3c], // Naranja
+            Self::Otros => [0xf4, 0x72, 0xb6],      // Rosa
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltInModel {
+    // Estuches
+    TuckBox0215,
+    AutoBottom0713,
+    // Bandejas
+    AutoTray0421,
+    DisplayTray0422,
+    SimpleTray0401,
+    // Cajas
+    B1WithSetback0201,
+    B1NoSetback0201,
+    OverlapFlapBox0203,
+    // Pack Master
+    WrapAround0409,
+    PackMasterTray,
+    // Otros
+    SlottedDivider,
+    Sleeve0501,
+}
+
+#[derive(Debug, Clone)]
+pub enum CatalogSource {
+    BuiltIn(BuiltInModel),
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub code: String,
+    pub name: String,
+    pub description: String,
+    pub category: CatalogCategory,
+    pub source: CatalogSource,
+}
 
 #[derive(Debug, Clone)]
 pub struct B1Params {
@@ -397,6 +483,300 @@ pub fn load_piece_segments(path: &Path) -> Result<Vec<Segment>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Error leyendo pieza: {e}"))?;
     let doc: Document = serde_json::from_str(&text).map_err(|e| format!("Pieza inválida: {e}"))?;
     Ok(doc.segments)
+}
+
+// ============================================================================
+// DATABASE OF DIELINES (5 CATEGORIES: ESTUCHES, BANDEJAS, CAJAS, PACK MASTER, OTROS)
+// ============================================================================
+
+pub fn modelos_root_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("modelos");
+        }
+    }
+    PathBuf::from("modelos")
+}
+
+/// Generates a Sleeve / Funda deslizante (FEFCO 0501).
+pub fn generate_sleeve(l: f64, w: f64, h: f64, glue: f64) -> Document {
+    let mut doc = Document::new();
+    let xs = [0.0, l, l + h, 2.0 * l + h, 2.0 * l + 2.0 * h];
+    // Glue tab
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, w), StrokeKind::Fold, None, None);
+    doc.add_segment(Vec2::new(0.0, w), Vec2::new(-glue, w - 4.0), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-glue, w - 4.0), Vec2::new(-glue, 4.0), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-glue, 4.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+    // Vertical folds + right cut
+    for i in 1..4 {
+        doc.add_segment(Vec2::new(xs[i], 0.0), Vec2::new(xs[i], w), StrokeKind::Fold, None, None);
+    }
+    doc.add_segment(Vec2::new(xs[4], 0.0), Vec2::new(xs[4], w), StrokeKind::Cut, None, None);
+    // Top and bottom outer cuts
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(xs[4], 0.0), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(0.0, w), Vec2::new(xs[4], w), StrokeKind::Cut, None, None);
+    center_document(&mut doc);
+    doc
+}
+
+/// Generates a Wrap-Around Pack Master box (FEFCO 0409).
+pub fn generate_wrap_around(l: f64, w: f64, h: f64) -> Document {
+    let mut doc = Document::new();
+    let ys = [0.0, w, w + h, 2.0 * w + h, 2.0 * w + 2.0 * h];
+    let flap = (w * 0.48).min(h * 0.85).max(20.0);
+    // Main horizontal wrap panels
+    for i in 1..4 {
+        doc.add_segment(Vec2::new(0.0, ys[i]), Vec2::new(l, ys[i]), StrokeKind::Fold, None, None);
+    }
+    doc.add_segment(Vec2::new(0.0, ys[0]), Vec2::new(l, ys[0]), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(0.0, ys[4]), Vec2::new(l, ys[4]), StrokeKind::Cut, None, None);
+    // Side flaps on every panel
+    for i in 0..4 {
+        let y0 = ys[i];
+        let y1 = ys[i + 1];
+        let fl = if i % 2 == 0 { flap } else { flap * 0.8 };
+        // Left side
+        doc.add_segment(Vec2::new(0.0, y0), Vec2::new(0.0, y1), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, y0 + 2.0), Vec2::new(-fl, y0 + 2.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-fl, y0 + 2.0), Vec2::new(-fl, y1 - 2.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-fl, y1 - 2.0), Vec2::new(0.0, y1 - 2.0), StrokeKind::Cut, None, None);
+        // Right side
+        doc.add_segment(Vec2::new(l, y0), Vec2::new(l, y1), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(l, y0 + 2.0), Vec2::new(l + fl, y0 + 2.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(l + fl, y0 + 2.0), Vec2::new(l + fl, y1 - 2.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(l + fl, y1 - 2.0), Vec2::new(l, y1 - 2.0), StrokeKind::Cut, None, None);
+    }
+    center_document(&mut doc);
+    doc
+}
+
+/// Generates a simple 4-wall open tray (FEFCO 0401) without corner ears.
+pub fn generate_simple_tray(l: f64, w: f64, h: f64) -> Document {
+    let mut doc = Document::new();
+    // Base
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(l, 0.0), StrokeKind::Fold, None, None);
+    doc.add_segment(Vec2::new(l, 0.0), Vec2::new(l, w), StrokeKind::Fold, None, None);
+    doc.add_segment(Vec2::new(l, w), Vec2::new(0.0, w), StrokeKind::Fold, None, None);
+    doc.add_segment(Vec2::new(0.0, w), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+    // 4 walls
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -h), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(0.0, -h), Vec2::new(l, -h), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(l, -h), Vec2::new(l, 0.0), StrokeKind::Cut, None, None);
+
+    doc.add_segment(Vec2::new(0.0, w), Vec2::new(0.0, w + h), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(0.0, w + h), Vec2::new(l, w + h), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(l, w + h), Vec2::new(l, w), StrokeKind::Cut, None, None);
+
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-h, 0.0), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-h, 0.0), Vec2::new(-h, w), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-h, w), Vec2::new(0.0, w), StrokeKind::Cut, None, None);
+
+    doc.add_segment(Vec2::new(l, 0.0), Vec2::new(l + h, 0.0), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(l + h, 0.0), Vec2::new(l + h, w), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(l + h, w), Vec2::new(l, w), StrokeKind::Cut, None, None);
+    center_document(&mut doc);
+    doc
+}
+
+pub fn generate_builtin_model(
+    model: BuiltInModel,
+    b1: &B1Params,
+    tray: &TrayParams,
+    tuck: &TuckBoxParams,
+    div: &DividerParams,
+) -> Document {
+    match model {
+        BuiltInModel::TuckBox0215 => generate_tuck_box(tuck),
+        BuiltInModel::AutoBottom0713 => {
+            let mut p = tuck.clone();
+            p.tuck_mm = (p.tuck_mm * 1.25).min(50.0);
+            generate_tuck_box(&p)
+        }
+        BuiltInModel::AutoTray0421 => generate_tray(tray),
+        BuiltInModel::DisplayTray0422 => {
+            let mut p = tray.clone();
+            p.height_mm = (p.height_mm * 1.35).min(300.0);
+            generate_tray(&p)
+        }
+        BuiltInModel::SimpleTray0401 => generate_simple_tray(tray.length_mm, tray.width_mm, tray.height_mm),
+        BuiltInModel::B1WithSetback0201 => generate_b1_box(b1),
+        BuiltInModel::B1NoSetback0201 => {
+            let mut p = b1.clone();
+            p.setback_mm = 0.0;
+            generate_b1_box(&p)
+        }
+        BuiltInModel::OverlapFlapBox0203 => {
+            let mut p = b1.clone();
+            p.setback_mm = 0.0;
+            p.slot_gap_mm = 2.0;
+            generate_b1_box(&p)
+        }
+        BuiltInModel::WrapAround0409 => generate_wrap_around(b1.length_mm, b1.width_mm, b1.height_mm),
+        BuiltInModel::PackMasterTray => {
+            let mut p = tray.clone();
+            p.length_mm = p.length_mm.max(320.0);
+            p.width_mm = p.width_mm.max(220.0);
+            generate_tray(&p)
+        }
+        BuiltInModel::SlottedDivider => generate_divider(div),
+        BuiltInModel::Sleeve0501 => generate_sleeve(tuck.length_mm, tuck.height_mm, tuck.width_mm, tuck.glue_tab_mm),
+    }
+}
+
+pub fn save_doc_to_database(cat: CatalogCategory, name: &str, doc: &Document) -> Result<PathBuf, String> {
+    if doc.segments.is_empty() {
+        return Err("El lienzo está vacío; dibuja o carga un troquel primero.".into());
+    }
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+        .collect();
+    if clean.is_empty() {
+        return Err("Escribe un nombre válido para guardar en la base de datos.".into());
+    }
+    let dir = modelos_root_dir().join(cat.folder_name());
+    fs::create_dir_all(&dir).map_err(|e| format!("Error creando carpeta de modelos: {e}"))?;
+    let path = dir.join(format!("{clean}.svg"));
+    let svg = io_cad::export_svg_1to1(doc);
+    fs::write(&path, svg).map_err(|e| format!("Error guardando troquel: {e}"))?;
+    Ok(path)
+}
+
+pub fn list_database_entries(cat: CatalogCategory) -> Vec<CatalogEntry> {
+    let mut entries = match cat {
+        CatalogCategory::Estuches => vec![
+            CatalogEntry {
+                code: "FEFCO 0215".into(),
+                name: "Estuche con Lengüeta".into(),
+                description: "Estuche estándar con tapa superior/inferior y solapas guardapolvo.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::TuckBox0215),
+            },
+            CatalogEntry {
+                code: "FEFCO 0713".into(),
+                name: "Estuche Fondo Automático".into(),
+                description: "Estuche de montaje rápido con lengüeta reforzada.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::AutoBottom0713),
+            },
+        ],
+        CatalogCategory::Bandejas => vec![
+            CatalogEntry {
+                code: "FEFCO 0421".into(),
+                name: "Bandeja Automontable 4 Paredes".into(),
+                description: "Bandeja con orejas de bloqueo en las 4 esquinas (sin cola).".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::AutoTray0421),
+            },
+            CatalogEntry {
+                code: "FEFCO 0422".into(),
+                name: "Bandeja Expositora Alta".into(),
+                description: "Bandeja automontable de pared alta para lineal / PLV.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::DisplayTray0422),
+            },
+            CatalogEntry {
+                code: "FEFCO 0401".into(),
+                name: "Bandeja Simple 4 Paredes".into(),
+                description: "Base central con 4 paredes plegables a 90°.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::SimpleTray0401),
+            },
+        ],
+        CatalogCategory::Cajas => vec![
+            CatalogEntry {
+                code: "FEFCO 0201".into(),
+                name: "Caja Americana B1 (Con Retranqueos)".into(),
+                description: "Caja americana estándar 4 paneles, cola, ranuras y retranqueos.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::B1WithSetback0201),
+            },
+            CatalogEntry {
+                code: "FEFCO 0201-S".into(),
+                name: "Caja Americana B1 (Sin Retranqueos)".into(),
+                description: "Caja americana B1 con solapas al ras sin retranqueo.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::B1NoSetback0201),
+            },
+            CatalogEntry {
+                code: "FEFCO 0203".into(),
+                name: "Caja Solapas Solapadas".into(),
+                description: "Caja de transporte reforzada con ranura estrecha.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::OverlapFlapBox0203),
+            },
+        ],
+        CatalogCategory::PackMaster => vec![
+            CatalogEntry {
+                code: "FEFCO 0409".into(),
+                name: "Pack Master Wrap-Around".into(),
+                description: "Envolvente industrial de 4 caras con solapas laterales para encajado automático.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::WrapAround0409),
+            },
+            CatalogEntry {
+                code: "PM-TRAY".into(),
+                name: "Bandeja Pack Master Agrupación".into(),
+                description: "Bandeja robusta de gran formato para agrupación logística.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::PackMasterTray),
+            },
+        ],
+        CatalogCategory::Otros => vec![
+            CatalogEntry {
+                code: "DIV-01".into(),
+                name: "Separador / Rejilla con Ranuras".into(),
+                description: "Divisor interior de cartón con ranuras equidistantes.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::SlottedDivider),
+            },
+            CatalogEntry {
+                code: "FEFCO 0501".into(),
+                name: "Funda / Faja Deslizante (Sleeve)".into(),
+                description: "Faja envolvente abierta por los extremos con solapa de pegado.".into(),
+                category: cat,
+                source: CatalogSource::BuiltIn(BuiltInModel::Sleeve0501),
+            },
+        ],
+    };
+
+    // Scan local database folder `modelos/<categoria>/*.svg|*.dxf`
+    let dir = modelos_root_dir().join(cat.folder_name());
+    if let Ok(read_dir) = fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                    Some("svg") | Some("dxf")
+                )
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("troquel")
+                .to_string();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("SVG")
+                .to_ascii_uppercase();
+            entries.push(CatalogEntry {
+                code: ext,
+                name: stem,
+                description: "Archivo guardado en tu base de datos local (1:1 mm).".into(),
+                category: cat,
+                source: CatalogSource::File(path),
+            });
+        }
+    }
+
+    entries
 }
 
 #[cfg(test)]

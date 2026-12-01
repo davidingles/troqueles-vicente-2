@@ -1,0 +1,307 @@
+use std::f32::consts::TAU;
+
+use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+
+use crate::app::Tool;
+use crate::templates::CatalogCategory;
+
+/// Draws a crisp, high-DPI GPU vector icon for each of the 23 CAD tools inside `rect`.
+pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.42).max(4.0);
+    let s = Stroke::new(1.4_f32, col);
+    let thin = Stroke::new(1.1_f32, col);
+    let dim = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150));
+
+    match tool {
+        Tool::Select => {
+            // Crisp pointer arrow
+            let pts = vec![
+                Pos2::new(c.x - r * 0.65, c.y - r * 0.85),
+                Pos2::new(c.x - r * 0.65, c.y + r * 0.75),
+                Pos2::new(c.x - r * 0.15, c.y + r * 0.30),
+                Pos2::new(c.x + r * 0.45, c.y + r * 0.85),
+                Pos2::new(c.x + r * 0.65, c.y + r * 0.60),
+                Pos2::new(c.x + r * 0.08, c.y + r * 0.12),
+                Pos2::new(c.x + r * 0.65, c.y + r * 0.05),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+        }
+        Tool::Move => {
+            // 4-way move arrows
+            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], s);
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], s);
+            let a = r * 0.36;
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let tip = Pos2::new(c.x + dx * r, c.y + dy * r);
+                let p1 = Pos2::new(tip.x - dx * a - dy * a * 0.7, tip.y - dy * a + dx * a * 0.7);
+                let p2 = Pos2::new(tip.x - dx * a + dy * a * 0.7, tip.y - dy * a - dx * a * 0.7);
+                painter.line_segment([tip, p1], thin);
+                painter.line_segment([tip, p2], thin);
+            }
+        }
+        Tool::Dimension => {
+            // Dimension line |<--->|
+            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - r, c.y - r * 0.65), Pos2::new(c.x - r, c.y + r * 0.65)], thin);
+            painter.line_segment([Pos2::new(c.x + r, c.y - r * 0.65), Pos2::new(c.x + r, c.y + r * 0.65)], thin);
+            painter.circle_filled(Pos2::new(c.x - r, c.y), 1.6, col);
+            painter.circle_filled(Pos2::new(c.x + r, c.y), 1.6, col);
+        }
+        Tool::Line => {
+            let a = Pos2::new(c.x - r * 0.8, c.y + r * 0.75);
+            let b = Pos2::new(c.x + r * 0.8, c.y - r * 0.75);
+            painter.line_segment([a, b], s);
+            painter.circle_filled(a, 1.8, col);
+            painter.circle_filled(b, 1.8, col);
+        }
+        Tool::Pen => {
+            // Smooth S-curve + control handle
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x - r * 0.8 + t * r * 1.6;
+                    let y = c.y + (t * std::f32::consts::PI * 2.0 - 1.57).sin() * r * 0.55;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, s));
+            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.55), 1.8, col);
+        }
+        Tool::Rect => {
+            let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.7, r * 1.3));
+            painter.rect_stroke(rr, 0.0, s, egui::StrokeKind::Middle);
+        }
+        Tool::Circle => {
+            painter.circle_stroke(c, r * 0.82, s);
+        }
+        Tool::Handle => {
+            // Die-cut pill slot (Asa)
+            let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.85, r * 0.85));
+            painter.rect_stroke(rr, r * 0.42, s, egui::StrokeKind::Middle);
+        }
+        Tool::StrokeColor => {
+            // Two overlapping swatches (Cut / Fold)
+            painter.circle_filled(Pos2::new(c.x - r * 0.3, c.y - r * 0.15), r * 0.45, Color32::from_rgb(0x00, 0x9e, 0xe3));
+            painter.circle_filled(Pos2::new(c.x + r * 0.3, c.y + r * 0.2), r * 0.45, Color32::from_rgb(0xe5, 0x00, 0x7d));
+        }
+        Tool::Guide => {
+            // Dashed guide cross
+            for k in -2..=2 {
+                let x = c.x + (k as f32) * r * 0.42;
+                painter.line_segment([Pos2::new(x - 1.2, c.y), Pos2::new(x + 1.2, c.y)], s);
+            }
+            painter.line_segment([Pos2::new(c.x, c.y - r * 0.8), Pos2::new(c.x, c.y + r * 0.8)], dim);
+        }
+        Tool::Parallel => {
+            // Two parallel diagonals
+            painter.line_segment([Pos2::new(c.x - r * 0.75, c.y + r * 0.45), Pos2::new(c.x + r * 0.35, c.y - r * 0.8)], s);
+            painter.line_segment([Pos2::new(c.x - r * 0.25, c.y + r * 0.85), Pos2::new(c.x + r * 0.85, c.y - r * 0.4)], s);
+        }
+        Tool::Mirror => {
+            // Vertical axis + two mirrored triangles
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], dim);
+            let left = vec![
+                Pos2::new(c.x - r * 0.25, c.y - r * 0.6),
+                Pos2::new(c.x - r * 0.9, c.y + r * 0.55),
+                Pos2::new(c.x - r * 0.25, c.y + r * 0.55),
+            ];
+            let right = vec![
+                Pos2::new(c.x + r * 0.25, c.y - r * 0.6),
+                Pos2::new(c.x + r * 0.9, c.y + r * 0.55),
+                Pos2::new(c.x + r * 0.25, c.y + r * 0.55),
+            ];
+            painter.add(egui::Shape::closed_line(left, thin));
+            painter.add(egui::Shape::closed_line(right, thin));
+        }
+        Tool::Array => {
+            // Circular polar array around center dot
+            painter.circle_filled(c, 1.5, col);
+            for k in 0..5 {
+                let ang = (k as f32) * TAU / 5.0 - 1.57;
+                let p = Pos2::new(c.x + ang.cos() * r * 0.72, c.y + ang.sin() * r * 0.72);
+                painter.circle_stroke(p, 1.9, thin);
+            }
+        }
+        Tool::Group => {
+            let r1 = Rect::from_center_size(Pos2::new(c.x - r * 0.28, c.y - r * 0.22), EguiVec2::splat(r * 0.95));
+            let r2 = Rect::from_center_size(Pos2::new(c.x + r * 0.28, c.y + r * 0.22), EguiVec2::splat(r * 0.95));
+            painter.rect_stroke(r1, 1.0, thin, egui::StrokeKind::Middle);
+            painter.rect_stroke(r2, 1.0, thin, egui::StrokeKind::Middle);
+        }
+        Tool::SmartTrim => {
+            // Two crossing lines with trimmed gap
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y - r * 0.6), Pos2::new(c.x + r * 0.85, c.y + r * 0.6)], s);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y + r * 0.6), Pos2::new(c.x - r * 0.15, c.y + r * 0.1)], s);
+            painter.line_segment([Pos2::new(c.x + r * 0.2, c.y - r * 0.15), Pos2::new(c.x + r * 0.85, c.y - r * 0.6)], dim);
+        }
+        Tool::Intersect => {
+            // Two lines converging to a crisp corner vertex
+            let corner = Pos2::new(c.x + r * 0.55, c.y - r * 0.55);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, corner.y), corner], s);
+            painter.line_segment([Pos2::new(corner.x, c.y + r * 0.85), corner], s);
+            painter.circle_filled(corner, 2.2, col);
+        }
+        Tool::Extend => {
+            // Vertical barrier + line extending right with arrow
+            let wall_x = c.x + r * 0.7;
+            painter.line_segment([Pos2::new(wall_x, c.y - r * 0.85), Pos2::new(wall_x, c.y + r * 0.85)], dim);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(wall_x - 1.0, c.y)], s);
+            painter.line_segment([Pos2::new(wall_x - 1.0, c.y), Pos2::new(wall_x - 4.2, c.y - 2.8)], thin);
+            painter.line_segment([Pos2::new(wall_x - 1.0, c.y), Pos2::new(wall_x - 4.2, c.y + 2.8)], thin);
+        }
+        Tool::Trim => {
+            // Contraer: vertical barrier + line pulling left
+            let wall_x = c.x + r * 0.7;
+            painter.line_segment([Pos2::new(wall_x, c.y - r * 0.85), Pos2::new(wall_x, c.y + r * 0.85)], dim);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x + r * 0.2, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x - r * 0.45, c.y - 2.6)], thin);
+            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x - r * 0.45, c.y + 2.6)], thin);
+        }
+        Tool::Chamfer => {
+            // Beveled corner
+            let pts = vec![
+                Pos2::new(c.x - r * 0.8, c.y + r * 0.75),
+                Pos2::new(c.x - r * 0.8, c.y - r * 0.15),
+                Pos2::new(c.x + r * 0.15, c.y - r * 0.75),
+                Pos2::new(c.x + r * 0.85, c.y - r * 0.75),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+        }
+        Tool::Fillet => {
+            // Rounded arc corner
+            let mut pts = vec![Pos2::new(c.x - r * 0.75, c.y + r * 0.75)];
+            let arc_c = Pos2::new(c.x + r * 0.1, c.y + r * 0.05);
+            let ar = r * 0.85;
+            for i in 0..=6 {
+                let ang = std::f32::consts::PI + (i as f32 / 6.0) * (std::f32::consts::FRAC_PI_2);
+                pts.push(Pos2::new(arc_c.x + ang.cos() * ar, arc_c.y + ang.sin() * ar));
+            }
+            pts.push(Pos2::new(c.x + r * 0.85, c.y - r * 0.8));
+            painter.add(egui::Shape::line(pts, s));
+        }
+        Tool::Scale => {
+            // Small square + outer square
+            let big = Rect::from_center_size(c, EguiVec2::splat(r * 1.65));
+            let small = Rect::from_min_size(Pos2::new(big.min.x, big.center().y), EguiVec2::splat(r * 0.82));
+            painter.rect_stroke(big, 0.0, dim, egui::StrokeKind::Middle);
+            painter.rect_stroke(small, 0.0, s, egui::StrokeKind::Middle);
+        }
+        Tool::Erase => {
+            // Bold X
+            painter.line_segment([Pos2::new(c.x - r * 0.7, c.y - r * 0.7), Pos2::new(c.x + r * 0.7, c.y + r * 0.7)], s);
+            painter.line_segment([Pos2::new(c.x + r * 0.7, c.y - r * 0.7), Pos2::new(c.x - r * 0.7, c.y + r * 0.7)], s);
+        }
+        Tool::ErasePartial => {
+            // Box crossing a line
+            let rr = Rect::from_center_size(c, EguiVec2::splat(r * 1.1));
+            painter.rect_stroke(rr, 0.0, dim, egui::StrokeKind::Middle);
+            painter.line_segment([Pos2::new(c.x - r * 0.95, c.y), Pos2::new(rr.min.x, c.y)], s);
+            painter.line_segment([Pos2::new(rr.max.x, c.y), Pos2::new(c.x + r * 0.95, c.y)], s);
+        }
+    }
+}
+
+/// Draws a large, representative vector icon for the 5 double-height catalog category buttons.
+pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: CatalogCategory, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.42;
+    let h = rect.height() * 0.42;
+    let s = Stroke::new(1.5_f32, col);
+    let fold = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xe5, 0x00, 0x7d, 210));
+    let soft = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30);
+
+    match cat {
+        CatalogCategory::Estuches => {
+            // Tall folding carton with open top tuck lid
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - w * 0.55, c.y - h * 0.35),
+                Pos2::new(c.x + w * 0.35, c.y + h * 0.95),
+            );
+            painter.rect_filled(body, 0.0, soft);
+            painter.rect_stroke(body, 0.0, s, egui::StrokeKind::Middle);
+            // Side 3D perspective face
+            let side = vec![
+                body.right_top(),
+                Pos2::new(c.x + w * 0.72, c.y - h * 0.60),
+                Pos2::new(c.x + w * 0.72, c.y + h * 0.70),
+                body.right_bottom(),
+            ];
+            painter.add(egui::Shape::closed_line(side, s));
+            // Open tuck lid on top
+            let lid = vec![
+                body.left_top(),
+                Pos2::new(c.x - w * 0.18, c.y - h * 0.92),
+                Pos2::new(c.x + w * 0.72, c.y - h * 0.92),
+                Pos2::new(c.x + w * 0.72, c.y - h * 0.60),
+            ];
+            painter.add(egui::Shape::line(lid, fold));
+        }
+        CatalogCategory::Bandejas => {
+            // Low wide open tray (Bandeja)
+            let p_bl = Pos2::new(c.x - w * 0.85, c.y + h * 0.55);
+            let p_br = Pos2::new(c.x + w * 0.45, c.y + h * 0.75);
+            let p_tr = Pos2::new(c.x + w * 0.92, c.y + h * 0.05);
+            let p_tl = Pos2::new(c.x - w * 0.38, c.y - h * 0.15);
+            let wall = h * 0.52;
+            let top_pts = vec![
+                Pos2::new(p_bl.x, p_bl.y - wall),
+                Pos2::new(p_br.x, p_br.y - wall),
+                Pos2::new(p_tr.x, p_tr.y - wall),
+                Pos2::new(p_tl.x, p_tl.y - wall),
+            ];
+            painter.add(egui::Shape::convex_polygon(top_pts.clone(), soft, s));
+            painter.line_segment([top_pts[0], p_bl], s);
+            painter.line_segment([top_pts[1], p_br], s);
+            painter.line_segment([top_pts[2], p_tr], s);
+            painter.line_segment([p_bl, p_br], s);
+            painter.line_segment([p_br, p_tr], s);
+            // Inner base crease line
+            painter.line_segment([p_tl, Pos2::new(p_tl.x, p_tl.y - wall)], fold);
+        }
+        CatalogCategory::Cajas => {
+            // Isometric American box (Caja B1) with open top flaps
+            let top = Pos2::new(c.x, c.y - h * 0.30);
+            let left = Pos2::new(c.x - w * 0.72, c.y - h * 0.02);
+            let right = Pos2::new(c.x + w * 0.72, c.y - h * 0.02);
+            let mid = Pos2::new(c.x, c.y + h * 0.28);
+            let bot = Pos2::new(c.x, c.y + h * 0.92);
+            let bot_l = Pos2::new(left.x, left.y + h * 0.64);
+            let bot_r = Pos2::new(right.x, right.y + h * 0.64);
+
+            painter.add(egui::Shape::convex_polygon(vec![left, mid, bot, bot_l], soft, s));
+            painter.add(egui::Shape::convex_polygon(vec![mid, right, bot_r, bot], soft, s));
+            painter.line_segment([left, top], s);
+            painter.line_segment([top, right], s);
+            // Open flaps sticking out
+            painter.line_segment([left, Pos2::new(left.x - w * 0.25, left.y - h * 0.42)], fold);
+            painter.line_segment([Pos2::new(left.x - w * 0.25, left.y - h * 0.42), Pos2::new(mid.x - w * 0.22, mid.y - h * 0.42)], s);
+            painter.line_segment([right, Pos2::new(right.x + w * 0.25, right.y - h * 0.42)], fold);
+            painter.line_segment([Pos2::new(right.x + w * 0.25, right.y - h * 0.42), Pos2::new(mid.x + w * 0.22, mid.y - h * 0.42)], s);
+        }
+        CatalogCategory::PackMaster => {
+            // Wrap-around master pack with inner grid cells
+            let outer = Rect::from_center_size(Pos2::new(c.x, c.y + h * 0.08), EguiVec2::new(w * 1.75, h * 1.45));
+            painter.rect_filled(outer, 2.0, soft);
+            painter.rect_stroke(outer, 2.0, s, egui::StrokeKind::Middle);
+            // Inner divider grid (2x2 pack master)
+            painter.line_segment([Pos2::new(outer.center().x, outer.min.y), Pos2::new(outer.center().x, outer.max.y)], fold);
+            painter.line_segment([Pos2::new(outer.min.x, outer.center().y), Pos2::new(outer.max.x, outer.center().y)], fold);
+            // Top handle strip
+            let h_rect = Rect::from_center_size(Pos2::new(c.x, outer.min.y - h * 0.18), EguiVec2::new(w * 0.75, h * 0.32));
+            painter.rect_stroke(h_rect, 2.0, s, egui::StrokeKind::Middle);
+        }
+        CatalogCategory::Otros => {
+            // Special shapes: hexagon + slotted divider
+            let pts: Vec<Pos2> = (0..6)
+                .map(|k| {
+                    let a = (k as f32) * TAU / 6.0 - 0.52;
+                    Pos2::new(c.x + a.cos() * w * 0.8, c.y + a.sin() * h * 0.82)
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, soft, s));
+            painter.line_segment([Pos2::new(c.x - w * 0.42, c.y), Pos2::new(c.x + w * 0.42, c.y)], fold);
+            painter.line_segment([Pos2::new(c.x, c.y - h * 0.42), Pos2::new(c.x, c.y + h * 0.42)], fold);
+        }
+    }
+}

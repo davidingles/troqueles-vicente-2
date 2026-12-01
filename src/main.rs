@@ -3,6 +3,7 @@
 mod app;
 mod fold_3d;
 mod geometry;
+mod icons;
 mod io_cad;
 mod model;
 mod planar;
