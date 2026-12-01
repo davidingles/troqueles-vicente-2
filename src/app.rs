@@ -1,0 +1,2460 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2 as EguiVec2};
+
+use crate::fold_3d::{self, BoardMaterial, FoldedMesh3D};
+use crate::geometry;
+use crate::io_cad;
+use crate::model::{Camera2D, Dimension, Document, GuideOrientation, StrokeKind, Vec2};
+use crate::planar::PlanarGraph;
+use crate::renderer_2d::{self, draw_dashed_line, DimsMode, RULER_SIZE};
+use crate::spatial::{SnapResult, SpatialIndex};
+use crate::viewport_3d::{self, Camera3D};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Mode2D,
+    Split,
+    Mode3D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Move,
+    Dimension,
+    Line,
+    Pen,
+    Rect,
+    Circle,
+    Handle,
+    StrokeColor,
+    Guide,
+    Parallel,
+    Mirror,
+    Array,
+    Group,
+    SmartTrim,
+    Intersect,
+    Extend,
+    Trim,
+    Chamfer,
+    Fillet,
+    Scale,
+    Erase,
+    ErasePartial,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Seleccionar",
+            Tool::Move => "Mover",
+            Tool::Dimension => "Acotar",
+            Tool::Line => "Línea",
+            Tool::Pen => "Pluma",
+            Tool::Rect => "Rectángulo",
+            Tool::Circle => "Círculo",
+            Tool::Handle => "Asa",
+            Tool::StrokeColor => "Trazo",
+            Tool::Guide => "Guía",
+            Tool::Parallel => "Paralelo",
+            Tool::Mirror => "Espejo",
+            Tool::Array => "Array",
+            Tool::Group => "Grupo",
+            Tool::SmartTrim => "Trim",
+            Tool::Intersect => "Intersección",
+            Tool::Extend => "Extender",
+            Tool::Trim => "Contraer",
+            Tool::Chamfer => "Chaflán",
+            Tool::Fillet => "Radio",
+            Tool::Scale => "Escalar",
+            Tool::Erase => "Borrar",
+            Tool::ErasePartial => "Borrado parcial",
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        match self {
+            Tool::Select => Color32::from_rgb(0x38, 0xbd, 0xf8),
+            Tool::Move => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            Tool::Dimension => Color32::from_rgb(0x60, 0xa5, 0xfa),
+            Tool::Line => Color32::from_rgb(0x38, 0xbd, 0xf8),
+            Tool::Pen => Color32::from_rgb(0xc0, 0x84, 0xfc),
+            Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
+            Tool::Circle => Color32::from_rgb(0xfb, 0x92, 0x3c),
+            Tool::Handle => Color32::from_rgb(0xf4, 0x72, 0xb6),
+            Tool::StrokeColor => Color32::from_rgb(0xa7, 0x8b, 0xfa),
+            Tool::Guide => Color32::from_rgb(0x2d, 0xd4, 0xbf),
+            Tool::Parallel => Color32::from_rgb(0x81, 0x8c, 0xf8),
+            Tool::Mirror => Color32::from_rgb(0xc0, 0x84, 0xfc),
+            Tool::Array => Color32::from_rgb(0x34, 0xd3, 0x99),
+            Tool::Group => Color32::from_rgb(0x4a, 0xde, 0x80),
+            Tool::SmartTrim => Color32::from_rgb(0xfb, 0x71, 0x85),
+            Tool::Intersect => Color32::from_rgb(0x22, 0xd3, 0xee),
+            Tool::Extend => Color32::from_rgb(0x34, 0xd3, 0x99),
+            Tool::Trim => Color32::from_rgb(0xfb, 0xbf, 0x24),
+            Tool::Chamfer => Color32::from_rgb(0xf9, 0x73, 0x16),
+            Tool::Fillet => Color32::from_rgb(0xf4, 0x72, 0xb6),
+            Tool::Scale => Color32::from_rgb(0xa3, 0xe6, 0x35),
+            Tool::Erase => Color32::from_rgb(0xf8, 0x71, 0x71),
+            Tool::ErasePartial => Color32::from_rgb(0xfb, 0x71, 0x85),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveMode {
+    Whole,
+    Endpoint,
+    Slide,
+}
+
+#[derive(Debug, Clone)]
+pub enum Draft {
+    LineStart(Vec2),
+    RectStart(Vec2),
+    CircleCenter(Vec2),
+    HandleStart(Vec2),
+    DimStart(Vec2),
+    PenNodes(Vec<Vec2>),
+    FirstSeg { id: u64, click: Vec2 },
+    ParallelSeg(u64),
+    ParallelGuide(u64),
+    ArrayCenter { center: Vec2, ids: Vec<u64> },
+    Move {
+        ids: Vec<u64>,
+        origin: Vec2,
+        mode: MoveMode,
+        single_id: Option<u64>,
+        move_p1: bool,
+        end_pt: Vec2,
+        fixed_pt: Vec2,
+    },
+    Marquee { start: Vec2, current: Vec2 },
+}
+
+const PALETTE: [([u8; 3], &str); 6] = [
+    ([0xfa, 0xcc, 0x15], "Amarillo"),
+    ([0x22, 0xc5, 0x5e], "Verde"),
+    ([0x00, 0x9e, 0xe3], "Azul (Corte)"),
+    ([0xe5, 0x00, 0x7d], "Magenta (Hendido · R)"),
+    ([0xff, 0xff, 0xff], "Blanco"),
+    ([0xa8, 0x55, 0xf7], "Morado"),
+];
+
+pub struct CadApp {
+    pub doc: Document,
+    pub spatial: SpatialIndex,
+    pub cam: Camera2D,
+    pub tool: Tool,
+    pub last_tool: Option<Tool>,
+    pub draft: Option<Draft>,
+    pub selected: HashSet<u64>,
+    pub last_anchor: Option<u64>,
+    pub active_kind: StrokeKind,
+    pub active_rgb: [u8; 3],
+    pub show_grid: bool,
+    pub status: String,
+
+    // Tool parameters (all wheel-adjustable!)
+    pub corner_val_mm: f64,
+    pub parallel_dist_mm: f64,
+    pub parallel_use_dist: bool,
+    pub parallel_repeat: bool,
+    pub guide_horizontal: bool,
+    pub guide_angle_deg: f64,
+    pub guide_use_angle: bool,
+    pub mirror_vertical: bool,
+    pub mirror_angle_deg: f64,
+    pub mirror_use_angle: bool,
+    pub mirror_copy: bool,
+    pub mirror_copies: usize,
+    pub array_angle_deg: f64,
+    pub array_use_angle: bool,
+    pub array_copies: usize,
+    pub scale_factor: f64,
+    pub move_copy: bool,
+    pub line_len_mm: f64,
+    pub line_use_len: bool,
+    pub circle_radius_mm: f64,
+    pub circle_use_radius: bool,
+
+    // Direct keyboard numeric buffer
+    pub typed_buf: String,
+
+    // Live cursor & performance telemetry
+    pub last_world_mouse: Vec2,
+    pub last_screen_mouse: Option<Pos2>,
+    pub mouse_over_canvas: bool,
+    pub last_snap: SnapResult,
+    ruler_cache: renderer_2d::RulerCache,
+    gpu_info: String,
+    last_frame_time: Instant,
+    fps_smooth: f32,
+    cpu_ms_smooth: f32,
+
+    // Fase 2: Planar subdivision, Base/Apoyo, Auto-Cotas & File I/O
+    pub planar: PlanarGraph,
+    pub preferred_base_pt: Option<Vec2>,
+    pub picking_base: bool,
+    pub show_faces: bool,
+    pub dims_mode: DimsMode,
+    pub dims_font_size: f32,
+    pub show_area_names: bool,
+    pub area_name_size: f32,
+    pub pending_fit: bool,
+    pub last_project_path: Option<PathBuf>,
+
+    // Fase 3: Real-time 3D Kinematic Folding & GLB/OBJ Export
+    pub view_mode: ViewMode,
+    pub cam_3d: Camera3D,
+    pub fold_progress: f64,
+    pub fold_animating: bool,
+    pub fold_anim_dir: f64,
+    pub board_thickness_mm: f64,
+    pub board_material: BoardMaterial,
+    cached_mesh_3d: FoldedMesh3D,
+    mesh_3d_key: (u64, u64, u64, BoardMaterial, Option<usize>),
+}
+
+impl Default for CadApp {
+    fn default() -> Self {
+        Self {
+            doc: Document::new(),
+            spatial: SpatialIndex::default(),
+            cam: Camera2D::default(),
+            tool: Tool::Select,
+            last_tool: Some(Tool::Line),
+            draft: None,
+            selected: HashSet::new(),
+            last_anchor: None,
+            active_kind: StrokeKind::Cut,
+            active_rgb: StrokeKind::Cut.default_rgb(),
+            show_grid: true,
+            status: "Troqueles Vicente 2.0 (Rust + wgpu nativo) listo para dibujar.".into(),
+            corner_val_mm: 5.0,
+            parallel_dist_mm: 20.0,
+            parallel_use_dist: false,
+            parallel_repeat: false,
+            guide_horizontal: true,
+            guide_angle_deg: 0.0,
+            guide_use_angle: false,
+            mirror_vertical: true,
+            mirror_angle_deg: 0.0,
+            mirror_use_angle: false,
+            mirror_copy: true,
+            mirror_copies: 1,
+            array_angle_deg: 45.0,
+            array_use_angle: false,
+            array_copies: 3,
+            scale_factor: 1.0,
+            move_copy: false,
+            line_len_mm: 100.0,
+            line_use_len: false,
+            circle_radius_mm: 25.0,
+            circle_use_radius: false,
+            typed_buf: String::new(),
+            last_world_mouse: Vec2::ZERO,
+            last_screen_mouse: None,
+            mouse_over_canvas: false,
+            last_snap: SnapResult {
+                point: Vec2::ZERO,
+                kind: None,
+            },
+            ruler_cache: renderer_2d::RulerCache::default(),
+            gpu_info: "GPU Nativo".into(),
+            last_frame_time: Instant::now(),
+            fps_smooth: 120.0,
+            cpu_ms_smooth: 0.5,
+            planar: PlanarGraph::default(),
+            preferred_base_pt: None,
+            picking_base: false,
+            show_faces: true,
+            dims_mode: DimsMode::Principales,
+            dims_font_size: 11.5,
+            show_area_names: true,
+            area_name_size: 12.0,
+            pending_fit: false,
+            last_project_path: None,
+            view_mode: ViewMode::Mode2D,
+            cam_3d: Camera3D::default(),
+            fold_progress: 0.75,
+            fold_animating: false,
+            fold_anim_dir: 1.0,
+            board_thickness_mm: 2.0,
+            board_material: BoardMaterial::Kraft,
+            cached_mesh_3d: FoldedMesh3D::default(),
+            mesh_3d_key: (u64::MAX, 0, 0, BoardMaterial::Kraft, None),
+        }
+    }
+}
+
+impl CadApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(0x0f, 0x17, 0x24);
+        visuals.window_fill = Color32::from_rgb(0x14, 0x1b, 0x26);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x18, 0x22, 0x33);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x1f, 0x2e, 0x45);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(0x02, 0x84, 0xc7);
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x02, 0x84, 0xc7, 180);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let mut app = Self::default();
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            app.gpu_info = format!("{} ({:?})", info.name, info.backend);
+        }
+        app
+    }
+
+    fn set_tool(&mut self, next: Tool) {
+        if next != Tool::Select {
+            self.last_tool = Some(next);
+        }
+        self.tool = next;
+        self.draft = None;
+        self.typed_buf.clear();
+    }
+
+    fn current_stroke_color(&self) -> Option<[u8; 3]> {
+        if self.active_rgb == StrokeKind::Cut.default_rgb()
+            || self.active_rgb == StrokeKind::Fold.default_rgb()
+        {
+            None
+        } else {
+            Some(self.active_rgb)
+        }
+    }
+
+    fn set_active_color(&mut self, rgb: [u8; 3], apply_to_selection: bool) {
+        self.active_rgb = rgb;
+        if rgb == StrokeKind::Fold.default_rgb() {
+            self.active_kind = StrokeKind::Fold;
+        } else if rgb == StrokeKind::Cut.default_rgb() {
+            self.active_kind = StrokeKind::Cut;
+        }
+        if apply_to_selection && !self.selected.is_empty() {
+            let ids: Vec<u64> = self.selected.iter().copied().collect();
+            self.doc.push_undo();
+            let n = geometry::apply_color_to_segments(&mut self.doc, &ids, rgb);
+            self.status = format!("Color/tipo aplicado a {n} trazo(s).");
+        }
+    }
+
+    fn start_move_at(&mut self, pt: Vec2) {
+        // If multi-selection (>1) is active, move ALL selected segments together!
+        if self.selected.len() > 1 {
+            let ids: Vec<u64> = self.selected.iter().copied().collect();
+            let count = ids.len();
+            self.draft = Some(Draft::Move {
+                ids,
+                origin: pt,
+                mode: MoveMode::Whole,
+                single_id: None,
+                move_p1: false,
+                end_pt: pt,
+                fixed_pt: pt,
+            });
+            self.status = format!(
+                "Selección agarrada ({count} trazos). Clic: depositar (Shift: ortogonal) · Esc: cancelar."
+            );
+            return;
+        }
+        let target_id = if self.selected.len() == 1 {
+            self.selected.iter().copied().next()
+        } else {
+            self.spatial.nearest_segment(&self.doc, pt, f64::INFINITY)
+        };
+        let Some(id) = target_id else {
+            self.status = "No hay ningún trazo cerca para mover.".into();
+            return;
+        };
+        let Some(idx) = self.doc.find_segment_index(id) else { return };
+        let seg = self.doc.segments[idx].clone();
+        let move_p1 = pt.dist(seg.p1) <= pt.dist(seg.p2);
+        let (end_pt, fixed_pt) = if move_p1 { (seg.p1, seg.p2) } else { (seg.p2, seg.p1) };
+        let ids: Vec<u64> = if let Some(gid) = seg.group_id {
+            self.doc
+                .segments
+                .iter()
+                .filter(|s| s.group_id == Some(gid))
+                .map(|s| s.id)
+                .collect()
+        } else {
+            vec![id]
+        };
+        self.draft = Some(Draft::Move {
+            ids,
+            origin: pt,
+            mode: MoveMode::Whole,
+            single_id: Some(id),
+            move_p1,
+            end_pt,
+            fixed_pt,
+        });
+        self.status = "Mover (G×1: todo · G×2: extremo · G×3: prolongar en su ángulo).".into();
+    }
+
+    fn cycle_move_mode(&mut self) {
+        if let Some(Draft::Move {
+            mode, single_id, ..
+        }) = &mut self.draft
+        {
+            if single_id.is_none() {
+                self.status = "Con selección múltiple, Mover desplaza todo el conjunto en bloque.".into();
+                return;
+            }
+            *mode = match *mode {
+                MoveMode::Whole => {
+                    self.status = "Mover extremo (G×2): mueve solo el extremo más cercano; el opuesto queda fijo.".into();
+                    MoveMode::Endpoint
+                }
+                MoveMode::Endpoint => {
+                    self.status = "Prolongar trazo (G×3): alarga o acorta por el extremo sin cambiar el ángulo.".into();
+                    MoveMode::Slide
+                }
+                MoveMode::Slide => {
+                    self.status = "Mover trazo completo (G×1).".into();
+                    MoveMode::Whole
+                }
+            };
+        }
+    }
+
+    fn compute_array_angle(&self, center: Vec2, ids: &[u64], cur: Vec2, ctrl: bool, shift: bool) -> f64 {
+        if self.array_use_angle {
+            return self.array_angle_deg;
+        }
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut n = 0.0;
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        for s in &self.doc.segments {
+            if id_set.is_empty() || id_set.contains(&s.id) {
+                sx += s.p1.x + s.p2.x;
+                sy += s.p1.y + s.p2.y;
+                n += 2.0;
+            }
+        }
+        let ref_rad = if n > 0.0 {
+            let c = Vec2::new(sx / n, sy / n);
+            if c.dist(center) > 0.5 {
+                (c.y - center.y).atan2(c.x - center.x)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let cur_rad = (cur.y - center.y).atan2(cur.x - center.x);
+        let mut deg = (cur_rad - ref_rad).to_degrees();
+        while deg > 180.0 {
+            deg -= 360.0;
+        }
+        while deg <= -180.0 {
+            deg += 360.0;
+        }
+        if ctrl {
+            deg = (deg / 5.0).round() * 5.0;
+        } else if shift {
+            deg = deg.round();
+        }
+        deg
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
+
+        // Undo / Redo
+        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Z)) {
+            if shift {
+                if self.doc.redo() {
+                    self.selected.clear();
+                    self.draft = None;
+                    self.status = "Rehacer aplicado.".into();
+                }
+            } else if self.doc.undo() {
+                self.selected.clear();
+                self.draft = None;
+                self.status = "Deshacer aplicado.".into();
+            }
+            return;
+        }
+        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Y)) {
+            if self.doc.redo() {
+                self.selected.clear();
+                self.draft = None;
+                self.status = "Rehacer aplicado.".into();
+            }
+            return;
+        }
+
+        // Ctrl + G / Ctrl + Shift + G (Group / Ungroup)
+        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::G)) {
+            if shift {
+                if !self.selected.is_empty() {
+                    self.doc.push_undo();
+                    let ids = self.selected.clone();
+                    for s in &mut self.doc.segments {
+                        if ids.contains(&s.id) {
+                            s.group_id = None;
+                        }
+                    }
+                    self.doc.mark_changed();
+                    self.status = "Trazos desagrupados.".into();
+                }
+            } else if self.selected.len() >= 2 {
+                self.doc.push_undo();
+                let gid = self.doc.alloc_id();
+                for s in &mut self.doc.segments {
+                    if self.selected.contains(&s.id) {
+                        s.group_id = Some(gid);
+                    }
+                }
+                self.doc.mark_changed();
+                self.status = format!("{} trazos agrupados.", self.selected.len());
+            }
+            return;
+        }
+
+        // Escape
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.draft = None;
+            self.selected.clear();
+            self.last_anchor = None;
+            self.typed_buf.clear();
+            self.tool = Tool::Select;
+            self.status = "Herramienta soltada (Seleccionar).".into();
+            return;
+        }
+
+        // Delete / Backspace
+        if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+            && !self.selected.is_empty()
+        {
+            self.doc.push_undo();
+            let before = self.doc.segments.len();
+            self.doc.segments.retain(|s| !self.selected.contains(&s.id));
+            let removed = before - self.doc.segments.len();
+            self.selected.clear();
+            self.doc.mark_changed();
+            self.status = format!("{removed} trazo(s) borrado(s).");
+            return;
+        }
+
+        // Spacebar: toggle Guide H/V, toggle Mirror V/H, release active tool, or recall last tool
+        if ctx.input(|i| i.key_pressed(Key::Space)) {
+            match self.tool {
+                Tool::Guide => {
+                    self.guide_horizontal = !self.guide_horizontal;
+                    self.guide_use_angle = false;
+                    self.status = format!(
+                        "Guía cambiada a {}.",
+                        if self.guide_horizontal { "Horizontal" } else { "Vertical" }
+                    );
+                }
+                Tool::Mirror => {
+                    self.mirror_vertical = !self.mirror_vertical;
+                    self.mirror_use_angle = false;
+                    self.status = format!(
+                        "Eje de espejo cambiado a {}.",
+                        if self.mirror_vertical { "Vertical" } else { "Horizontal" }
+                    );
+                }
+                Tool::Select => {
+                    if let Some(prev) = self.last_tool {
+                        self.set_tool(prev);
+                        self.status = format!("Herramienta recuperada: {}.", prev.label());
+                    }
+                }
+                _ => {
+                    self.draft = None;
+                    self.tool = Tool::Select;
+                    self.status = "Herramienta soltada.".into();
+                }
+            }
+            return;
+        }
+
+        // Direct digit typing on canvas for active numeric tools (Mirror angle, Line length, Parallel dist, Array angle)
+        if !ctrl && !alt {
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Text(txt) = ev {
+                    if txt.len() == 1 && txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-') {
+                        let ch = if txt == "," { "." } else { txt.as_str() };
+                        self.typed_buf.push_str(ch);
+                        if let Ok(val) = self.typed_buf.parse::<f64>() {
+                            match self.tool {
+                                Tool::Mirror => {
+                                    self.mirror_angle_deg = val;
+                                    self.mirror_use_angle = true;
+                                }
+                                Tool::Guide => {
+                                    self.guide_angle_deg = val;
+                                    self.guide_use_angle = true;
+                                }
+                                Tool::Array if matches!(self.draft, Some(Draft::ArrayCenter { .. })) => {
+                                    self.array_angle_deg = val;
+                                    self.array_use_angle = true;
+                                }
+                                Tool::Line if matches!(self.draft, Some(Draft::LineStart(_))) => {
+                                    if val > 0.0 {
+                                        self.line_len_mm = val;
+                                        self.line_use_len = true;
+                                    }
+                                }
+                                Tool::Parallel if matches!(self.draft, Some(Draft::ParallelSeg(_) | Draft::ParallelGuide(_))) => {
+                                    if val > 0.0 {
+                                        self.parallel_dist_mm = val;
+                                        self.parallel_use_dist = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enter confirms typed numeric tools (Array, Line, Parallel, Pen)
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            self.confirm_active_draft_with_enter();
+            self.typed_buf.clear();
+            return;
+        }
+
+        if ctrl || alt {
+            return;
+        }
+
+        // Single-key CAD shortcuts
+        if ctx.input(|i| i.key_pressed(Key::G)) {
+            if self.tool == Tool::Move && matches!(self.draft, Some(Draft::Move { .. })) {
+                self.cycle_move_mode();
+            } else {
+                self.set_tool(Tool::Move);
+                self.start_move_at(self.last_world_mouse);
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::S)) {
+            self.set_tool(Tool::Select);
+            self.status = "Seleccionar (S) activo.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::L)) {
+            self.set_tool(Tool::Line);
+            self.status = "Línea (L) activa.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::P)) {
+            self.set_tool(Tool::Parallel);
+            self.status = "Paralelo (P) activo.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::I)) {
+            self.set_tool(Tool::Intersect);
+            self.status = "Intersección (I) activa: haz clic cerca de dos trazos abiertos.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::B)) {
+            self.set_tool(Tool::Erase);
+            self.status = "Borrar (B) activo.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::T)) && self.mouse_over_canvas {
+            self.set_tool(Tool::SmartTrim);
+            if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
+                self.doc.push_undo();
+                if let Ok(partial) = geometry::smart_trim_segment(&mut self.doc, id, self.last_world_mouse) {
+                    self.status = if partial {
+                        "Trim (T): tramo entre cruces eliminado.".into()
+                    } else {
+                        "Trim (T): vector eliminado.".into()
+                    };
+                }
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::F)) && self.mouse_over_canvas {
+            if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
+                self.doc.push_undo();
+                match geometry::collide_segment(&mut self.doc, id, self.last_world_mouse, true) {
+                    Ok(_) => self.status = "Extender (F): extremo prolongado hasta colisionar.".into(),
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::R)) {
+            if !self.selected.is_empty() {
+                let ids: Vec<u64> = self.selected.iter().copied().collect();
+                self.doc.push_undo();
+                let n = geometry::apply_color_to_segments(&mut self.doc, &ids, StrokeKind::Fold.default_rgb());
+                self.status = format!("Tecla R: {n} trazo(s) convertidos a hendido magenta.");
+            } else if self.mouse_over_canvas {
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
+                    self.doc.push_undo();
+                    geometry::apply_color_to_segments(&mut self.doc, &[id], StrokeKind::Fold.default_rgb());
+                    self.status = "Tecla R: trazo convertido a hendido magenta.".into();
+                }
+            }
+        }
+    }
+
+    fn confirm_active_draft_with_enter(&mut self) {
+        match self.draft.clone() {
+            Some(Draft::ArrayCenter { center, ids }) => {
+                let deg = if self.array_use_angle {
+                    self.array_angle_deg
+                } else {
+                    self.compute_array_angle(center, &ids, self.last_world_mouse, false, false)
+                };
+                self.doc.push_undo();
+                match geometry::rotate_array_segments(&mut self.doc, &ids, center, deg, self.array_copies) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.selected.clear();
+                        self.status = format!("Array aplicado: {} copia(s) cada {:.1}°.", self.array_copies, deg);
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Some(Draft::LineStart(start)) if self.line_use_len => {
+                let dir = self.last_world_mouse.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                let end = start.add(dir.scale(self.line_len_mm));
+                self.doc.push_undo();
+                self.doc.add_segment(start, end, self.active_kind, self.current_stroke_color(), None);
+                self.draft = Some(Draft::LineStart(end));
+                self.line_use_len = false;
+                self.status = format!("Línea de {:.1} mm creada.", self.line_len_mm);
+            }
+            Some(Draft::ParallelSeg(id)) if self.parallel_use_dist => {
+                if let Some(idx) = self.doc.find_segment_index(id) {
+                    let seg = self.doc.segments[idx].clone();
+                    if let Some((p1, p2, dist)) = geometry::parallel_segment_preview(&seg, self.last_world_mouse, Some(self.parallel_dist_mm)) {
+                        self.doc.push_undo();
+                        self.doc.add_segment(p1, p2, seg.kind, seg.stroke_color, None);
+                        self.draft = None;
+                        self.status = format!("Paralelo creado a {:.1} mm.", dist);
+                    }
+                }
+            }
+            Some(Draft::PenNodes(nodes)) if nodes.len() >= 2 => {
+                self.doc.push_undo();
+                for i in 0..(nodes.len() - 1) {
+                    self.doc.add_segment(nodes[i], nodes[i + 1], self.active_kind, self.current_stroke_color(), None);
+                }
+                self.draft = None;
+                self.status = "Trazado Pluma finalizado.".into();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_canvas_click(&mut self, world_raw: Vec2, world_snap: Vec2, hit_tol: f64, ctrl: bool, shift: bool) {
+        self.typed_buf.clear();
+        match self.tool {
+            Tool::Select => {
+                let hit = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol)
+                    .or_else(|| self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5));
+                if let Some(id) = hit {
+                    if ctrl {
+                        if !self.selected.remove(&id) {
+                            self.selected.insert(id);
+                            self.last_anchor = Some(id);
+                        }
+                        self.status = format!("{} trazo(s) seleccionado(s).", self.selected.len());
+                    } else if shift {
+                        let start = self.last_anchor.unwrap_or(id);
+                        let chain = geometry::select_shortest_connected_path(&self.doc, start, id, 0.5);
+                        self.selected = chain.into_iter().collect();
+                        self.last_anchor = Some(id);
+                        self.status = format!("{} trazo(s) unidos seleccionados (Shift+clic).", self.selected.len());
+                    } else if self.selected.len() == 1 && self.selected.contains(&id) {
+                        self.selected.clear();
+                        self.last_anchor = None;
+                        self.status = "Selección limpiada.".into();
+                    } else {
+                        self.selected.clear();
+                        // Respect explicit Ctrl+G groups (NOT rectangles, which have group_id = None!)
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            if let Some(gid) = self.doc.segments[idx].group_id {
+                                for s in &self.doc.segments {
+                                    if s.group_id == Some(gid) {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                            } else {
+                                self.selected.insert(id);
+                            }
+                        }
+                        self.last_anchor = Some(id);
+                        self.status = format!("{} trazo(s) seleccionado(s).", self.selected.len());
+                    }
+                } else {
+                    self.selected.clear();
+                    self.last_anchor = None;
+                    self.status = "Selección limpiada.".into();
+                }
+            }
+            Tool::Line => {
+                if let Some(Draft::LineStart(start)) = self.draft {
+                    let mut end = world_snap;
+                    if shift {
+                        let d = end.sub(start);
+                        if d.x.abs() >= d.y.abs() {
+                            end.y = start.y;
+                        } else {
+                            end.x = start.x;
+                        }
+                    }
+                    if self.line_use_len {
+                        let dir = end.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                        end = start.add(dir.scale(self.line_len_mm));
+                        self.line_use_len = false;
+                    }
+                    self.doc.push_undo();
+                    if self.doc.add_segment(start, end, self.active_kind, self.current_stroke_color(), None).is_some() {
+                        self.draft = Some(Draft::LineStart(end));
+                        self.status = format!("Línea {:.1} mm. Siguiente clic o Esc para terminar.", start.dist(end));
+                    }
+                } else {
+                    self.draft = Some(Draft::LineStart(world_snap));
+                    self.status = "Inicio de línea fijado. Haz clic en el extremo final (Shift: ortogonal).".into();
+                }
+            }
+            Tool::Rect => {
+                if let Some(Draft::RectStart(start)) = self.draft {
+                    let mut end = world_snap;
+                    if shift {
+                        let d = end.sub(start);
+                        let side = d.x.abs().max(d.y.abs());
+                        end = Vec2::new(
+                            start.x + if d.x >= 0.0 { side } else { -side },
+                            start.y + if d.y >= 0.0 { side } else { -side },
+                        );
+                    }
+                    let col = self.current_stroke_color();
+                    self.doc.push_undo();
+                    match geometry::add_rectangle(&mut self.doc, start, end, self.active_kind, col) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.status = format!(
+                                "Rectángulo {:.1} × {:.1} mm creado.",
+                                (end.x - start.x).abs(),
+                                (end.y - start.y).abs()
+                            );
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    self.draft = Some(Draft::RectStart(world_snap));
+                    self.status = "Primera esquina del rectángulo fijada. Clic en la esquina opuesta (Shift: cuadrado).".into();
+                }
+            }
+            Tool::Circle => {
+                if self.circle_use_radius {
+                    let col = self.current_stroke_color();
+                    self.doc.push_undo();
+                    match geometry::add_circle(&mut self.doc, world_snap, self.circle_radius_mm, self.active_kind, col) {
+                        Ok(_) => self.status = format!("Círculo R = {:.1} mm creado.", self.circle_radius_mm),
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else if let Some(Draft::CircleCenter(center)) = self.draft {
+                    let r = center.dist(world_snap);
+                    let col = self.current_stroke_color();
+                    self.doc.push_undo();
+                    match geometry::add_circle(&mut self.doc, center, r, self.active_kind, col) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.status = format!("Círculo R = {:.1} mm creado.", r);
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    self.draft = Some(Draft::CircleCenter(world_snap));
+                    self.status = "Centro del círculo fijado. Clic en el borde para definir el radio.".into();
+                }
+            }
+            Tool::Handle => {
+                if let Some(Draft::HandleStart(start)) = self.draft {
+                    let col = self.current_stroke_color();
+                    self.doc.push_undo();
+                    match geometry::add_handle(&mut self.doc, start, world_snap, None, self.active_kind, col) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.status = "Asa creada.".into();
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    self.draft = Some(Draft::HandleStart(world_snap));
+                    self.status = "Primera esquina del asa fijada. Clic en la esquina opuesta.".into();
+                }
+            }
+            Tool::Dimension => {
+                if let Some(Draft::DimStart(start)) = self.draft {
+                    let d = world_snap.sub(start);
+                    let end = if d.x.abs() >= d.y.abs() {
+                        Vec2::new(world_snap.x, start.y)
+                    } else {
+                        Vec2::new(start.x, world_snap.y)
+                    };
+                    let len = start.dist(end);
+                    if len >= 0.5 {
+                        self.doc.push_undo();
+                        let id = self.doc.alloc_id();
+                        self.doc.dimensions.push(Dimension {
+                            id,
+                            p1: start,
+                            p2: end,
+                            label: format!("{len:.1} mm"),
+                        });
+                        self.doc.mark_changed();
+                        self.draft = None;
+                        self.status = format!("Cota {:.1} mm añadida.", len);
+                    }
+                } else {
+                    self.draft = Some(Draft::DimStart(world_snap));
+                    self.status = "Inicio de cota fijado. Clic en el extremo final.".into();
+                }
+            }
+            Tool::Pen => {
+                if let Some(Draft::PenNodes(mut nodes)) = self.draft.take() {
+                    nodes.push(world_snap);
+                    self.draft = Some(Draft::PenNodes(nodes));
+                    self.status = "Vértice añadido. Siguiente clic o Enter para finalizar.".into();
+                } else {
+                    self.draft = Some(Draft::PenNodes(vec![world_snap]));
+                    self.status = "Inicio de Pluma fijado. Clic para añadir vértices, Enter para terminar.".into();
+                }
+            }
+            Tool::Guide => {
+                self.doc.push_undo();
+                let ori = if self.guide_use_angle {
+                    GuideOrientation::Angled {
+                        origin: world_snap,
+                        angle_deg: self.guide_angle_deg,
+                    }
+                } else if self.guide_horizontal {
+                    GuideOrientation::Horizontal(world_snap.y)
+                } else {
+                    GuideOrientation::Vertical(world_snap.x)
+                };
+                self.doc.add_guide(ori);
+                self.status = "Guía infinita añadida (Espacio: alternar H/V).".into();
+            }
+            Tool::Parallel => {
+                match self.draft.clone() {
+                    Some(Draft::ParallelSeg(id)) => {
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            let seg = self.doc.segments[idx].clone();
+                            let dist_opt = if self.parallel_use_dist { Some(self.parallel_dist_mm) } else { None };
+                            if let Some((p1, p2, dist)) = geometry::parallel_segment_preview(&seg, world_raw, dist_opt) {
+                                self.doc.push_undo();
+                                let new_id = self.doc.add_segment(p1, p2, seg.kind, seg.stroke_color, None);
+                                self.parallel_dist_mm = dist;
+                                self.draft = if self.parallel_repeat {
+                                    new_id.map(Draft::ParallelSeg)
+                                } else {
+                                    None
+                                };
+                                self.status = format!("Paralelo creado a {:.1} mm.", dist);
+                            }
+                        }
+                    }
+                    Some(Draft::ParallelGuide(gid)) => {
+                        if let Some(g) = self.doc.guides.iter().find(|g| g.id == gid).cloned() {
+                            let dist_opt = if self.parallel_use_dist { Some(self.parallel_dist_mm) } else { None };
+                            if let Some(ori) = geometry::parallel_guide(g.orientation, world_raw, dist_opt) {
+                                self.doc.push_undo();
+                                self.doc.add_guide(ori);
+                                self.draft = None;
+                                self.status = "Guía paralela creada.".into();
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                            self.draft = Some(Draft::ParallelSeg(id));
+                            self.status = "Referencia seleccionada. Clic en el lado deseado o escribe distancia + Enter.".into();
+                        } else if let Some(g) = self.spatial.nearest_guide(&self.doc, world_raw, hit_tol * 2.5) {
+                            let gid = g.id;
+                            self.draft = Some(Draft::ParallelGuide(gid));
+                            self.status = "Guía seleccionada. Clic en el lado deseado o escribe distancia + Enter.".into();
+                        } else {
+                            self.status = "Haz clic cerca de una línea o guía.".into();
+                        }
+                    }
+                }
+            }
+            Tool::Mirror => {
+                let axis_dir = if self.mirror_use_angle {
+                    let rad = self.mirror_angle_deg.to_radians();
+                    Vec2::new(rad.cos(), rad.sin())
+                } else if self.mirror_vertical {
+                    Vec2::new(0.0, 1.0)
+                } else {
+                    Vec2::new(1.0, 0.0)
+                };
+                let ids: Vec<u64> = self.selected.iter().copied().collect();
+                self.doc.push_undo();
+                match geometry::mirror_segments(&mut self.doc, &ids, world_snap, axis_dir, self.mirror_copy, self.mirror_copies) {
+                    Ok(_) => {
+                        self.selected.clear();
+                        self.status = "Espejo aplicado.".into();
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Tool::Array => {
+                if let Some(Draft::ArrayCenter { center, ids }) = self.draft.clone() {
+                    let deg = self.compute_array_angle(center, &ids, world_snap, ctrl, shift);
+                    self.doc.push_undo();
+                    match geometry::rotate_array_segments(&mut self.doc, &ids, center, deg, self.array_copies) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.selected.clear();
+                            self.status = format!("Array aplicado: {} copia(s) cada {:.1}°.", self.array_copies, deg);
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    let ids: Vec<u64> = self.selected.iter().copied().collect();
+                    self.draft = Some(Draft::ArrayCenter { center: world_snap, ids });
+                    self.status = "Centro de giro fijado. Rueda: ± copias · Ctrl: 5° · Shift: 1° · 2º clic para soltar.".into();
+                }
+            }
+            Tool::Move => {
+                if let Some(Draft::Move {
+                    ids,
+                    origin,
+                    mode,
+                    single_id,
+                    move_p1,
+                    end_pt,
+                    fixed_pt,
+                }) = self.draft.clone()
+                {
+                    self.doc.push_undo();
+                    match mode {
+                        MoveMode::Whole => {
+                            let mut d = world_snap.sub(origin);
+                            if shift {
+                                if d.x.abs() >= d.y.abs() { d.y = 0.0; } else { d.x = 0.0; }
+                            }
+                            let n = geometry::move_segments(&mut self.doc, &ids, d.x, d.y, self.move_copy);
+                            self.draft = None;
+                            self.selected.clear();
+                            self.status = format!("{n} trazo(s) {} (ΔX {:.1}, ΔY {:.1} mm).", if self.move_copy { "copiado(s)" } else { "desplazado(s)" }, d.x, d.y);
+                        }
+                        MoveMode::Endpoint => {
+                            if let Some(sid) = single_id {
+                                let mut target = world_snap;
+                                if shift {
+                                    let d = target.sub(fixed_pt);
+                                    if d.x.abs() >= d.y.abs() { target.y = fixed_pt.y; } else { target.x = fixed_pt.x; }
+                                }
+                                match geometry::move_segment_endpoint(&mut self.doc, sid, move_p1, target) {
+                                    Ok(_) => {
+                                        self.draft = None;
+                                        self.selected.clear();
+                                        self.status = format!("Extremo movido (L = {:.1} mm).", fixed_pt.dist(target));
+                                    }
+                                    Err(e) => { self.doc.undo(); self.status = e; }
+                                }
+                            }
+                        }
+                        MoveMode::Slide => {
+                            if let Some(sid) = single_id {
+                                if let Some(u) = end_pt.sub(fixed_pt).normalized() {
+                                    let proj = world_snap.sub(fixed_pt).dot(u).max(0.1);
+                                    let target = fixed_pt.add(u.scale(proj));
+                                    match geometry::move_segment_endpoint(&mut self.doc, sid, move_p1, target) {
+                                        Ok(_) => {
+                                            self.draft = None;
+                                            self.selected.clear();
+                                            self.status = format!("Trazo prolongado (L = {:.1} mm, ángulo conservado).", proj);
+                                        }
+                                        Err(e) => { self.doc.undo(); self.status = e; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.start_move_at(world_raw);
+                }
+            }
+            Tool::Intersect => {
+                let hit = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY);
+                let Some(id) = hit else {
+                    self.status = "Haz clic cerca de un trazo abierto.".into();
+                    return;
+                };
+                if let Some(Draft::FirstSeg { id: id1, click: c1 }) = self.draft {
+                    self.doc.push_undo();
+                    match geometry::intersect_segments(&mut self.doc, id1, id, Some(c1), Some(world_raw)) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.selected.clear();
+                            self.status = "Intersección aplicada: ambos trazos prolongados hasta encontrarse.".into();
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    self.draft = Some(Draft::FirstSeg { id, click: world_raw });
+                    self.selected.clear();
+                    self.selected.insert(id);
+                    self.status = "Primer trazo seleccionado. Haz clic cerca del segundo trazo.".into();
+                }
+            }
+            Tool::SmartTrim => {
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
+                    self.doc.push_undo();
+                    match geometry::smart_trim_segment(&mut self.doc, id, world_raw) {
+                        Ok(partial) => {
+                            self.status = if partial {
+                                "Trim (T): tramo entre cruces eliminado.".into()
+                            } else {
+                                "Trim (T): vector eliminado.".into()
+                            };
+                        }
+                        Err(e) => { self.doc.undo(); self.status = e; }
+                    }
+                }
+            }
+            Tool::Extend | Tool::Trim => {
+                let is_ext = self.tool == Tool::Extend;
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                    self.doc.push_undo();
+                    match geometry::collide_segment(&mut self.doc, id, world_raw, is_ext) {
+                        Ok(_) => self.status = if is_ext { "Extremo prolongado.".into() } else { "Extremo contraído.".into() },
+                        Err(e) => { self.doc.undo(); self.status = e; }
+                    }
+                }
+            }
+            Tool::Chamfer | Tool::Fillet => {
+                let rounded = self.tool == Tool::Fillet;
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                    if let Some(Draft::FirstSeg { id: id1, .. }) = self.draft {
+                        self.doc.push_undo();
+                        match geometry::corner_chamfer_or_fillet(&mut self.doc, id1, id, self.corner_val_mm, rounded) {
+                            Ok(_) => {
+                                self.draft = None;
+                                self.selected.clear();
+                                self.status = if rounded { "Radio aplicado.".into() } else { "Chaflán aplicado.".into() };
+                            }
+                            Err(e) => { self.doc.undo(); self.status = e; }
+                        }
+                    } else {
+                        self.draft = Some(Draft::FirstSeg { id, click: world_raw });
+                        self.selected.clear();
+                        self.selected.insert(id);
+                        self.status = "Primera línea seleccionada. Clic en la segunda línea de la esquina.".into();
+                    }
+                }
+            }
+            Tool::StrokeColor => {
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                    self.doc.push_undo();
+                    geometry::apply_color_to_segments(&mut self.doc, &[id], self.active_rgb);
+                    self.status = "Color de trazo aplicado.".into();
+                }
+            }
+            Tool::Erase => {
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.0) {
+                    self.doc.push_undo();
+                    self.doc.segments.retain(|s| s.id != id);
+                    self.doc.mark_changed();
+                    self.status = "Trazo borrado.".into();
+                } else if let Some(g) = self.spatial.nearest_guide(&self.doc, world_raw, hit_tol * 2.0) {
+                    let gid = g.id;
+                    self.doc.push_undo();
+                    self.doc.guides.retain(|x| x.id != gid);
+                    self.doc.mark_changed();
+                    self.status = "Guía eliminada.".into();
+                }
+            }
+            Tool::Scale => {
+                let ids: Vec<u64> = self.selected.iter().copied().collect();
+                self.doc.push_undo();
+                match geometry::scale_segments(&mut self.doc, &ids, world_snap, self.scale_factor) {
+                    Ok(_) => self.status = format!("Escalado ×{:.2} aplicado.", self.scale_factor),
+                    Err(e) => { self.doc.undo(); self.status = e; }
+                }
+            }
+            Tool::Group | Tool::ErasePartial => {}
+        }
+    }
+
+    fn draw_live_draft(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        world_cur: Vec2,
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let draw_rect = Rect::from_min_max(
+            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+            canvas_rect.max,
+        );
+        let p = painter.with_clip_rect(draw_rect);
+        let diag = canvas_rect.width().hypot(canvas_rect.height()) + 200.0;
+        let active_col = Color32::from_rgb(self.active_rgb[0], self.active_rgb[1], self.active_rgb[2]);
+        let cyan = Color32::from_rgb(0x22, 0xd3, 0xee);
+        let yellow = Color32::from_rgb(0xfa, 0xcc, 0x15);
+
+        // Previews that show even before 1st click (Guide, Mirror, Array center target)
+        match self.tool {
+            Tool::Guide => {
+                let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
+                let (dir, label) = if self.guide_use_angle {
+                    let rad = self.guide_angle_deg.to_radians();
+                    (EguiVec2::new(rad.cos() as f32, -(rad.sin() as f32)), format!("Guía {:.1}°", self.guide_angle_deg))
+                } else if self.guide_horizontal {
+                    (EguiVec2::new(1.0, 0.0), format!("Guía Y = {:.1} mm", world_cur.y))
+                } else {
+                    (EguiVec2::new(0.0, 1.0), format!("Guía X = {:.1} mm", world_cur.x))
+                };
+                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.3, Color32::from_rgb(0x93, 0xc5, 0xfd)), 7.0, 5.0);
+                p.text(s0 + EguiVec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.5), Color32::from_rgb(0x93, 0xc5, 0xfd));
+                return;
+            }
+            Tool::Mirror => {
+                let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
+                let (dir, label) = if self.mirror_use_angle {
+                    let rad = self.mirror_angle_deg.to_radians();
+                    (EguiVec2::new(rad.cos() as f32, -(rad.sin() as f32)), format!("Eje espejo {:.1}°", self.mirror_angle_deg))
+                } else if self.mirror_vertical {
+                    (EguiVec2::new(0.0, 1.0), format!("Eje espejo X = {:.1} mm", world_cur.x))
+                } else {
+                    (EguiVec2::new(1.0, 0.0), format!("Eje espejo Y = {:.1} mm", world_cur.y))
+                };
+                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.8, yellow), 8.0, 5.0);
+                p.text(s0 + EguiVec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), yellow);
+                return;
+            }
+            Tool::Array if self.draft.is_none() => {
+                let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
+                p.circle_stroke(s0, 6.0, Stroke::new(1.6, yellow));
+                p.text(s0 + EguiVec2::new(12.0, -8.0), Align2::LEFT_BOTTOM, format!("Centro de giro ({:.1}, {:.1})", world_cur.x, world_cur.y), FontId::proportional(11.5), yellow);
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(draft) = &self.draft else { return };
+        match draft {
+            Draft::LineStart(start) => {
+                let mut end = world_cur;
+                if shift {
+                    let d = end.sub(*start);
+                    if d.x.abs() >= d.y.abs() { end.y = start.y; } else { end.x = start.x; }
+                }
+                if self.line_use_len {
+                    let dir = end.sub(*start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                    end = start.add(dir.scale(self.line_len_mm));
+                }
+                let a = self.cam.world_to_screen(canvas_rect, *start);
+                let b = self.cam.world_to_screen(canvas_rect, end);
+                draw_dashed_line(&p, a, b, Stroke::new(1.8, active_col), 6.0, 4.0);
+                let len = start.dist(end);
+                let deg = (end.y - start.y).atan2(end.x - start.x).to_degrees();
+                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{len:.1} mm · {deg:.1}°"), FontId::proportional(12.0), Color32::WHITE);
+            }
+            Draft::RectStart(start) | Draft::HandleStart(start) => {
+                let mut end = world_cur;
+                if shift && matches!(draft, Draft::RectStart(_)) {
+                    let d = end.sub(*start);
+                    let side = d.x.abs().max(d.y.abs());
+                    end = Vec2::new(
+                        start.x + if d.x >= 0.0 { side } else { -side },
+                        start.y + if d.y >= 0.0 { side } else { -side },
+                    );
+                }
+                let a = self.cam.world_to_screen(canvas_rect, *start);
+                let b = self.cam.world_to_screen(canvas_rect, end);
+                let r = Rect::from_two_pos(a, b);
+                p.rect_stroke(r, 0.0, Stroke::new(1.6, active_col), egui::StrokeKind::Middle);
+                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), Color32::WHITE);
+            }
+            Draft::CircleCenter(center) => {
+                let c = self.cam.world_to_screen(canvas_rect, *center);
+                let rad_mm = center.dist(world_cur);
+                let rad_px = (rad_mm * self.cam.zoom) as f32;
+                p.circle_stroke(c, rad_px, Stroke::new(1.6, active_col));
+                p.text(self.cam.world_to_screen(canvas_rect, world_cur) + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("R {rad_mm:.1} mm"), FontId::proportional(12.0), Color32::WHITE);
+            }
+            Draft::DimStart(start) => {
+                let d = world_cur.sub(*start);
+                let end = if d.x.abs() >= d.y.abs() { Vec2::new(world_cur.x, start.y) } else { Vec2::new(start.x, world_cur.y) };
+                let a = self.cam.world_to_screen(canvas_rect, *start);
+                let b = self.cam.world_to_screen(canvas_rect, end);
+                p.line_segment([a, b], Stroke::new(1.6, cyan));
+                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} mm", start.dist(end)), FontId::proportional(12.0), cyan);
+            }
+            Draft::PenNodes(nodes) => {
+                for i in 0..nodes.len().saturating_sub(1) {
+                    p.line_segment(
+                        [self.cam.world_to_screen(canvas_rect, nodes[i]), self.cam.world_to_screen(canvas_rect, nodes[i + 1])],
+                        Stroke::new(1.8, active_col),
+                    );
+                }
+                if let Some(&last) = nodes.last() {
+                    draw_dashed_line(&p, self.cam.world_to_screen(canvas_rect, last), self.cam.world_to_screen(canvas_rect, world_cur), Stroke::new(1.5, active_col), 5.0, 4.0);
+                }
+            }
+            Draft::FirstSeg { id, click } if self.tool == Tool::Intersect => {
+                if let Some(id2) = self.spatial.clone_nearest_readonly(&self.doc, world_cur) {
+                    if id2 != *id {
+                        if let (Some(i1), Some(i2)) = (self.doc.find_segment_index(*id), self.doc.find_segment_index(id2)) {
+                            if let Some(prev) = geometry::compute_intersect_preview(&self.doc.segments[i1], &self.doc.segments[i2], Some(*click), Some(world_cur)) {
+                                let v = self.cam.world_to_screen(canvas_rect, prev.vertex);
+                                let ms = self.cam.world_to_screen(canvas_rect, prev.moved_s);
+                                let mt = self.cam.world_to_screen(canvas_rect, prev.moved_t);
+                                draw_dashed_line(&p, ms, v, Stroke::new(2.0, cyan), 6.0, 4.0);
+                                draw_dashed_line(&p, mt, v, Stroke::new(2.0, cyan), 6.0, 4.0);
+                                p.circle_filled(v, 4.5, yellow);
+                            }
+                        }
+                    }
+                }
+            }
+            Draft::ParallelSeg(id) => {
+                if let Some(idx) = self.doc.find_segment_index(*id) {
+                    let dist_opt = if self.parallel_use_dist { Some(self.parallel_dist_mm) } else { None };
+                    if let Some((p1, p2, dist)) = geometry::parallel_segment_preview(&self.doc.segments[idx], world_cur, dist_opt) {
+                        let a = self.cam.world_to_screen(canvas_rect, p1);
+                        let b = self.cam.world_to_screen(canvas_rect, p2);
+                        draw_dashed_line(&p, a, b, Stroke::new(2.0, cyan), 6.0, 4.0);
+                        p.text(self.cam.world_to_screen(canvas_rect, world_cur) + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Paralelo {dist:.1} mm"), FontId::proportional(12.0), cyan);
+                    }
+                }
+            }
+            Draft::ArrayCenter { center, ids } => {
+                let cs = self.cam.world_to_screen(canvas_rect, *center);
+                let qs = self.cam.world_to_screen(canvas_rect, world_cur);
+                draw_dashed_line(&p, cs, qs, Stroke::new(1.4, yellow), 5.0, 4.0);
+                let deg = self.compute_array_angle(*center, ids, world_cur, ctrl, shift);
+                let id_set: HashSet<u64> = ids.iter().copied().collect();
+                let max_draw = self.array_copies.min(120);
+                for k in 1..=max_draw {
+                    let rad = (deg * k as f64).to_radians();
+                    for s in &self.doc.segments {
+                        if !id_set.is_empty() && !id_set.contains(&s.id) {
+                            continue;
+                        }
+                        let r1 = self.cam.world_to_screen(canvas_rect, s.p1.rotate_around(*center, rad));
+                        let r2 = self.cam.world_to_screen(canvas_rect, s.p2.rotate_around(*center, rad));
+                        draw_dashed_line(&p, r1, r2, Stroke::new(1.5, cyan), 5.0, 3.0);
+                    }
+                }
+                p.circle_filled(cs, 5.0, yellow);
+                let snap_badge = if ctrl { " (5°)" } else if shift { " (1°)" } else { "" };
+                p.text(qs + EguiVec2::new(12.0, -8.0), Align2::LEFT_BOTTOM, format!("Array {deg:.1}°{snap_badge} × {} copia(s)", self.array_copies), FontId::proportional(12.0), yellow);
+            }
+            Draft::Move {
+                ids,
+                origin,
+                mode,
+                end_pt,
+                fixed_pt,
+                ..
+            } => match mode {
+                MoveMode::Whole => {
+                    let mut d = world_cur.sub(*origin);
+                    if shift {
+                        if d.x.abs() >= d.y.abs() { d.y = 0.0; } else { d.x = 0.0; }
+                    }
+                    let id_set: HashSet<u64> = ids.iter().copied().collect();
+                    let col = if self.move_copy { cyan } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
+                    for s in &self.doc.segments {
+                        if id_set.contains(&s.id) {
+                            let a = self.cam.world_to_screen(canvas_rect, s.p1.add(d));
+                            let b = self.cam.world_to_screen(canvas_rect, s.p2.add(d));
+                            draw_dashed_line(&p, a, b, Stroke::new(1.9, col), 6.0, 4.0);
+                        }
+                    }
+                    let pos = self.cam.world_to_screen(canvas_rect, origin.add(d));
+                    p.text(pos + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("ΔX {:.1} · ΔY {:.1} mm", d.x, d.y), FontId::proportional(12.0), col);
+                }
+                MoveMode::Endpoint => {
+                    let mut target = world_cur;
+                    if shift {
+                        let d = target.sub(*fixed_pt);
+                        if d.x.abs() >= d.y.abs() { target.y = fixed_pt.y; } else { target.x = fixed_pt.x; }
+                    }
+                    let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
+                    let n = self.cam.world_to_screen(canvas_rect, target);
+                    let amber = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+                    draw_dashed_line(&p, f, n, Stroke::new(2.2, amber), 6.0, 4.0);
+                    p.circle_filled(f, 4.0, Color32::WHITE);
+                    p.circle_filled(n, 4.5, amber);
+                    p.text(n + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Extremo (G×2): L {:.1} mm", fixed_pt.dist(target)), FontId::proportional(12.0), amber);
+                }
+                MoveMode::Slide => {
+                    if let Some(u) = end_pt.sub(*fixed_pt).normalized() {
+                        let orig_len = fixed_pt.dist(*end_pt);
+                        let proj = world_cur.sub(*fixed_pt).dot(u).max(0.1);
+                        let target = fixed_pt.add(u.scale(proj));
+                        let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
+                        let n = self.cam.world_to_screen(canvas_rect, target);
+                        let ray_dir = EguiVec2::new(u.x as f32, -(u.y as f32));
+                        draw_dashed_line(&p, f - ray_dir * diag, f + ray_dir * diag, Stroke::new(1.1, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 90)), 4.0, 4.0);
+                        draw_dashed_line(&p, f, n, Stroke::new(2.2, cyan), 6.0, 4.0);
+                        p.circle_filled(f, 4.0, Color32::WHITE);
+                        p.circle_filled(n, 4.5, cyan);
+                        let dl = proj - orig_len;
+                        p.text(n + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Prolongar (G×3): {dl:+.1} mm (L {proj:.1} mm)"), FontId::proportional(12.0), cyan);
+                    }
+                }
+            },
+            Draft::Marquee { start, current } => {
+                let a = self.cam.world_to_screen(canvas_rect, *start);
+                let b = self.cam.world_to_screen(canvas_rect, *current);
+                let r = Rect::from_two_pos(a, b);
+                let is_erase = matches!(self.tool, Tool::Erase | Tool::ErasePartial);
+                let fill = if is_erase {
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 192, 135, 38)
+                };
+                let stroke = if is_erase {
+                    Color32::from_rgb(239, 68, 68)
+                } else {
+                    Color32::from_rgb(0, 192, 135)
+                };
+                p.rect_filled(r, 0.0, fill);
+                p.rect_stroke(r, 0.0, Stroke::new(1.5, stroke), egui::StrokeKind::Middle);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Wheel-enabled numeric DragValue/input helper: hovering & rolling the mouse wheel adjusts value!
+fn wheel_f64(ui: &mut egui::Ui, label: &str, val: &mut f64, step: f64, min: f64, max: f64) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(Color32::from_rgb(0xcb, 0xd5, 0xe1)).size(12.5));
+        let resp = ui.add(
+            egui::DragValue::new(val)
+                .speed(step * 0.25)
+                .range(min..=max)
+                .max_decimals(2),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+        if resp.hovered() {
+            let (scroll_y, shift, alt) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift, i.modifiers.alt));
+            if scroll_y.abs() > 0.5 {
+                let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+                let s = if shift { step * 10.0 } else if alt { (step * 0.1).max(0.05) } else { step };
+                *val = (*val + dir * s).clamp(min, max);
+                *val = (*val * 1000.0).round() / 1000.0;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn wheel_usize(ui: &mut egui::Ui, label: &str, val: &mut usize, min: usize, max: usize) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(Color32::from_rgb(0xcb, 0xd5, 0xe1)).size(12.5));
+        let resp = ui.add(egui::DragValue::new(val).speed(0.2).range(min..=max));
+        if resp.changed() {
+            changed = true;
+        }
+        if resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.5 {
+                if scroll_y > 0.0 {
+                    *val = (*val + 1).min(max);
+                } else {
+                    *val = val.saturating_sub(1).max(min);
+                }
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+impl SpatialIndex {
+    /// Read-only quick nearest lookup for live previews without mutating index.
+    pub fn clone_nearest_readonly(&self, doc: &Document, pt: Vec2) -> Option<u64> {
+        let mut best_d = f64::INFINITY;
+        let mut best_id = None;
+        for s in &doc.segments {
+            let d = geometry::dist_point_to_segment(pt, s.p1, s.p2);
+            if d < best_d {
+                best_d = d;
+                best_id = Some(s.id);
+            }
+        }
+        best_id
+    }
+}
+
+impl CadApp {
+    fn fit_camera_to_doc(&mut self, canvas_rect: Rect) {
+        let Some((min, max)) = self.planar.bbox else {
+            self.cam = Camera2D::default();
+            return;
+        };
+        let w_mm = (max.x - min.x).max(10.0);
+        let h_mm = (max.y - min.y).max(10.0);
+        let avail_w = (canvas_rect.width() - RULER_SIZE - 80.0).max(120.0) as f64;
+        let avail_h = (canvas_rect.height() - RULER_SIZE - 80.0).max(120.0) as f64;
+        let zoom = (avail_w / w_mm).min(avail_h / h_mm).clamp(0.05, 80.0);
+        self.cam.center = Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
+        self.cam.zoom = zoom;
+    }
+
+    fn rotate_dieline_90(&mut self) {
+        if self.doc.segments.is_empty() {
+            return;
+        }
+        let center = if let Some((min, max)) = self.planar.bbox {
+            Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y))
+        } else {
+            Vec2::ZERO
+        };
+        let rot = |p: Vec2| -> Vec2 {
+            let d = p - center;
+            // 90 degrees clockwise: (x, y) -> (y, -x)
+            Vec2::new(center.x + d.y, center.y - d.x)
+        };
+        self.doc.push_undo();
+        for s in &mut self.doc.segments {
+            s.p1 = rot(s.p1);
+            s.p2 = rot(s.p2);
+        }
+        for d in &mut self.doc.dimensions {
+            d.p1 = rot(d.p1);
+            d.p2 = rot(d.p2);
+        }
+        for f in &mut self.doc.fills {
+            for pt in &mut f.polygon {
+                *pt = rot(*pt);
+            }
+        }
+        if let Some(bp) = self.preferred_base_pt {
+            self.preferred_base_pt = Some(rot(bp));
+        }
+        self.doc.mark_changed();
+        self.status = "Troquel girado 90°.".into();
+    }
+
+    fn action_import_cad(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Importar troquel SVG o DXF (1:1 mm)")
+            .add_filter("Troqueles CAD (SVG / DXF)", &["svg", "dxf"])
+            .add_filter("SVG", &["svg"])
+            .add_filter("DXF", &["dxf"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Error leyendo archivo: {e}");
+                return;
+            }
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let res = if ext == "dxf" {
+            io_cad::import_dxf(&text)
+        } else {
+            io_cad::import_svg(&text)
+        };
+        match res {
+            Ok(new_doc) => {
+                let count = new_doc.segments.len();
+                self.doc = new_doc;
+                self.selected.clear();
+                self.draft = None;
+                self.preferred_base_pt = None;
+                self.picking_base = false;
+                self.pending_fit = true;
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archivo");
+                self.status = format!("Importado '{name}': {count} trazos (escala 1:1 mm).");
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    fn action_export_svg(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportar SVG 1:1 en milímetros")
+            .set_file_name("troquel.svg")
+            .add_filter("SVG 1:1 mm", &["svg"])
+            .save_file()
+        else {
+            return;
+        };
+        let svg = io_cad::export_svg_1to1(&self.doc);
+        match std::fs::write(&path, svg) {
+            Ok(_) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.svg");
+                self.status = format!("SVG 1:1 mm exportado: '{name}'.");
+            }
+            Err(e) => self.status = format!("Error exportando SVG: {e}"),
+        }
+    }
+
+    fn action_export_dxf(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportar DXF 1:1 en milímetros (ArtiosCAD / AutoCAD)")
+            .set_file_name("troquel.dxf")
+            .add_filter("DXF R12 (mm)", &["dxf"])
+            .save_file()
+        else {
+            return;
+        };
+        let dxf = io_cad::export_dxf_1to1(&self.doc);
+        match std::fs::write(&path, dxf) {
+            Ok(_) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.dxf");
+                self.status = format!("DXF 1:1 mm exportado: '{name}'.");
+            }
+            Err(e) => self.status = format!("Error exportando DXF: {e}"),
+        }
+    }
+
+    fn action_save_project(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Guardar proyecto Troqueles Vicente 2.0")
+            .set_file_name("proyecto.tv2.json")
+            .add_filter("Proyecto Troqueles Vicente 2.0", &["json"]);
+        let Some(path) = dialog.save_file() else { return };
+        match io_cad::save_project_json(&self.doc, &path) {
+            Ok(_) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("proyecto.tv2.json")
+                    .to_string();
+                self.last_project_path = Some(path);
+                self.status = format!("Proyecto guardado: '{name}'.");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn action_open_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Abrir proyecto Troqueles Vicente 2.0")
+            .add_filter("Proyecto Troqueles Vicente 2.0", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match io_cad::load_project_json(&path) {
+            Ok(doc) => {
+                let count = doc.segments.len();
+                self.doc = doc;
+                self.selected.clear();
+                self.draft = None;
+                self.preferred_base_pt = None;
+                self.picking_base = false;
+                self.pending_fit = true;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("proyecto")
+                    .to_string();
+                self.last_project_path = Some(path);
+                self.status = format!("Proyecto abierto '{name}' ({count} trazos).");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn ensure_mesh_3d(&mut self) {
+        let key = (
+            self.planar.revision,
+            self.fold_progress.to_bits(),
+            self.board_thickness_mm.to_bits(),
+            self.board_material,
+            self.planar.base_face_id,
+        );
+        if self.mesh_3d_key != key {
+            self.cached_mesh_3d = fold_3d::build_folded_mesh(
+                &self.planar,
+                self.fold_progress,
+                self.board_thickness_mm,
+                self.board_material,
+            );
+            self.mesh_3d_key = key;
+        }
+    }
+
+    fn action_export_glb(&mut self) {
+        self.ensure_mesh_3d();
+        if self.cached_mesh_3d.tris.is_empty() {
+            self.status = "No hay caras cerradas para exportar en 3D.".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportar modelo 3D glTF Binary (.glb)")
+            .set_file_name("troquel_3d.glb")
+            .add_filter("glTF 2.0 Binary", &["glb"])
+            .save_file()
+        else {
+            return;
+        };
+        let bytes = fold_3d::export_glb(&self.cached_mesh_3d, self.board_material);
+        match std::fs::write(&path, bytes) {
+            Ok(_) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel_3d.glb");
+                self.status = format!("Modelo 3D GLB exportado: '{name}'.");
+            }
+            Err(e) => self.status = format!("Error exportando GLB: {e}"),
+        }
+    }
+
+    fn action_export_obj(&mut self) {
+        self.ensure_mesh_3d();
+        if self.cached_mesh_3d.tris.is_empty() {
+            self.status = "No hay caras cerradas para exportar en 3D.".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportar modelo 3D Wavefront (.obj)")
+            .set_file_name("troquel_3d.obj")
+            .add_filter("Wavefront OBJ", &["obj"])
+            .save_file()
+        else {
+            return;
+        };
+        let obj = fold_3d::export_obj(&self.cached_mesh_3d);
+        match std::fs::write(&path, obj) {
+            Ok(_) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel_3d.obj");
+                self.status = format!("Modelo 3D OBJ exportado: '{name}'.");
+            }
+            Err(e) => self.status = format!("Error exportando OBJ: {e}"),
+        }
+    }
+}
+
+impl eframe::App for CadApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let update_start = Instant::now();
+        let dt_ms = (update_start - self.last_frame_time).as_secs_f32() * 1000.0;
+        self.last_frame_time = update_start;
+        if dt_ms > 0.05 && dt_ms < 80.0 {
+            self.fps_smooth = self.fps_smooth * 0.85 + (1000.0 / dt_ms) * 0.15;
+        }
+
+        // Smooth 3D fold animation when active
+        if self.fold_animating {
+            let dt_s = (dt_ms as f64 / 1000.0).clamp(0.001, 0.05);
+            self.fold_progress += self.fold_anim_dir * dt_s * 0.45;
+            if self.fold_progress >= 1.0 {
+                self.fold_progress = 1.0;
+                self.fold_anim_dir = -1.0;
+            } else if self.fold_progress <= 0.0 {
+                self.fold_progress = 0.0;
+                self.fold_anim_dir = 1.0;
+            }
+            ctx.request_repaint();
+        }
+
+        // Recompute planar faces / hinges / auto-dims ONLY when geometry revision changes (0 ms idle!)
+        self.planar.ensure_updated(&self.doc, self.preferred_base_pt);
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+
+        if self.picking_base && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.picking_base = false;
+            self.status = "Selección de Base cancelada.".into();
+        }
+
+        self.handle_shortcuts(ctx);
+
+        // ====================================================================
+        // TOP INTEGRATED CAD TOOLBAR (2 rows of 12 colorful tools + Undo/Redo + FPS)
+        // ====================================================================
+        egui::TopBottomPanel::top("cad_toolbar")
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x0f, 0x17, 0x24)).inner_margin(egui::Margin::symmetric(10, 6)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TROQUELES VICENTE 2.0").strong().size(14.0).color(Color32::from_rgb(0x38, 0xbd, 0xf8)));
+                    ui.separator();
+
+                    // Undo / Redo / Reset
+                    if ui.add_enabled(self.doc.can_undo(), egui::Button::new("↶ Deshacer")).clicked() {
+                        self.doc.undo();
+                        self.selected.clear();
+                    }
+                    if ui.add_enabled(self.doc.can_redo(), egui::Button::new("↷ Rehacer")).clicked() {
+                        self.doc.redo();
+                        self.selected.clear();
+                    }
+                    if ui.button(RichText::new("Reset").color(Color32::from_rgb(0x4a, 0xde, 0x80))).clicked() {
+                        self.doc = Document::new();
+                        self.selected.clear();
+                        self.draft = None;
+                        self.cam = Camera2D::default();
+                        self.status = "Lienzo reiniciado.".into();
+                    }
+                    ui.separator();
+
+                    // 6-color palette
+                    for (rgb, tip) in PALETTE {
+                        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let active = self.active_rgb == rgb;
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::splat(20.0), egui::Sense::click());
+                        ui.painter().circle_filled(rect.center(), 8.0, col);
+                        if active {
+                            ui.painter().circle_stroke(rect.center(), 9.5, Stroke::new(2.0, Color32::WHITE));
+                        }
+                        if resp.on_hover_text(tip).clicked() {
+                            self.set_active_color(rgb, true);
+                        }
+                    }
+
+                    ui.separator();
+                    // 2D / Split / 3D View Switcher
+                    for (mode, lbl) in [
+                        (ViewMode::Mode2D, "2D"),
+                        (ViewMode::Split, "2D + 3D"),
+                        (ViewMode::Mode3D, "3D"),
+                    ] {
+                        let active = self.view_mode == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(11.5)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                        } else {
+                            Color32::from_rgb(0x18, 0x22, 0x33)
+                        });
+                        if ui.add(btn).clicked() {
+                            self.view_mode = mode;
+                            if mode != ViewMode::Mode2D {
+                                self.cam_3d.auto_fitted = false;
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.2} ms CPU · {:.0} FPS · {} trazos · Corte {:.0} mm · Hendido {:.0} mm",
+                                self.gpu_info,
+                                self.cpu_ms_smooth,
+                                self.fps_smooth,
+                                self.doc.segments.len(),
+                                self.doc.total_cut_length_mm(),
+                                self.doc.total_fold_length_mm()
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                let row1 = [
+                    Tool::Select, Tool::Move, Tool::Dimension, Tool::Line, Tool::Pen, Tool::Rect,
+                    Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Guide, Tool::Parallel, Tool::Mirror,
+                ];
+                let row2 = [
+                    Tool::Array, Tool::Group, Tool::SmartTrim, Tool::Intersect, Tool::Extend, Tool::Trim,
+                    Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase, Tool::ErasePartial,
+                ];
+                for row in [row1.as_slice(), row2.as_slice()] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                        for &t in row {
+                            let is_active = self.tool == t;
+                            let accent = t.accent();
+                            let bg = if is_active {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46)
+                            } else {
+                                Color32::from_rgb(0x16, 0x20, 0x32)
+                            };
+                            let border = if is_active {
+                                Stroke::new(1.5, accent)
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgb(0x28, 0x35, 0x48))
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(format!("● {}", t.label()))
+                                    .size(12.5)
+                                    .color(if is_active { Color32::WHITE } else { accent }),
+                            )
+                            .fill(bg)
+                            .stroke(border)
+                            .corner_radius(6.0);
+                            if ui.add_sized([98.0, 26.0], btn).clicked() {
+                                self.set_tool(t);
+                            }
+                        }
+                    });
+                }
+            });
+
+        // ====================================================================
+        // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR
+        // ====================================================================
+        egui::TopBottomPanel::bottom("cad_bottom_bar")
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12, 0x1a, 0x26)).inner_margin(egui::Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(self.tool.label()).strong().size(13.5).color(self.tool.accent()));
+                    ui.separator();
+
+                    match self.tool {
+                        Tool::Line => {
+                            if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.1, 10000.0) {
+                                self.line_use_len = true;
+                            }
+                            ui.checkbox(&mut self.line_use_len, "Fijar");
+                        }
+                        Tool::Circle => {
+                            if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.1, 5000.0) {
+                                self.circle_use_radius = true;
+                            }
+                            ui.checkbox(&mut self.circle_use_radius, "Fijar");
+                        }
+                        Tool::Parallel => {
+                            if wheel_f64(ui, "Distancia (mm)", &mut self.parallel_dist_mm, 1.0, 0.1, 5000.0) {
+                                self.parallel_use_dist = true;
+                            }
+                            ui.checkbox(&mut self.parallel_use_dist, "Fijar");
+                            ui.checkbox(&mut self.parallel_repeat, "Repetir");
+                        }
+                        Tool::Guide => {
+                            if ui.selectable_label(!self.guide_use_angle && self.guide_horizontal, "— Horizontal").clicked() {
+                                self.guide_horizontal = true;
+                                self.guide_use_angle = false;
+                            }
+                            if ui.selectable_label(!self.guide_use_angle && !self.guide_horizontal, "| Vertical").clicked() {
+                                self.guide_horizontal = false;
+                                self.guide_use_angle = false;
+                            }
+                            if wheel_f64(ui, "Ángulo (°)", &mut self.guide_angle_deg, 5.0, -360.0, 360.0) {
+                                self.guide_use_angle = true;
+                            }
+                        }
+                        Tool::Mirror => {
+                            if ui.selectable_label(!self.mirror_use_angle && self.mirror_vertical, "| Vertical").clicked() {
+                                self.mirror_vertical = true;
+                                self.mirror_use_angle = false;
+                            }
+                            if ui.selectable_label(!self.mirror_use_angle && !self.mirror_vertical, "— Horizontal").clicked() {
+                                self.mirror_vertical = false;
+                                self.mirror_use_angle = false;
+                            }
+                            if wheel_f64(ui, "Ángulo (°)", &mut self.mirror_angle_deg, 5.0, -360.0, 360.0) {
+                                self.mirror_use_angle = true;
+                            }
+                            ui.checkbox(&mut self.mirror_copy, "Copia");
+                            wheel_usize(ui, "Copias", &mut self.mirror_copies, 1, 50);
+                        }
+                        Tool::Array => {
+                            if wheel_f64(ui, "Grados (°)", &mut self.array_angle_deg, 5.0, -360.0, 360.0) {
+                                self.array_use_angle = true;
+                            }
+                            ui.checkbox(&mut self.array_use_angle, "Fijar °");
+                            wheel_usize(ui, "Copias", &mut self.array_copies, 1, 360);
+                        }
+                        Tool::Move => {
+                            ui.checkbox(&mut self.move_copy, "Copiar");
+                        }
+                        Tool::Chamfer | Tool::Fillet => {
+                            wheel_f64(
+                                ui,
+                                if self.tool == Tool::Fillet { "Radio (mm)" } else { "Distancia (mm)" },
+                                &mut self.corner_val_mm,
+                                1.0,
+                                0.1,
+                                500.0,
+                            );
+                        }
+                        Tool::Scale => {
+                            wheel_f64(ui, "Factor", &mut self.scale_factor, 0.1, 0.05, 100.0);
+                        }
+                        _ => {}
+                    }
+
+                    ui.separator();
+                    let hint = match self.tool {
+                        Tool::Select => "Clic: 1 trazo · Shift+clic: cadena unida · Ctrl+clic: sumar/quitar · Arrastrar: cuadro delimitador · G: mover selección.",
+                        Tool::Move => "G: mover todo/selección · G×2: mover extremo más cercano · G×3: prolongar en su ángulo · Shift: ortogonal.",
+                        Tool::Line => "L: clic inicio y fin encadenados · Shift: ortogonal · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Parallel => "P: 1º clic referencia · 2º clic o cifra + Enter para distancia.",
+                        Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
+                        Tool::Array => "1º clic: centro de giro · Rueda: ± copias · Ctrl: cada 5° · Shift: cada 1° · 2º clic o Enter.",
+                        Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
+                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor (o el vector entero si no tiene cruces).",
+                        Tool::Extend => "F: prolonga el extremo más cercano de la línea hasta la primera colisión.",
+                        _ => &self.status,
+                    };
+                    ui.label(RichText::new(hint).size(13.5).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
+                });
+            });
+
+        // ====================================================================
+        // LEFT SIDE PANEL: ARCHIVO · TROQUEL Y BASE · COTAS
+        // ====================================================================
+        egui::SidePanel::left("cad_left_panel")
+            .resizable(false)
+            .exact_width(196.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x0f, 0x17, 0x24))
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x1e, 0x29, 0x3b))),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let card_frame = egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x14, 0x1d, 0x2e))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x23, 0x32, 0x4a)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(8));
+
+                    // --- ARCHIVO ---
+                    card_frame.show(ui, |ui| {
+                        ui.label(RichText::new("ARCHIVO (1:1 mm)").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        if ui.add_sized([164.0, 26.0], egui::Button::new("📂 Importar SVG / DXF")).clicked() {
+                            self.action_import_cad();
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ SVG")).on_hover_text("Exportar SVG 1:1 en milímetros").clicked() {
+                                self.action_export_svg();
+                            }
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ DXF")).on_hover_text("Exportar DXF R12 1:1 en milímetros").clicked() {
+                                self.action_export_dxf();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("💾 Guardar")).on_hover_text("Guardar proyecto .tv2.json").clicked() {
+                                self.action_save_project();
+                            }
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("📄 Abrir")).on_hover_text("Abrir proyecto .tv2.json").clicked() {
+                                self.action_open_project();
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- TROQUEL Y BASE ---
+                    card_frame.show(ui, |ui| {
+                        ui.label(RichText::new("TROQUEL Y BASE").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        let (w_mm, h_mm) = self
+                            .planar
+                            .bbox
+                            .map(|(a, b)| (b.x - a.x, b.y - a.y))
+                            .unwrap_or((0.0, 0.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "Caras: {} · Bisagras: {}",
+                                self.planar.faces.len(),
+                                self.planar.hinges.len()
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
+                        );
+                        ui.label(
+                            RichText::new(format!("Pliego: {:.1} × {:.1} mm", w_mm, h_mm))
+                                .size(11.0)
+                                .color(Color32::from_rgb(0x7d, 0xd3, 0xfc)),
+                        );
+                        ui.add_space(4.0);
+
+                        let base_btn_bg = if self.picking_base {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                        } else {
+                            Color32::from_rgb(0x1b, 0x28, 0x3d)
+                        };
+                        let base_btn = egui::Button::new(
+                            RichText::new(if self.picking_base {
+                                "🎯 Clic en una cara..."
+                            } else {
+                                "🎯 Elegir Base / Apoyo"
+                            })
+                            .color(Color32::WHITE),
+                        )
+                        .fill(base_btn_bg);
+                        if ui.add_sized([164.0, 26.0], base_btn).clicked() {
+                            self.picking_base = !self.picking_base;
+                            if self.picking_base {
+                                self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE / Apoyo.".into();
+                            }
+                        }
+
+                        if ui.add_sized([164.0, 24.0], egui::Button::new("↻ Girar troquel 90°")).clicked() {
+                            self.rotate_dieline_90();
+                        }
+                        if ui.add_sized([164.0, 24.0], egui::Button::new("⛶ Encajar vista")).clicked() {
+                            self.pending_fit = true;
+                        }
+                        ui.checkbox(&mut self.show_faces, "Mostrar caras");
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- DOBLAJE 3D (above COTAS!) ---
+                    card_frame.show(ui, |ui| {
+                        ui.label(RichText::new("DOBLAJE 3D").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).size(11.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let play_lbl = if self.fold_animating { "⏸" } else { "▶" };
+                                if ui.small_button(play_lbl).on_hover_text("Animar plegado 3D").clicked() {
+                                    self.fold_animating = !self.fold_animating;
+                                    if self.fold_animating && self.view_mode == ViewMode::Mode2D {
+                                        self.view_mode = ViewMode::Split;
+                                    }
+                                }
+                            });
+                        });
+                        if ui.add(egui::Slider::new(&mut self.fold_progress, 0.0..=1.2).show_value(false)).changed() {
+                            if self.view_mode == ViewMode::Mode2D {
+                                self.view_mode = ViewMode::Split;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for mat in [BoardMaterial::Kraft, BoardMaterial::White, BoardMaterial::DarkGray] {
+                                let active = self.board_material == mat;
+                                let btn = egui::Button::new(
+                                    RichText::new(mat.label())
+                                        .size(11.0)
+                                        .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else {
+                                    Color32::from_rgb(0x18, 0x22, 0x33)
+                                });
+                                if ui.add_sized([53.0, 22.0], btn).clicked() {
+                                    self.board_material = mat;
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        wheel_f64(ui, "Grosor (mm)", &mut self.board_thickness_mm, 0.5, 0.3, 10.0);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ .GLB")).on_hover_text("Exportar 3D glTF Binary (.glb)").clicked() {
+                                self.action_export_glb();
+                            }
+                            if ui.add_sized([79.0, 24.0], egui::Button::new("⬇ .OBJ")).on_hover_text("Exportar 3D Wavefront (.obj)").clicked() {
+                                self.action_export_obj();
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- COTAS ---
+                    card_frame.show(ui, |ui| {
+                        ui.label(RichText::new("COTAS").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (mode, label) in [
+                                (DimsMode::Hidden, "Ocultas"),
+                                (DimsMode::Principales, "Princ."),
+                                (DimsMode::Todas, "Todas"),
+                            ] {
+                                let active = self.dims_mode == mode;
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(11.0)
+                                        .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else {
+                                    Color32::from_rgb(0x18, 0x22, 0x33)
+                                });
+                                if ui.add_sized([53.0, 24.0], btn).clicked() {
+                                    self.dims_mode = mode;
+                                }
+                            }
+                        });
+                        ui.add(egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0).show_value(false));
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
+                        ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).show_value(false));
+                    });
+                });
+            });
+
+        // ====================================================================
+        // OPTIONAL SPLIT-SCREEN 3D PANEL (when ViewMode::Split)
+        // ====================================================================
+        if self.view_mode == ViewMode::Split {
+            egui::SidePanel::right("cad_3d_split_panel")
+                .resizable(true)
+                .default_width(540.0)
+                .min_width(260.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x14, 0x1b, 0x26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x1e, 0x29, 0x3b))),
+                )
+                .show(ctx, |ui| {
+                    viewport_3d::show_3d_viewport(
+                        ui,
+                        &mut self.cam_3d,
+                        &self.cached_mesh_3d,
+                        self.fold_progress,
+                    );
+                });
+        }
+
+        // ====================================================================
+        // CENTRAL VIEWPORT (2D CAD OR FULL-SCREEN 3D)
+        // ====================================================================
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                if self.view_mode == ViewMode::Mode3D {
+                    viewport_3d::show_3d_viewport(
+                        ui,
+                        &mut self.cam_3d,
+                        &self.cached_mesh_3d,
+                        self.fold_progress,
+                    );
+                    return;
+                }
+                let (canvas_rect, response) =
+                    ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(canvas_rect);
+
+                if self.pending_fit {
+                    self.fit_camera_to_doc(canvas_rect);
+                    self.pending_fit = false;
+                }
+
+                // Native Windows hardware crosshair cursor (0 ms latency!)
+                if response.hovered() {
+                    ctx.set_cursor_icon(if self.picking_base {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Crosshair
+                    });
+                }
+
+                let (ctrl, shift, scroll_y, pointer_pos) = ctx.input(|i| {
+                    (
+                        i.modifiers.ctrl,
+                        i.modifiers.shift,
+                        i.smooth_scroll_delta.y,
+                        i.pointer.hover_pos(),
+                    )
+                });
+
+                self.mouse_over_canvas = response.hovered();
+                self.last_screen_mouse = pointer_pos.filter(|p| canvas_rect.contains(*p));
+
+                let snap_tol_mm = 11.0 / self.cam.zoom.max(0.05);
+                let hit_tol_mm = 10.0 / self.cam.zoom.max(0.05);
+
+                if let Some(sp) = self.last_screen_mouse {
+                    let raw = self.cam.screen_to_world(canvas_rect, sp);
+                    self.last_world_mouse = raw;
+                    self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                }
+
+                // Mouse Wheel over canvas: Array copies OR smooth cursor-centered zoom
+                if response.hovered() && scroll_y.abs() > 0.5 {
+                    if self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
+                        if scroll_y > 0.0 {
+                            self.array_copies = (self.array_copies + 1).min(360);
+                        } else {
+                            self.array_copies = self.array_copies.saturating_sub(1).max(1);
+                        }
+                        self.status = format!("Array: {} copia(s).", self.array_copies);
+                    } else if let Some(sp) = self.last_screen_mouse {
+                        let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        self.cam.zoom_at(canvas_rect, sp, factor);
+                    }
+                }
+
+                // Middle-mouse or right-mouse pan
+                if response.dragged_by(egui::PointerButton::Middle)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                {
+                    let delta = response.drag_delta();
+                    self.cam.center.x -= (delta.x as f64) / self.cam.zoom;
+                    self.cam.center.y += (delta.y as f64) / self.cam.zoom;
+                    ctx.set_cursor_icon(CursorIcon::Grabbing);
+                }
+
+                // Left-drag marquee for Select / Erase / ErasePartial
+                let marquee_tool = matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial);
+                if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(sp) = self.last_screen_mouse {
+                        let w = self.cam.screen_to_world(canvas_rect, sp);
+                        self.draft = Some(Draft::Marquee { start: w, current: w });
+                    }
+                }
+                if marquee_tool && response.dragged_by(egui::PointerButton::Primary) {
+                    if let Some(Draft::Marquee { current, .. }) = &mut self.draft {
+                        if let Some(sp) = self.last_screen_mouse {
+                            *current = self.cam.screen_to_world(canvas_rect, sp);
+                        }
+                    }
+                }
+                if marquee_tool && response.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let Some(Draft::Marquee { start, current }) = self.draft.take() {
+                        if start.dist(current) > 2.0 / self.cam.zoom.max(0.05) {
+                            let min = Vec2::new(start.x.min(current.x), start.y.min(current.y));
+                            let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
+                            match self.tool {
+                                Tool::Select => {
+                                    let ids = self.spatial.segments_in_box(&self.doc, min, max);
+                                    self.selected = ids.into_iter().collect();
+                                    self.status = format!(
+                                        "{} trazo(s) seleccionados. Pulsa G para mover o Supr para borrar.",
+                                        self.selected.len()
+                                    );
+                                }
+                                Tool::Erase => {
+                                    let ids: HashSet<u64> = self.spatial.segments_in_box(&self.doc, min, max).into_iter().collect();
+                                    if !ids.is_empty() {
+                                        self.doc.push_undo();
+                                        self.doc.segments.retain(|s| !ids.contains(&s.id));
+                                        self.doc.mark_changed();
+                                        self.status = format!("{} trazo(s) borrados.", ids.len());
+                                    }
+                                }
+                                Tool::ErasePartial => {
+                                    self.doc.push_undo();
+                                    let n = geometry::erase_partial_in_box(&mut self.doc, min, max);
+                                    if n == 0 {
+                                        self.doc.undo();
+                                    } else {
+                                        self.status = format!("Borrado parcial aplicado sobre {n} trazo(s).");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                // Primary Click
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if let Some(sp) = self.last_screen_mouse {
+                        let raw = self.cam.screen_to_world(canvas_rect, sp);
+                        if self.picking_base {
+                            if let Some(fid) = self.planar.select_base_at(raw) {
+                                self.preferred_base_pt = Some(raw);
+                                self.picking_base = false;
+                                let area = self.planar.faces[fid].area_mm2;
+                                self.status = format!("BASE / Apoyo fijada en cara #{fid} ({area:.0} mm²).");
+                            } else {
+                                self.status = "Haz clic dentro de una cara cerrada para fijar la BASE.".into();
+                            }
+                        } else {
+                            let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
+                            self.handle_canvas_click(raw, snapped, hit_tol_mm, ctrl, shift);
+                        }
+                    }
+                }
+
+                // Render GPU 2D CAD Scene + Planar Faces/Cotas + Live Previews + Snap Marker + Rulers
+                renderer_2d::draw_cad_scene(
+                    &painter,
+                    canvas_rect,
+                    &self.cam,
+                    &self.doc,
+                    &self.selected,
+                    self.show_grid,
+                );
+                renderer_2d::draw_planar_overlay(
+                    &painter,
+                    canvas_rect,
+                    &self.cam,
+                    &self.planar,
+                    self.show_faces,
+                    self.show_area_names,
+                    self.area_name_size,
+                    self.dims_mode,
+                    self.dims_font_size,
+                );
+                if self.mouse_over_canvas {
+                    self.draw_live_draft(&painter, canvas_rect, self.last_snap.point, ctrl, shift);
+                    renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
+                }
+                let ruler_cur = if self.last_snap.kind.is_some() {
+                    Some(self.cam.world_to_screen(canvas_rect, self.last_snap.point))
+                } else {
+                    self.last_screen_mouse
+                };
+                renderer_2d::draw_rulers(&painter, canvas_rect, &self.cam, ruler_cur, &mut self.ruler_cache);
+            });
+
+        let cpu_ms = update_start.elapsed().as_secs_f32() * 1000.0;
+        self.cpu_ms_smooth = self.cpu_ms_smooth * 0.85 + cpu_ms * 0.15;
+    }
+}

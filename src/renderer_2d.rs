@@ -1,0 +1,682 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+
+use crate::model::{Camera2D, Document, Vec2};
+use crate::planar::PlanarGraph;
+use crate::spatial::{SnapKind, SnapResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimsMode {
+    Hidden,
+    Principales,
+    Todas,
+}
+
+pub const RULER_SIZE: f32 = 22.0;
+
+#[derive(Default)]
+pub struct RulerCache {
+    rect_key: [u32; 4],
+    cam_key: [u64; 3],
+    top_ticks: Vec<([Pos2; 2], Stroke)>,
+    top_labels: Vec<(Pos2, Arc<Galley>)>,
+    left_ticks: Vec<([Pos2; 2], Stroke)>,
+    left_labels: Vec<(Pos2, Arc<Galley>)>,
+    corner_label: Option<Arc<Galley>>,
+}
+
+impl RulerCache {
+    fn key_matches(&self, canvas_rect: Rect, cam: &Camera2D) -> bool {
+        let rk = [
+            canvas_rect.min.x.to_bits(),
+            canvas_rect.min.y.to_bits(),
+            canvas_rect.max.x.to_bits(),
+            canvas_rect.max.y.to_bits(),
+        ];
+        let ck = [
+            cam.center.x.to_bits(),
+            cam.center.y.to_bits(),
+            cam.zoom.to_bits(),
+        ];
+        self.rect_key == rk && self.cam_key == ck && self.corner_label.is_some()
+    }
+
+    fn rebuild(&mut self, painter: &Painter, canvas_rect: Rect, cam: &Camera2D) {
+        let r = RULER_SIZE;
+        let min_x = canvas_rect.min.x;
+        let min_y = canvas_rect.min.y;
+        let max_x = canvas_rect.max.x;
+        let max_y = canvas_rect.max.y;
+
+        self.rect_key = [
+            min_x.to_bits(),
+            min_y.to_bits(),
+            max_x.to_bits(),
+            max_y.to_bits(),
+        ];
+        self.cam_key = [
+            cam.center.x.to_bits(),
+            cam.center.y.to_bits(),
+            cam.zoom.to_bits(),
+        ];
+        self.top_ticks.clear();
+        self.top_labels.clear();
+        self.left_ticks.clear();
+        self.left_labels.clear();
+
+        let minor_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 110));
+        let mid_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 185));
+        let major_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 225));
+        let text_col = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+
+        let nice = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0];
+        let mut major = *nice.last().unwrap();
+        for s in nice {
+            if s * cam.zoom >= 56.0 {
+                major = s;
+                break;
+            }
+        }
+        let sub_divs: i64 = if (major / 10.0) * cam.zoom >= 4.5 {
+            10
+        } else if (major / 5.0) * cam.zoom >= 4.5 {
+            5
+        } else {
+            2
+        };
+        let sub_step = major / (sub_divs as f64);
+
+        // Top ticks & pre-shaped labels
+        let x_min_w = cam.screen_to_world(canvas_rect, Pos2::new(min_x + r, min_y)).x;
+        let x_max_w = cam.screen_to_world(canvas_rect, Pos2::new(max_x, min_y)).x;
+        let k0 = (x_min_w / sub_step).floor() as i64 - 1;
+        let k1 = (x_max_w / sub_step).ceil() as i64 + 1;
+        for k in k0..=k1 {
+            let wx = (k as f64) * sub_step;
+            let sx = cam.world_to_screen(canvas_rect, Vec2::new(wx, 0.0)).x.round() + 0.5;
+            if sx < min_x + r - 2.0 || sx > max_x {
+                continue;
+            }
+            let rem = k.rem_euclid(sub_divs);
+            if rem == 0 {
+                self.top_ticks.push(([Pos2::new(sx, min_y), Pos2::new(sx, min_y + r)], major_s));
+                let galley = painter.layout_no_wrap(
+                    format!("{}", wx.round() as i64),
+                    FontId::proportional(9.5),
+                    text_col,
+                );
+                self.top_labels.push((Pos2::new(sx + 3.0, min_y + 2.0), galley));
+            } else if sub_divs % 2 == 0 && rem == sub_divs / 2 {
+                self.top_ticks.push(([Pos2::new(sx, min_y + r * 0.52), Pos2::new(sx, min_y + r)], mid_s));
+            } else {
+                self.top_ticks.push(([Pos2::new(sx, min_y + r * 0.72), Pos2::new(sx, min_y + r)], minor_s));
+            }
+        }
+
+        // Left ticks & pre-shaped labels
+        let y_top_w = cam.screen_to_world(canvas_rect, Pos2::new(min_x, min_y + r)).y;
+        let y_bot_w = cam.screen_to_world(canvas_rect, Pos2::new(min_x, max_y)).y;
+        let y_min_w = y_top_w.min(y_bot_w);
+        let y_max_w = y_top_w.max(y_bot_w);
+        let ky0 = (y_min_w / sub_step).floor() as i64 - 1;
+        let ky1 = (y_max_w / sub_step).ceil() as i64 + 1;
+        for k in ky0..=ky1 {
+            let wy = (k as f64) * sub_step;
+            let sy = cam.world_to_screen(canvas_rect, Vec2::new(0.0, wy)).y.round() + 0.5;
+            if sy < min_y + r - 2.0 || sy > max_y {
+                continue;
+            }
+            let rem = k.rem_euclid(sub_divs);
+            if rem == 0 {
+                self.left_ticks.push(([Pos2::new(min_x, sy), Pos2::new(min_x + r, sy)], major_s));
+                let galley = painter.layout_no_wrap(
+                    format!("{}", wy.round() as i64),
+                    FontId::proportional(8.5),
+                    text_col,
+                );
+                self.left_labels.push((Pos2::new(min_x + 2.0, sy + 2.0), galley));
+            } else if sub_divs % 2 == 0 && rem == sub_divs / 2 {
+                self.left_ticks.push(([Pos2::new(min_x + r * 0.52, sy), Pos2::new(min_x + r, sy)], mid_s));
+            } else {
+                self.left_ticks.push(([Pos2::new(min_x + r * 0.72, sy), Pos2::new(min_x + r, sy)], minor_s));
+            }
+        }
+
+        if self.corner_label.is_none() {
+            self.corner_label = Some(painter.layout_no_wrap(
+                "mm".to_string(),
+                FontId::proportional(8.5),
+                Color32::from_rgb(0x94, 0xa3, 0xb8),
+            ));
+        }
+    }
+}
+
+pub fn draw_dashed_line(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = b - a;
+    let total = delta.length();
+    if total < 0.5 {
+        return;
+    }
+    let dir = delta / total;
+    let step = (dash + gap).max(2.0);
+    let mut t = 0.0_f32;
+    let max_iters = 400;
+    let mut count = 0;
+    while t < total && count < max_iters {
+        let t_end = (t + dash).min(total);
+        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
+        t += step;
+        count += 1;
+    }
+}
+
+pub fn draw_cad_scene(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    doc: &Document,
+    selected_ids: &HashSet<u64>,
+    show_grid: bool,
+) {
+    // 1. AutoCAD dark slate background
+    painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(0x21, 0x28, 0x30));
+
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+
+    let w_tl = cam.screen_to_world(canvas_rect, draw_rect.left_top());
+    let w_br = cam.screen_to_world(canvas_rect, draw_rect.right_bottom());
+    let min_wx = w_tl.x.min(w_br.x);
+    let max_wx = w_tl.x.max(w_br.x);
+    let min_wy = w_tl.y.min(w_br.y);
+    let max_wy = w_tl.y.max(w_br.y);
+
+    // 2. Adaptive AutoCAD Grid
+    if show_grid {
+        let nice = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+        let mut minor = *nice.last().unwrap();
+        for s in nice {
+            if s * cam.zoom >= 22.0 {
+                minor = s;
+                break;
+            }
+        }
+        let major = minor * 5.0;
+
+        let minor_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 168, 192, 22));
+        let major_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 168, 192, 48));
+
+        let sx_start = (min_wx / minor).floor() as i64;
+        let sx_end = (max_wx / minor).ceil() as i64;
+        for k in sx_start..=sx_end {
+            let wx = (k as f64) * minor;
+            if wx.abs() < 1e-6 {
+                continue;
+            }
+            let x = cam.world_to_screen(canvas_rect, Vec2::new(wx, 0.0)).x.round() + 0.5;
+            let is_major = (wx / major - (wx / major).round()).abs() < 1e-5;
+            p.line_segment(
+                [Pos2::new(x, draw_rect.min.y), Pos2::new(x, draw_rect.max.y)],
+                if is_major { major_stroke } else { minor_stroke },
+            );
+        }
+
+        let sy_start = (min_wy / minor).floor() as i64;
+        let sy_end = (max_wy / minor).ceil() as i64;
+        for k in sy_start..=sy_end {
+            let wy = (k as f64) * minor;
+            if wy.abs() < 1e-6 {
+                continue;
+            }
+            let y = cam.world_to_screen(canvas_rect, Vec2::new(0.0, wy)).y.round() + 0.5;
+            let is_major = (wy / major - (wy / major).round()).abs() < 1e-5;
+            p.line_segment(
+                [Pos2::new(draw_rect.min.x, y), Pos2::new(draw_rect.max.x, y)],
+                if is_major { major_stroke } else { minor_stroke },
+            );
+        }
+
+        // Axes X (red) and Y (green) + UCS Origin
+        let origin = cam.world_to_screen(canvas_rect, Vec2::ZERO);
+        let ox = origin.x.round() + 0.5;
+        let oy = origin.y.round() + 0.5;
+        p.line_segment(
+            [Pos2::new(ox, draw_rect.min.y), Pos2::new(ox, draw_rect.max.y)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 176, 92, 135)),
+        );
+        p.line_segment(
+            [Pos2::new(draw_rect.min.x, oy), Pos2::new(draw_rect.max.x, oy)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(216, 78, 78, 110)),
+        );
+
+        let ucs_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 222, 236, 185));
+        let ucs_box = Rect::from_center_size(Pos2::new(ox, oy), EguiVec2::splat(7.0));
+        p.rect_stroke(ucs_box, 0.0, ucs_stroke, egui::StrokeKind::Middle);
+        p.line_segment([Pos2::new(ox, oy - 3.5), Pos2::new(ox, oy - 26.0)], ucs_stroke);
+        p.line_segment([Pos2::new(ox + 3.5, oy), Pos2::new(ox + 26.0, oy)], ucs_stroke);
+        p.text(
+            Pos2::new(ox, oy - 29.0),
+            Align2::CENTER_BOTTOM,
+            "Y",
+            FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(210, 222, 236, 200),
+        );
+        p.text(
+            Pos2::new(ox + 30.0, oy),
+            Align2::LEFT_CENTER,
+            "X",
+            FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(210, 222, 236, 200),
+        );
+    }
+
+    // 3. Infinite Guides
+    let diag = canvas_rect.width().hypot(canvas_rect.height()) + 200.0;
+    let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 197, 255, 95));
+    for g in &doc.guides {
+        let (p0, v) = g.line_def();
+        let s0 = cam.world_to_screen(canvas_rect, p0);
+        let dir = EguiVec2::new(v.x as f32, -(v.y as f32));
+        draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, guide_stroke, 7.0, 5.0);
+    }
+
+    // 4. Region Fills
+    for fill in &doc.fills {
+        if fill.polygon.len() >= 3 {
+            let pts: Vec<Pos2> = fill
+                .polygon
+                .iter()
+                .map(|&pt| cam.world_to_screen(canvas_rect, pt))
+                .collect();
+            let col = Color32::from_rgba_unmultiplied(
+                fill.color[0],
+                fill.color[1],
+                fill.color[2],
+                fill.color[3],
+            );
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+    }
+
+    // 5. Segments (with frustum culling — only visible segments submitted to GPU)
+    let margin = 10.0 / cam.zoom.max(0.05);
+    let c_min_x = min_wx - margin;
+    let c_max_x = max_wx + margin;
+    let c_min_y = min_wy - margin;
+    let c_max_y = max_wy + margin;
+
+    for seg in &doc.segments {
+        let sx_min = seg.p1.x.min(seg.p2.x);
+        let sx_max = seg.p1.x.max(seg.p2.x);
+        let sy_min = seg.p1.y.min(seg.p2.y);
+        let sy_max = seg.p1.y.max(seg.p2.y);
+        if sx_max < c_min_x || sx_min > c_max_x || sy_max < c_min_y || sy_min > c_max_y {
+            continue;
+        }
+        let a = cam.world_to_screen(canvas_rect, seg.p1);
+        let b = cam.world_to_screen(canvas_rect, seg.p2);
+        let rgb = seg.effective_rgb();
+        let base_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+
+        if selected_ids.contains(&seg.id) {
+            // Fast 2-pass GPU halo glow (no CPU blur!)
+            let halo = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 72);
+            p.line_segment([a, b], Stroke::new(6.0, halo));
+            p.line_segment([a, b], Stroke::new(2.4, Color32::from_rgb(0x38, 0xbd, 0xf8)));
+        } else {
+            p.line_segment([a, b], Stroke::new(1.35, base_col));
+        }
+    }
+
+    // 6. User Dimensions (Acotar)
+    let dim_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+    let dim_stroke = Stroke::new(1.3, dim_col);
+    for dim in &doc.dimensions {
+        let a = cam.world_to_screen(canvas_rect, dim.p1);
+        let b = cam.world_to_screen(canvas_rect, dim.p2);
+        p.line_segment([a, b], dim_stroke);
+        p.circle_filled(a, 2.5, dim_col);
+        p.circle_filled(b, 2.5, dim_col);
+        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
+        p.text(
+            mid,
+            Align2::CENTER_BOTTOM,
+            &dim.label,
+            FontId::proportional(11.5),
+            Color32::from_rgb(0x7d, 0xd3, 0xfc),
+        );
+    }
+}
+
+pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, snap: SnapResult) {
+    let Some(kind) = snap.kind else { return };
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+    let s = cam.world_to_screen(canvas_rect, snap.point);
+    let col = Color32::from_rgb(0x00, 0xe5, 0x99);
+    let fill = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0x99, 55);
+    match kind {
+        SnapKind::Endpoint | SnapKind::Intersection => {
+            let r = Rect::from_center_size(s, EguiVec2::splat(9.0));
+            p.rect_filled(r, 0.0, fill);
+            p.rect_stroke(r, 0.0, Stroke::new(1.8, col), egui::StrokeKind::Middle);
+        }
+        SnapKind::Midpoint => {
+            let pts = vec![
+                Pos2::new(s.x, s.y - 5.5),
+                Pos2::new(s.x + 5.5, s.y),
+                Pos2::new(s.x, s.y + 5.5),
+                Pos2::new(s.x - 5.5, s.y),
+            ];
+            p.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.6, col)));
+        }
+        SnapKind::Edge | SnapKind::Guide => {
+            p.circle(s, 4.5, fill, Stroke::new(1.5, col));
+        }
+    }
+}
+
+/// Draws Illustrator-style top & left millimeter rulers + live cyan cursor position needles.
+/// Uses `RulerCache` so mouse movement performs ZERO string formatting or text shaping.
+pub fn draw_rulers(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    cursor_screen: Option<Pos2>,
+    cache: &mut RulerCache,
+) {
+    let r = RULER_SIZE;
+    let min_x = canvas_rect.min.x;
+    let min_y = canvas_rect.min.y;
+    let max_x = canvas_rect.max.x;
+    let max_y = canvas_rect.max.y;
+    if max_x - min_x <= r || max_y - min_y <= r {
+        return;
+    }
+
+    if !cache.key_matches(canvas_rect, cam) {
+        cache.rebuild(painter, canvas_rect, cam);
+    }
+
+    let bg = Color32::from_rgb(0x1a, 0x20, 0x29);
+    let corner_bg = Color32::from_rgb(0x14, 0x19, 0x20);
+    let border = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 150));
+    let text_col = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+
+    // 1. Top Ruler
+    let top_rect = Rect::from_min_max(Pos2::new(min_x + r, min_y), Pos2::new(max_x, min_y + r));
+    let pt_top = painter.with_clip_rect(top_rect);
+    pt_top.rect_filled(top_rect, 0.0, bg);
+    for &(seg, stroke) in &cache.top_ticks {
+        pt_top.line_segment(seg, stroke);
+    }
+    for (pos, galley) in &cache.top_labels {
+        pt_top.galley(*pos, Arc::clone(galley), text_col);
+    }
+    pt_top.line_segment(
+        [Pos2::new(min_x + r, min_y + r - 0.5), Pos2::new(max_x, min_y + r - 0.5)],
+        border,
+    );
+
+    // 2. Left Ruler
+    let left_rect = Rect::from_min_max(Pos2::new(min_x, min_y + r), Pos2::new(min_x + r, max_y));
+    let pt_left = painter.with_clip_rect(left_rect);
+    pt_left.rect_filled(left_rect, 0.0, bg);
+    for &(seg, stroke) in &cache.left_ticks {
+        pt_left.line_segment(seg, stroke);
+    }
+    for (pos, galley) in &cache.left_labels {
+        pt_left.galley(*pos, Arc::clone(galley), text_col);
+    }
+    pt_left.line_segment(
+        [Pos2::new(min_x + r - 0.5, min_y + r), Pos2::new(min_x + r - 0.5, max_y)],
+        border,
+    );
+
+    // 3. Live cyan cursor indicator needles (only 2 lines per frame!)
+    if let Some(cur) = cursor_screen {
+        let needle = Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+        if cur.x >= min_x + r && cur.x <= max_x {
+            let sx = cur.x.round() + 0.5;
+            pt_top.line_segment([Pos2::new(sx, min_y), Pos2::new(sx, min_y + r)], needle);
+        }
+        if cur.y >= min_y + r && cur.y <= max_y {
+            let sy = cur.y.round() + 0.5;
+            pt_left.line_segment([Pos2::new(min_x, sy), Pos2::new(min_x + r, sy)], needle);
+        }
+    }
+
+    // 4. Corner box ("mm")
+    let corner_rect = Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(min_x + r, min_y + r));
+    painter.rect_filled(corner_rect, 0.0, corner_bg);
+    painter.line_segment(
+        [Pos2::new(min_x + r - 0.5, min_y), Pos2::new(min_x + r - 0.5, min_y + r - 0.5)],
+        border,
+    );
+    painter.line_segment(
+        [Pos2::new(min_x, min_y + r - 0.5), Pos2::new(min_x + r - 0.5, min_y + r - 0.5)],
+        border,
+    );
+    if let Some(galley) = &cache.corner_label {
+        let pos = corner_rect.center() - galley.size() * 0.5;
+        painter.galley(pos, Arc::clone(galley), Color32::from_rgb(0x94, 0xa3, 0xb8));
+    }
+}
+
+fn tri_cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn pt_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
+    let c1 = tri_cross(a, b, p);
+    let c2 = tri_cross(b, c, p);
+    let c3 = tri_cross(c, a, p);
+    let has_neg = c1 < 0.0 || c2 < 0.0 || c3 < 0.0;
+    let has_pos = c1 > 0.0 || c2 > 0.0 || c3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+/// Fast ear-clipping triangulation for arbitrary simple polygons (handles concave dieline flaps).
+fn draw_filled_polygon(painter: &Painter, pts: &[Pos2], fill: Color32) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    // Determine winding in screen coordinates (Y down)
+    let mut area2 = 0.0_f32;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    let ccw = area2 > 0.0;
+
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut mesh = egui::Mesh::default();
+    for &p in pts {
+        mesh.colored_vertex(p, fill);
+    }
+
+    let mut guard = n * n + 4;
+    let mut i = 0usize;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let len = idx.len();
+        let prev = idx[(i + len - 1) % len];
+        let curr = idx[i % len];
+        let next = idx[(i + 1) % len];
+        let a = pts[prev];
+        let b = pts[curr];
+        let c = pts[next];
+
+        let cross = tri_cross(a, b, c);
+        let is_ear_turn = if ccw { cross > 1e-4 } else { cross < -1e-4 };
+        if is_ear_turn {
+            let mut contains_other = false;
+            for &k in &idx {
+                if k == prev || k == curr || k == next {
+                    continue;
+                }
+                if pt_in_tri(pts[k], a, b, c) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                mesh.add_triangle(prev as u32, curr as u32, next as u32);
+                idx.remove(i % len);
+                continue;
+            }
+        }
+        i = (i + 1) % idx.len();
+    }
+    if idx.len() == 3 {
+        mesh.add_triangle(idx[0] as u32, idx[1] as u32, idx[2] as u32);
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Draws detected planar faces (highlighting BASE/Apoyo), area labels, and automatic dimensions.
+pub fn draw_planar_overlay(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    planar: &PlanarGraph,
+    show_faces: bool,
+    show_area_names: bool,
+    area_name_size: f32,
+    dims_mode: DimsMode,
+    dims_size: f32,
+) {
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+
+    // 1. Face tints (BASE highlighted in crisp translucent cyan-blue)
+    if show_faces {
+        for face in &planar.faces {
+            let pts: Vec<Pos2> = face
+                .polygon
+                .iter()
+                .map(|&v| cam.world_to_screen(canvas_rect, v))
+                .collect();
+            let is_base = Some(face.id) == planar.base_face_id;
+            let fill = if is_base {
+                Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 46)
+            } else {
+                Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 16)
+            };
+            draw_filled_polygon(&p, &pts, fill);
+        }
+    }
+
+    // 2. Area names (BASE, A1, A2...)
+    if show_area_names {
+        for face in &planar.faces {
+            let c = cam.world_to_screen(canvas_rect, face.centroid);
+            if !draw_rect.contains(c) {
+                continue;
+            }
+            let is_base = Some(face.id) == planar.base_face_id;
+            let col = if is_base {
+                Color32::from_rgb(0x38, 0xbd, 0xf8)
+            } else {
+                Color32::from_rgba_unmultiplied(0xcb, 0xd5, 0xe1, 210)
+            };
+            let text = if is_base {
+                format!("BASE ({:.0}×{:.0})", face.bbox_max.x - face.bbox_min.x, face.bbox_max.y - face.bbox_min.y)
+            } else {
+                face.label.clone()
+            };
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(area_name_size),
+                col,
+            );
+        }
+    }
+
+    // 3. Automatic Dimensions (Principales / Todas)
+    if dims_mode != DimsMode::Hidden {
+        let principal_stroke = Stroke::new(1.2_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+        let principal_ext = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 130));
+        let principal_col = Color32::from_rgb(0x7d, 0xd3, 0xfc);
+        let detail_col = Color32::from_rgba_unmultiplied(0xe2, 0xe8, 0xf0, 215);
+
+        for dim in &planar.auto_dims {
+            if dim.is_principal {
+                let a = cam.world_to_screen(canvas_rect, dim.p1);
+                let b = cam.world_to_screen(canvas_rect, dim.p2);
+                let is_horiz = (dim.p2.y - dim.p1.y).abs() < 1e-3;
+                let off_px = 22.0_f32;
+                let (da, db, mid) = if is_horiz {
+                    let y = a.y + off_px;
+                    (
+                        Pos2::new(a.x, y),
+                        Pos2::new(b.x, y),
+                        Pos2::new((a.x + b.x) * 0.5, y + 3.0),
+                    )
+                } else {
+                    let x = a.x - off_px;
+                    (
+                        Pos2::new(x, a.y),
+                        Pos2::new(x, b.y),
+                        Pos2::new(x - 4.0, (a.y + b.y) * 0.5),
+                    )
+                };
+                p.line_segment([a, da], principal_ext);
+                p.line_segment([b, db], principal_ext);
+                p.line_segment([da, db], principal_stroke);
+                p.circle_filled(da, 2.5, principal_col);
+                p.circle_filled(db, 2.5, principal_col);
+                let align = if is_horiz { Align2::CENTER_TOP } else { Align2::RIGHT_CENTER };
+                p.text(
+                    mid,
+                    align,
+                    format!("{:.1} mm", dim.value_mm),
+                    FontId::proportional(dims_size),
+                    principal_col,
+                );
+            } else if dims_mode == DimsMode::Todas {
+                let a = cam.world_to_screen(canvas_rect, dim.p1);
+                let b = cam.world_to_screen(canvas_rect, dim.p2);
+                if a.distance(b) < 28.0 {
+                    continue; // Avoid visual clutter when zoomed far out
+                }
+                let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                if !draw_rect.contains(mid) {
+                    continue;
+                }
+                p.text(
+                    Pos2::new(mid.x, mid.y - 2.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("{:.1}", dim.value_mm),
+                    FontId::proportional((dims_size - 1.0).max(8.0)),
+                    detail_col,
+                );
+            }
+        }
+    }
+}

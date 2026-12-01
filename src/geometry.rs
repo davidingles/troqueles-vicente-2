@@ -1,0 +1,969 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::model::{Document, GuideOrientation, Segment, StrokeKind, Vec2};
+
+pub const EPS: f64 = 1e-7;
+
+/// Intersection of infinite lines (p + t*v) and (q + u*w).
+pub fn line_line_intersection(p: Vec2, v: Vec2, q: Vec2, w: Vec2) -> Option<(f64, f64, Vec2)> {
+    let den = v.cross(w);
+    if den.abs() < EPS {
+        return None;
+    }
+    let d = q.sub(p);
+    let t = d.cross(w) / den;
+    let u = d.cross(v) / den;
+    Some((t, u, p.add(v.scale(t))))
+}
+
+#[inline]
+pub fn dist_point_to_segment(pt: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let v = b.sub(a);
+    let l2 = v.len_sq();
+    if l2 < EPS {
+        return pt.dist(a);
+    }
+    let t = (pt.sub(a).dot(v) / l2).clamp(0.0, 1.0);
+    pt.dist(a.add(v.scale(t)))
+}
+
+/// Liang-Barsky segment-vs-AABB intersection check.
+pub fn segment_intersects_box(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
+    clip_segment_to_box(a, b, min, max).is_some()
+}
+
+/// Clips segment (a -> b) to AABB [min, max], returning parameter interval (t0, t1) in [0, 1].
+pub fn clip_segment_to_box(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> Option<(f64, f64)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, a.x - min.x),
+        (dx, max.x - a.x),
+        (-dy, a.y - min.y),
+        (dy, max.y - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() < EPS {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 <= t1 {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
+/// Adds a rectangle as 4 independent segments (NO auto-group, matching individual side selection).
+pub fn add_rectangle(
+    doc: &mut Document,
+    p1: Vec2,
+    p2: Vec2,
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+) -> Result<Vec<u64>, String> {
+    let min_x = p1.x.min(p2.x);
+    let max_x = p1.x.max(p2.x);
+    let min_y = p1.y.min(p2.y);
+    let max_y = p1.y.max(p2.y);
+    if max_x - min_x < 0.1 || max_y - min_y < 0.1 {
+        return Err("El rectángulo debe medir al menos 0,1 mm.".into());
+    }
+    let pts = [
+        Vec2::new(min_x, min_y),
+        Vec2::new(max_x, min_y),
+        Vec2::new(max_x, max_y),
+        Vec2::new(min_x, max_y),
+    ];
+    let mut ids = Vec::with_capacity(4);
+    for i in 0..4 {
+        if let Some(id) = doc.add_segment(pts[i], pts[(i + 1) % 4], kind, stroke_color, None) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Adds a circle approximated by 48 segments (grouped together).
+pub fn add_circle(
+    doc: &mut Document,
+    center: Vec2,
+    radius: f64,
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+) -> Result<Vec<u64>, String> {
+    if !radius.is_finite() || radius < 0.1 {
+        return Err("El radio debe ser mayor o igual a 0,1 mm.".into());
+    }
+    let steps = 48usize;
+    let group_id = Some(doc.alloc_id());
+    let mut ids = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let a0 = (i as f64) * std::f64::consts::TAU / (steps as f64);
+        let a1 = ((i + 1) as f64) * std::f64::consts::TAU / (steps as f64);
+        let q0 = Vec2::new(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+        let q1 = Vec2::new(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+        if let Some(id) = doc.add_segment(q0, q1, kind, stroke_color, group_id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Adds a rounded handle (stadium / slot) between p1 and p2.
+pub fn add_handle(
+    doc: &mut Document,
+    p1: Vec2,
+    p2: Vec2,
+    corner_radius: Option<f64>,
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+) -> Result<Vec<u64>, String> {
+    let min_x = p1.x.min(p2.x);
+    let max_x = p1.x.max(p2.x);
+    let min_y = p1.y.min(p2.y);
+    let max_y = p1.y.max(p2.y);
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if w < 0.5 || h < 0.5 {
+        return Err("El asa debe medir al menos 0,5 mm.".into());
+    }
+    let r = corner_radius
+        .unwrap_or_else(|| w.min(h) * 0.5)
+        .clamp(0.1, w.min(h) * 0.5);
+    let arc_steps = 8usize;
+    let mut poly = Vec::new();
+    let corners = [
+        (Vec2::new(max_x - r, max_y - r), 0.0, std::f64::consts::FRAC_PI_2),
+        (
+            Vec2::new(min_x + r, max_y - r),
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        ),
+        (
+            Vec2::new(min_x + r, min_y + r),
+            std::f64::consts::PI,
+            std::f64::consts::PI * 1.5,
+        ),
+        (
+            Vec2::new(max_x - r, min_y + r),
+            std::f64::consts::PI * 1.5,
+            std::f64::consts::TAU,
+        ),
+    ];
+    for (c, a0, a1) in corners {
+        for s in 0..=arc_steps {
+            let a = a0 + (a1 - a0) * (s as f64 / arc_steps as f64);
+            let pt = Vec2::new(c.x + r * a.cos(), c.y + r * a.sin());
+            if poly.last().map_or(true, |last: &Vec2| last.dist(pt) > 0.02) {
+                poly.push(pt);
+            }
+        }
+    }
+    let group_id = Some(doc.alloc_id());
+    let mut ids = Vec::new();
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if let Some(id) = doc.add_segment(a, b, kind, stroke_color, group_id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IntersectPreview {
+    pub vertex: Vec2,
+    pub keep_s_is_p1: bool,
+    pub keep_t_is_p1: bool,
+    pub moved_s: Vec2,
+    pub moved_t: Vec2,
+}
+
+pub fn compute_intersect_preview(
+    s: &Segment,
+    t: &Segment,
+    click1: Option<Vec2>,
+    click2: Option<Vec2>,
+) -> Option<IntersectPreview> {
+    let v = s.p2.sub(s.p1);
+    let w = t.p2.sub(t.p1);
+    let (tp, up, vertex) = line_line_intersection(s.p1, v, t.p1, w)?;
+
+    let pick_keep_p1 = |seg: &Segment, param: f64, click: Option<Vec2>| -> bool {
+        if param <= EPS {
+            return false; // vertex before p1 -> keep p2, move p1
+        }
+        if param >= 1.0 - EPS {
+            return true; // vertex after p2 -> keep p1, move p2
+        }
+        if let Some(c) = click {
+            let d = seg.p2.sub(seg.p1);
+            let l2 = d.len_sq();
+            if l2 > EPS {
+                let u = c.sub(seg.p1).dot(d) / l2;
+                return u < param;
+            }
+        }
+        vertex.dist(seg.p1) >= vertex.dist(seg.p2)
+    };
+
+    let keep_s_is_p1 = pick_keep_p1(s, tp, click1);
+    let keep_t_is_p1 = pick_keep_p1(t, up, click2);
+    let fixed_s = if keep_s_is_p1 { s.p1 } else { s.p2 };
+    let fixed_t = if keep_t_is_p1 { t.p1 } else { t.p2 };
+    if fixed_s.dist(vertex) < 1e-3 || fixed_t.dist(vertex) < 1e-3 {
+        return None;
+    }
+    Some(IntersectPreview {
+        vertex,
+        keep_s_is_p1,
+        keep_t_is_p1,
+        moved_s: if keep_s_is_p1 { s.p2 } else { s.p1 },
+        moved_t: if keep_t_is_p1 { t.p2 } else { t.p1 },
+    })
+}
+
+/// Extends/trims two segments to meet at their exact intersection point (Tool 'Intersección', key I).
+pub fn intersect_segments(
+    doc: &mut Document,
+    id1: u64,
+    id2: u64,
+    click1: Option<Vec2>,
+    click2: Option<Vec2>,
+) -> Result<Vec2, String> {
+    if id1 == id2 {
+        return Err("Selecciona otra línea diferente.".into());
+    }
+    let idx1 = doc
+        .find_segment_index(id1)
+        .ok_or_else(|| "Primera línea no encontrada.".to_string())?;
+    let idx2 = doc
+        .find_segment_index(id2)
+        .ok_or_else(|| "Segunda línea no encontrada.".to_string())?;
+    let prev = compute_intersect_preview(&doc.segments[idx1], &doc.segments[idx2], click1, click2)
+        .ok_or_else(|| "Las líneas son paralelas o colineales y no se cruzan.".to_string())?;
+
+    if prev.keep_s_is_p1 {
+        doc.segments[idx1].p2 = prev.vertex;
+    } else {
+        doc.segments[idx1].p1 = prev.vertex;
+    }
+    if prev.keep_t_is_p1 {
+        doc.segments[idx2].p2 = prev.vertex;
+    } else {
+        doc.segments[idx2].p1 = prev.vertex;
+    }
+    doc.segments[idx1].group_id = None;
+    doc.segments[idx2].group_id = None;
+    doc.mark_changed();
+    Ok(prev.vertex)
+}
+
+/// Extends (key F) or contracts (Contraer) the nearest endpoint of `seg_id` until first collision.
+pub fn collide_segment(
+    doc: &mut Document,
+    seg_id: u64,
+    click: Vec2,
+    extend: bool,
+) -> Result<Vec2, String> {
+    let idx = doc
+        .find_segment_index(seg_id)
+        .ok_or_else(|| "Selecciona una línea.".to_string())?;
+    let s = doc.segments[idx].clone();
+    let near_p1 = click.dist(s.p1) <= click.dist(s.p2);
+    let (start, other) = if near_p1 { (s.p1, s.p2) } else { (s.p2, s.p1) };
+    let v = if extend {
+        start.sub(other)
+    } else {
+        other.sub(start)
+    };
+
+    let mut best_t = f64::INFINITY;
+    for (i, target) in doc.segments.iter().enumerate() {
+        if i == idx {
+            continue;
+        }
+        let w = target.p2.sub(target.p1);
+        if let Some((t, u, _)) = line_line_intersection(start, v, target.p1, w) {
+            if t > EPS && (extend || t < 1.0 - EPS) && u >= -EPS && u <= 1.0 + EPS {
+                best_t = best_t.min(t);
+            }
+        }
+    }
+    if extend {
+        for g in &doc.guides {
+            let (gp, gv) = g.line_def();
+            if let Some((t, _, _)) = line_line_intersection(start, v, gp, gv) {
+                if t > EPS {
+                    best_t = best_t.min(t);
+                }
+            }
+        }
+    }
+    if !best_t.is_finite() {
+        return Err(if extend {
+            "No hay colisión delante de ese extremo.".into()
+        } else {
+            "No hay intersección interior para contraer.".into()
+        });
+    }
+    let new_pt = start.add(v.scale(best_t));
+    if near_p1 {
+        doc.segments[idx].p1 = new_pt;
+    } else {
+        doc.segments[idx].p2 = new_pt;
+    }
+    doc.segments[idx].group_id = None;
+    doc.mark_changed();
+    Ok(new_pt)
+}
+
+/// Smart Trim (key T): removes only the sub-span between crossings nearest to `click`,
+/// or deletes the entire segment if there are no interior crossings.
+pub fn smart_trim_segment(doc: &mut Document, seg_id: u64, click: Vec2) -> Result<bool, String> {
+    let idx = doc
+        .find_segment_index(seg_id)
+        .ok_or_else(|| "No hay ningún vector cerca para recortar.".to_string())?;
+    let s = doc.segments[idx].clone();
+    let v = s.p2.sub(s.p1);
+    let l2 = v.len_sq();
+    if l2 < EPS {
+        doc.segments.remove(idx);
+        doc.mark_changed();
+        return Ok(false);
+    }
+
+    let mut cuts = vec![0.0_f64, 1.0_f64];
+    for (i, other) in doc.segments.iter().enumerate() {
+        if i == idx {
+            continue;
+        }
+        let w = other.p2.sub(other.p1);
+        if let Some((t, u, _)) = line_line_intersection(s.p1, v, other.p1, w) {
+            if t > 1e-4 && t < 1.0 - 1e-4 && u >= -1e-4 && u <= 1.0 + 1e-4 {
+                cuts.push(t);
+            }
+        }
+    }
+    for g in &doc.guides {
+        let (gp, gv) = g.line_def();
+        if let Some((t, _, _)) = line_line_intersection(s.p1, v, gp, gv) {
+            if t > 1e-4 && t < 1.0 - 1e-4 {
+                cuts.push(t);
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+    if cuts.len() <= 2 {
+        doc.segments.remove(idx);
+        doc.mark_changed();
+        return Ok(false);
+    }
+
+    let t_click = (click.sub(s.p1).dot(v) / l2).clamp(0.0, 1.0);
+    let mut span_idx = 0usize;
+    for i in 0..(cuts.len() - 1) {
+        if t_click >= cuts[i] - 1e-6 && t_click <= cuts[i + 1] + 1e-6 {
+            span_idx = i;
+            break;
+        }
+    }
+
+    doc.segments.remove(idx);
+    // Keep left part [0, cuts[span_idx]] and right part [cuts[span_idx+1], 1]
+    let t_left = cuts[span_idx];
+    let t_right = cuts[span_idx + 1];
+    if t_left > 1e-4 {
+        let p_end = s.p1.add(v.scale(t_left));
+        doc.add_segment(s.p1, p_end, s.kind, s.stroke_color, None);
+    }
+    if 1.0 - t_right > 1e-4 {
+        let p_start = s.p1.add(v.scale(t_right));
+        doc.add_segment(p_start, s.p2, s.kind, s.stroke_color, None);
+    }
+    doc.mark_changed();
+    Ok(true)
+}
+
+/// Partial erase inside AABB [min, max]: clips segments, removing only the interior portion.
+pub fn erase_partial_in_box(doc: &mut Document, min: Vec2, max: Vec2) -> usize {
+    let mut removed_or_clipped = 0usize;
+    let old = std::mem::take(&mut doc.segments);
+    for s in old {
+        if let Some((t0, t1)) = clip_segment_to_box(s.p1, s.p2, min, max) {
+            removed_or_clipped += 1;
+            let v = s.p2.sub(s.p1);
+            if t0 > 1e-4 {
+                let p_mid = s.p1.add(v.scale(t0));
+                if s.p1.dist(p_mid) >= 0.05 {
+                    let id = doc.alloc_id();
+                    doc.segments.push(Segment {
+                        id,
+                        p1: s.p1,
+                        p2: p_mid,
+                        kind: s.kind,
+                        stroke_color: s.stroke_color,
+                        group_id: None,
+                    });
+                }
+            }
+            if 1.0 - t1 > 1e-4 {
+                let p_mid = s.p1.add(v.scale(t1));
+                if p_mid.dist(s.p2) >= 0.05 {
+                    let id = doc.alloc_id();
+                    doc.segments.push(Segment {
+                        id,
+                        p1: p_mid,
+                        p2: s.p2,
+                        kind: s.kind,
+                        stroke_color: s.stroke_color,
+                        group_id: None,
+                    });
+                }
+            }
+        } else {
+            doc.segments.push(s);
+        }
+    }
+    if removed_or_clipped > 0 {
+        doc.mark_changed();
+    }
+    removed_or_clipped
+}
+
+/// Creates a Chamfer (rounded = false) or Fillet/Radius (rounded = true) between two segments.
+pub fn corner_chamfer_or_fillet(
+    doc: &mut Document,
+    id1: u64,
+    id2: u64,
+    value: f64,
+    rounded: bool,
+) -> Result<(), String> {
+    if id1 == id2 {
+        return Err("Selecciona otra línea.".into());
+    }
+    if !value.is_finite() || value <= 0.0 {
+        return Err("Indica una medida positiva en milímetros.".into());
+    }
+    let idx1 = doc.find_segment_index(id1).ok_or("Primera línea no encontrada.")?;
+    let idx2 = doc.find_segment_index(id2).ok_or("Segunda línea no encontrada.")?;
+    let s = doc.segments[idx1].clone();
+    let t = doc.segments[idx2].clone();
+    let v = s.p2.sub(s.p1);
+    let w = t.p2.sub(t.p1);
+    let (_, _, vertex) =
+        line_line_intersection(s.p1, v, t.p1, w).ok_or("Las líneas paralelas no forman esquina.")?;
+
+    let far_s = if vertex.dist(s.p1) > vertex.dist(s.p2) {
+        s.p1
+    } else {
+        s.p2
+    };
+    let far_t = if vertex.dist(t.p1) > vertex.dist(t.p2) {
+        t.p1
+    } else {
+        t.p2
+    };
+    let len_s = vertex.dist(far_s);
+    let len_t = vertex.dist(far_t);
+    let u = far_s.sub(vertex).scale(1.0 / len_s);
+    let z = far_t.sub(vertex).scale(1.0 / len_t);
+    let angle = u.dot(z).clamp(-1.0, 1.0).acos();
+    if !angle.is_finite() || angle < 1e-4 || std::f64::consts::PI - angle < 1e-4 {
+        return Err("La esquina no admite este ajuste.".into());
+    }
+    let offset = if rounded {
+        value / (angle * 0.5).tan()
+    } else {
+        value
+    };
+    if offset >= len_s - 0.01 || offset >= len_t - 0.01 {
+        return Err("La medida es demasiado grande para esas líneas.".into());
+    }
+    let p = vertex.add(u.scale(offset));
+    let q = vertex.add(z.scale(offset));
+    doc.segments[idx1].p1 = far_s;
+    doc.segments[idx1].p2 = p;
+    doc.segments[idx1].group_id = None;
+    doc.segments[idx2].p1 = q;
+    doc.segments[idx2].p2 = far_t;
+    doc.segments[idx2].group_id = None;
+
+    if !rounded {
+        doc.add_segment(p, q, s.kind, s.stroke_color, None);
+    } else {
+        let bis = u.add(z).normalized().ok_or("Ángulo inválido.")?;
+        let d = value / (angle * 0.5).sin();
+        let c = vertex.add(bis.scale(d));
+        let start = (p.y - c.y).atan2(p.x - c.x);
+        let end = (q.y - c.y).atan2(q.x - c.x);
+        let mut sweep = end - start;
+        while sweep > std::f64::consts::PI {
+            sweep -= std::f64::consts::TAU;
+        }
+        while sweep < -std::f64::consts::PI {
+            sweep += std::f64::consts::TAU;
+        }
+        let steps = ((sweep.abs() / 0.08).ceil() as usize).clamp(8, 96);
+        let mut prev_pt = p;
+        for n in 1..=steps {
+            let next_pt = if n == steps {
+                q
+            } else {
+                let a = start + sweep * (n as f64 / steps as f64);
+                Vec2::new(c.x + value * a.cos(), c.y + value * a.sin())
+            };
+            doc.add_segment(prev_pt, next_pt, s.kind, s.stroke_color, None);
+            prev_pt = next_pt;
+        }
+    }
+    doc.mark_changed();
+    Ok(())
+}
+
+/// Computes signed perpendicular offset vector for parallel copy of a segment.
+pub fn parallel_segment_preview(seg: &Segment, side_pt: Vec2, dist_override: Option<f64>) -> Option<(Vec2, Vec2, f64)> {
+    let v = seg.p2.sub(seg.p1).normalized()?;
+    let n = Vec2::new(-v.y, v.x);
+    let signed = side_pt.sub(seg.p1).dot(n);
+    let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+    let dist = dist_override.unwrap_or_else(|| signed.abs());
+    if dist < 0.05 {
+        return None;
+    }
+    let off = n.scale(sign * dist);
+    Some((seg.p1.add(off), seg.p2.add(off), dist))
+}
+
+/// Mirrors `ids` (or all segments if empty) across infinite line `(axis_p0, axis_dir)`.
+pub fn mirror_segments(
+    doc: &mut Document,
+    ids: &[u64],
+    axis_p0: Vec2,
+    axis_dir: Vec2,
+    is_copy: bool,
+    copies: usize,
+) -> Result<usize, String> {
+    let v = axis_dir.normalized().ok_or("Eje de espejo inválido.")?;
+    let n = Vec2::new(-v.y, v.x);
+    let copies = copies.clamp(1, 50);
+
+    let target_indices: Vec<usize> = if ids.is_empty() {
+        (0..doc.segments.len()).collect()
+    } else {
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        doc.segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| id_set.contains(&s.id))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    if target_indices.is_empty() {
+        return Err("No hay trazos para espejar.".into());
+    }
+
+    let reflect = |pt: Vec2| -> Vec2 {
+        let d = pt.sub(axis_p0).dot(n);
+        pt.sub(n.scale(2.0 * d))
+    };
+
+    if !is_copy && copies == 1 {
+        for &i in &target_indices {
+            doc.segments[i].p1 = reflect(doc.segments[i].p1);
+            doc.segments[i].p2 = reflect(doc.segments[i].p2);
+        }
+        doc.mark_changed();
+        return Ok(target_indices.len());
+    }
+
+    let mut sum_d = 0.0;
+    let mut max_abs_d = 0.0_f64;
+    for &i in &target_indices {
+        let d1 = doc.segments[i].p1.sub(axis_p0).dot(n);
+        let d2 = doc.segments[i].p2.sub(axis_p0).dot(n);
+        sum_d += d1 + d2;
+        max_abs_d = max_abs_d.max(d1.abs()).max(d2.abs());
+    }
+    let mirror_dir = if sum_d >= 0.0 { -1.0 } else { 1.0 };
+    let step_offset = (2.0 * max_abs_d).max(1.0);
+    let originals: Vec<Segment> = target_indices.iter().map(|&i| doc.segments[i].clone()).collect();
+
+    let mut added = 0usize;
+    for k in 1..=copies {
+        let is_odd = k % 2 == 1;
+        let shift_mult = if is_odd { (k - 1) / 2 } else { k / 2 } as f64;
+        let shift = n.scale(mirror_dir * step_offset * shift_mult);
+        for orig in &originals {
+            let (p1, p2) = if is_odd {
+                (reflect(orig.p1).add(shift), reflect(orig.p2).add(shift))
+            } else {
+                (orig.p1.add(shift), orig.p2.add(shift))
+            };
+            if doc.add_segment(p1, p2, orig.kind, orig.stroke_color, None).is_some() {
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Circular polar array: rotates & copies `ids` (or all segments if empty) `copies` times by `angle_deg`.
+pub fn rotate_array_segments(
+    doc: &mut Document,
+    ids: &[u64],
+    center: Vec2,
+    angle_deg: f64,
+    copies: usize,
+) -> Result<usize, String> {
+    if !angle_deg.is_finite() || angle_deg.abs() < 1e-5 {
+        return Err("Indica un ángulo distinto de 0°.".into());
+    }
+    let copies = copies.clamp(1, 360);
+    let originals: Vec<Segment> = if ids.is_empty() {
+        doc.segments.clone()
+    } else {
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        doc.segments
+            .iter()
+            .filter(|s| id_set.contains(&s.id))
+            .cloned()
+            .collect()
+    };
+    if originals.is_empty() {
+        return Err("No hay trazos para girar y copiar.".into());
+    }
+
+    let mut added = 0usize;
+    for k in 1..=copies {
+        let rad = (angle_deg * (k as f64)).to_radians();
+        for orig in &originals {
+            let r1 = orig.p1.rotate_around(center, rad);
+            let r2 = orig.p2.rotate_around(center, rad);
+            if doc.add_segment(r1, r2, orig.kind, orig.stroke_color, None).is_some() {
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Moves or copies a set of segment IDs by (dx, dy).
+pub fn move_segments(doc: &mut Document, ids: &[u64], dx: f64, dy: f64, is_copy: bool) -> usize {
+    let delta = Vec2::new(dx, dy);
+    let id_set: HashSet<u64> = ids.iter().copied().collect();
+    if is_copy {
+        let originals: Vec<Segment> = doc
+            .segments
+            .iter()
+            .filter(|s| id_set.contains(&s.id))
+            .cloned()
+            .collect();
+        let mut count = 0;
+        for orig in originals {
+            if doc
+                .add_segment(orig.p1.add(delta), orig.p2.add(delta), orig.kind, orig.stroke_color, None)
+                .is_some()
+            {
+                count += 1;
+            }
+        }
+        count
+    } else {
+        let mut count = 0;
+        for s in &mut doc.segments {
+            if id_set.contains(&s.id) {
+                s.p1 = s.p1.add(delta);
+                s.p2 = s.p2.add(delta);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            doc.mark_changed();
+        }
+        count
+    }
+}
+
+/// Moves a single endpoint of a segment (G×2 / G×3).
+pub fn move_segment_endpoint(
+    doc: &mut Document,
+    seg_id: u64,
+    move_p1: bool,
+    new_pt: Vec2,
+) -> Result<(), String> {
+    let idx = doc
+        .find_segment_index(seg_id)
+        .ok_or_else(|| "Trazo no encontrado.".to_string())?;
+    let fixed = if move_p1 {
+        doc.segments[idx].p2
+    } else {
+        doc.segments[idx].p1
+    };
+    if fixed.dist(new_pt) < 0.05 {
+        return Err("El trazo debe medir al menos 0,05 mm.".into());
+    }
+    if move_p1 {
+        doc.segments[idx].p1 = new_pt;
+    } else {
+        doc.segments[idx].p2 = new_pt;
+    }
+    doc.segments[idx].group_id = None;
+    doc.mark_changed();
+    Ok(())
+}
+
+/// Scales selected segments (or entire drawing if empty) around `origin` by `factor`.
+pub fn scale_segments(doc: &mut Document, ids: &[u64], origin: Vec2, factor: f64) -> Result<(), String> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err("El factor de escala debe ser mayor que 0.".into());
+    }
+    let scale_pt = |p: Vec2| origin.add(p.sub(origin).scale(factor));
+    let id_set: HashSet<u64> = ids.iter().copied().collect();
+    for s in &mut doc.segments {
+        if id_set.is_empty() || id_set.contains(&s.id) {
+            s.p1 = scale_pt(s.p1);
+            s.p2 = scale_pt(s.p2);
+        }
+    }
+    doc.mark_changed();
+    Ok(())
+}
+
+/// Applies color to segments: magenta (#e5007d) -> real Fold, blue (#009ee3) -> real Cut, other -> stroke_color.
+pub fn apply_color_to_segments(doc: &mut Document, ids: &[u64], rgb: [u8; 3]) -> usize {
+    let id_set: HashSet<u64> = ids.iter().copied().collect();
+    let mut count = 0;
+    for s in &mut doc.segments {
+        if id_set.contains(&s.id) {
+            if rgb == StrokeKind::Fold.default_rgb() {
+                s.kind = StrokeKind::Fold;
+                s.stroke_color = None;
+            } else if rgb == StrokeKind::Cut.default_rgb() {
+                s.kind = StrokeKind::Cut;
+                s.stroke_color = None;
+            } else {
+                s.stroke_color = Some(rgb);
+            }
+            count += 1;
+        }
+    }
+    if count > 0 {
+        doc.mark_changed();
+    }
+    count
+}
+
+/// Selects all segments transitively connected by shared endpoints (tolerance in mm).
+pub fn select_connected_chain(doc: &Document, start_id: u64, tol: f64) -> Vec<u64> {
+    let Some(start_idx) = doc.find_segment_index(start_id) else {
+        return Vec::new();
+    };
+    let touches = |a: &Segment, b: &Segment| {
+        a.p1.dist(b.p1) <= tol
+            || a.p1.dist(b.p2) <= tol
+            || a.p2.dist(b.p1) <= tol
+            || a.p2.dist(b.p2) <= tol
+    };
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start_idx);
+    queue.push_back(start_idx);
+    let mut result = Vec::new();
+    while let Some(cur) = queue.pop_front() {
+        result.push(doc.segments[cur].id);
+        for (i, seg) in doc.segments.iter().enumerate() {
+            if !visited.contains(&i) && touches(&doc.segments[cur], seg) {
+                visited.insert(i);
+                queue.push_back(i);
+            }
+        }
+    }
+    result
+}
+
+/// Shortest connected path between `start_id` and `end_id`; if `start_id == end_id`, returns entire connected chain.
+pub fn select_shortest_connected_path(doc: &Document, start_id: u64, end_id: u64, tol: f64) -> Vec<u64> {
+    if start_id == end_id {
+        return select_connected_chain(doc, start_id, tol);
+    }
+    let Some(start_idx) = doc.find_segment_index(start_id) else {
+        return Vec::new();
+    };
+    let Some(end_idx) = doc.find_segment_index(end_id) else {
+        return Vec::new();
+    };
+    let touches = |a: &Segment, b: &Segment| {
+        a.p1.dist(b.p1) <= tol
+            || a.p1.dist(b.p2) <= tol
+            || a.p2.dist(b.p1) <= tol
+            || a.p2.dist(b.p2) <= tol
+    };
+    let mut parent: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    parent.insert(start_idx, None);
+    queue.push_back(start_idx);
+    let mut found = false;
+    while let Some(cur) = queue.pop_front() {
+        if cur == end_idx {
+            found = true;
+            break;
+        }
+        for (i, seg) in doc.segments.iter().enumerate() {
+            if !parent.contains_key(&i) && touches(&doc.segments[cur], seg) {
+                parent.insert(i, Some(cur));
+                queue.push_back(i);
+            }
+        }
+    }
+    if !found {
+        return vec![start_id, end_id];
+    }
+    let mut path = Vec::new();
+    let mut cur = Some(end_idx);
+    while let Some(idx) = cur {
+        path.push(doc.segments[idx].id);
+        cur = *parent.get(&idx).unwrap_or(&None);
+    }
+    path.reverse();
+    path
+}
+
+/// Evaluates a cubic Bézier curve into `steps + 1` points.
+pub fn sample_cubic_bezier(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, steps: usize) -> Vec<Vec2> {
+    let steps = steps.max(4);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let mt = 1.0 - t;
+        let x = mt * mt * mt * p0.x
+            + 3.0 * mt * mt * t * c1.x
+            + 3.0 * mt * t * t * c2.x
+            + t * t * t * p3.x;
+        let y = mt * mt * mt * p0.y
+            + 3.0 * mt * mt * t * c1.y
+            + 3.0 * mt * t * t * c2.y
+            + t * t * t * p3.y;
+        pts.push(Vec2::new(x, y));
+    }
+    pts
+}
+
+/// Parallel offset for a guide.
+pub fn parallel_guide(ori: GuideOrientation, side_pt: Vec2, dist_override: Option<f64>) -> Option<GuideOrientation> {
+    match ori {
+        GuideOrientation::Horizontal(y) => {
+            let signed = side_pt.y - y;
+            let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+            let dist = dist_override.unwrap_or_else(|| signed.abs());
+            if dist < 0.05 {
+                return None;
+            }
+            Some(GuideOrientation::Horizontal(y + sign * dist))
+        }
+        GuideOrientation::Vertical(x) => {
+            let signed = side_pt.x - x;
+            let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+            let dist = dist_override.unwrap_or_else(|| signed.abs());
+            if dist < 0.05 {
+                return None;
+            }
+            Some(GuideOrientation::Vertical(x + sign * dist))
+        }
+        GuideOrientation::Angled { origin, angle_deg } => {
+            let rad = angle_deg.to_radians();
+            let n = Vec2::new(-rad.sin(), rad.cos());
+            let signed = side_pt.sub(origin).dot(n);
+            let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+            let dist = dist_override.unwrap_or_else(|| signed.abs());
+            if dist < 0.05 {
+                return None;
+            }
+            Some(GuideOrientation::Angled {
+                origin: origin.add(n.scale(sign * dist)),
+                angle_deg,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangle_sides_are_independent_and_chain_selectable() {
+        let mut doc = Document::new();
+        let ids = add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None).unwrap();
+        assert_eq!(ids.len(), 4);
+        assert!(doc.segments.iter().all(|s| s.group_id.is_none()));
+        let chain = select_shortest_connected_path(&doc, ids[0], ids[0], 0.5);
+        assert_eq!(chain.len(), 4);
+    }
+
+    #[test]
+    fn intersect_extends_two_open_lines_to_corner() {
+        let mut doc = Document::new();
+        let id1 = doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 30.0), StrokeKind::Cut, None, None).unwrap();
+        let id2 = doc.add_segment(Vec2::new(40.0, 90.0), Vec2::new(80.0, 130.0), StrokeKind::Cut, None, None).unwrap();
+        let v = intersect_segments(&mut doc, id1, id2, None, None).unwrap();
+        assert!((v.x - 0.0).abs() < 1e-4 && (v.y - 50.0).abs() < 1e-4);
+        assert!((doc.segments[0].p2.y - 50.0).abs() < 1e-4);
+        assert!((doc.segments[1].p1.x - 0.0).abs() < 1e-4 && (doc.segments[1].p1.y - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn circular_array_rotates_and_copies() {
+        let mut doc = Document::new();
+        let id = doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(150.0, 0.0), StrokeKind::Cut, None, None).unwrap();
+        let added = rotate_array_segments(&mut doc, &[id], Vec2::ZERO, 90.0, 3).unwrap();
+        assert_eq!(added, 3);
+        assert_eq!(doc.segments.len(), 4);
+        assert!((doc.segments[1].p1.x - 0.0).abs() < 1e-4 && (doc.segments[1].p1.y - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn magenta_reclassifies_cut_to_fold() {
+        let mut doc = Document::new();
+        let id = doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        apply_color_to_segments(&mut doc, &[id], StrokeKind::Fold.default_rgb());
+        assert_eq!(doc.segments[0].kind, StrokeKind::Fold);
+        assert_eq!(doc.segments[0].stroke_color, None);
+    }
+
+    #[test]
+    fn smart_trim_removes_middle_span_only() {
+        let mut doc = Document::new();
+        let h = doc.add_segment(Vec2::new(0.0, 50.0), Vec2::new(300.0, 50.0), StrokeKind::Cut, None, None).unwrap();
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0), StrokeKind::Cut, None, None);
+        let partial = smart_trim_segment(&mut doc, h, Vec2::new(150.0, 50.0)).unwrap();
+        assert!(partial);
+        assert_eq!(doc.segments.len(), 4); // 2 verticals + 2 remaining horizontal pieces
+    }
+}
