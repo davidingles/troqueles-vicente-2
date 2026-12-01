@@ -341,6 +341,90 @@ pub fn collide_segment(
     Ok(new_pt)
 }
 
+/// Trims overhanging end(s) of `seg_id` that protrude past intersections with other segments (2nd press of F).
+/// Endpoints that already rest on another segment are preserved; free ends sticking out past a crossing
+/// are contracted back to the crossing.
+pub fn trim_overhanging_ends(doc: &mut Document, seg_id: u64) -> Result<usize, String> {
+    let idx = doc
+        .find_segment_index(seg_id)
+        .ok_or_else(|| "No hay ningún trazo cerca.".to_string())?;
+    let s = doc.segments[idx].clone();
+    let v = s.p2.sub(s.p1);
+    let len = v.len();
+    if len < 0.1 {
+        return Err("Trazo demasiado corto.".into());
+    }
+
+    let touch_tol = 0.25;
+    let mut p1_touches = false;
+    let mut p2_touches = false;
+    let mut cuts: Vec<f64> = Vec::new();
+
+    for (i, other) in doc.segments.iter().enumerate() {
+        if i == idx {
+            continue;
+        }
+        if dist_point_to_segment(s.p1, other.p1, other.p2) <= touch_tol {
+            p1_touches = true;
+        }
+        if dist_point_to_segment(s.p2, other.p1, other.p2) <= touch_tol {
+            p2_touches = true;
+        }
+        let w = other.p2.sub(other.p1);
+        if let Some((t, u, ip)) = line_line_intersection(s.p1, v, other.p1, w) {
+            if t > EPS
+                && t < 1.0 - EPS
+                && u >= -EPS
+                && u <= 1.0 + EPS
+                && ip.dist(s.p1) > touch_tol
+                && ip.dist(s.p2) > touch_tol
+            {
+                cuts.push(t);
+            }
+        }
+    }
+
+    if cuts.is_empty() {
+        return Err("El trazo no tiene extremos salientes que atraviesen otros trazos.".into());
+    }
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+    let t_first = cuts[0];
+    let t_last = *cuts.last().unwrap();
+
+    let (new_t1, new_t2) = if !p1_touches && !p2_touches && cuts.len() == 1 {
+        // Only a single crossing and both ends are free: trim the shorter overhanging tail
+        if t_first < 1.0 - t_first {
+            (t_first, 1.0)
+        } else {
+            (0.0, t_first)
+        }
+    } else {
+        (
+            if !p1_touches { t_first } else { 0.0 },
+            if !p2_touches { t_last } else { 1.0 },
+        )
+    };
+
+    let mut trimmed = 0usize;
+    if new_t1 > 0.0 {
+        trimmed += 1;
+    }
+    if new_t2 < 1.0 {
+        trimmed += 1;
+    }
+    if trimmed == 0 || new_t2 <= new_t1 + 1e-4 {
+        return Err("No hay extremos salientes para eliminar.".into());
+    }
+
+    doc.segments[idx].p1 = s.p1.add(v.scale(new_t1));
+    doc.segments[idx].p2 = s.p1.add(v.scale(new_t2));
+    doc.segments[idx].group_id = None;
+    doc.mark_changed();
+    Ok(trimmed)
+}
+
 /// Smart Trim (key T): removes only the sub-span between crossings nearest to `click`,
 /// or deletes the entire segment if there are no interior crossings.
 pub fn smart_trim_segment(doc: &mut Document, seg_id: u64, click: Vec2) -> Result<bool, String> {
@@ -1199,5 +1283,29 @@ mod tests {
         assert_eq!(parse_xy_pair("10 -25.5"), Some((10.0, -25.5)));
         assert_eq!(parse_xy_pair("  12,5   3,25 "), Some((12.5, 3.25)));
         assert_eq!(parse_xy_pair("10"), None);
+    }
+
+    #[test]
+    fn f_extend_then_second_f_trims_overhanging_tail() {
+        let mut doc = Document::new();
+        // Box [0,100] x [0,100]
+        add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(100.0, 100.0), StrokeKind::Cut, None).unwrap();
+        // Vertical line starting inside at (50, 60) and sticking out below at (50, -30)
+        let line_id = doc
+            .add_segment(Vec2::new(50.0, 60.0), Vec2::new(50.0, -30.0), StrokeKind::Cut, None, None)
+            .unwrap();
+
+        // 1st F near top end -> extends up to y = 100
+        collide_segment(&mut doc, line_id, Vec2::new(50.0, 60.0), true).unwrap();
+        let s1 = &doc.segments[doc.find_segment_index(line_id).unwrap()];
+        assert!((s1.p1.y - 100.0).abs() < 1e-4);
+        assert!((s1.p2.y - (-30.0)).abs() < 1e-4);
+
+        // 2nd F -> trims overhanging bottom tail at y = 0 while keeping top at y = 100
+        let trimmed = trim_overhanging_ends(&mut doc, line_id).unwrap();
+        assert_eq!(trimmed, 1);
+        let s2 = &doc.segments[doc.find_segment_index(line_id).unwrap()];
+        assert!((s2.p1.y - 100.0).abs() < 1e-4);
+        assert!((s2.p2.y - 0.0).abs() < 1e-4);
     }
 }

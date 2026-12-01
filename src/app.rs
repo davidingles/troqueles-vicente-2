@@ -176,6 +176,7 @@ pub struct CadApp {
     pub ortho_mode: bool,
     pub stretch_xy_input: String,
     pub stretch_focus_input: bool,
+    pub last_f_seg: Option<u64>,
     pub status: String,
 
     // Tool parameters (all wheel-adjustable!)
@@ -271,6 +272,7 @@ impl Default for CadApp {
             ortho_mode: false,
             stretch_xy_input: String::new(),
             stretch_focus_input: false,
+            last_f_seg: None,
             status: "Troqueles Vicente 2.0 (Rust + wgpu nativo) listo para dibujar.".into(),
             corner_val_mm: 5.0,
             parallel_dist_mm: 20.0,
@@ -757,11 +759,43 @@ impl CadApp {
         if ctx.input(|i| i.key_pressed(Key::F)) && self.mouse_over_canvas {
             if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
                 self.doc.push_undo();
-                match geometry::collide_segment(&mut self.doc, id, self.last_world_mouse, true) {
-                    Ok(_) => self.status = "Extender (F): extremo prolongado hasta colisionar.".into(),
-                    Err(e) => {
-                        self.doc.undo();
-                        self.status = e;
+                if self.last_f_seg == Some(id) {
+                    // 2nd press of F on the same segment: trim overhanging ends past crossings
+                    match geometry::trim_overhanging_ends(&mut self.doc, id) {
+                        Ok(n) => {
+                            self.last_f_seg = None;
+                            self.status = format!(
+                                "Extender (F×2): {n} extremo(s) saliente(s) recortado(s) en los cruces."
+                            );
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.last_f_seg = None;
+                            self.status = e;
+                        }
+                    }
+                } else {
+                    match geometry::collide_segment(&mut self.doc, id, self.last_world_mouse, true) {
+                        Ok(_) => {
+                            self.last_f_seg = Some(id);
+                            self.status = "Extender (F): extremo prolongado hasta colisionar. Pulsa F otra vez para recortar salientes.".into();
+                        }
+                        Err(e) => {
+                            // If nothing to extend in front, try trimming overhanging ends directly
+                            match geometry::trim_overhanging_ends(&mut self.doc, id) {
+                                Ok(n) => {
+                                    self.last_f_seg = None;
+                                    self.status = format!(
+                                        "Extender (F): {n} extremo(s) saliente(s) recortado(s) en los cruces."
+                                    );
+                                }
+                                Err(_) => {
+                                    self.doc.undo();
+                                    self.last_f_seg = None;
+                                    self.status = e;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -843,6 +877,7 @@ impl CadApp {
 
     fn handle_canvas_click(&mut self, world_raw: Vec2, world_snap: Vec2, hit_tol: f64, ctrl: bool, shift: bool) {
         self.typed_buf.clear();
+        self.last_f_seg = None;
         match self.tool {
             Tool::Select => {
                 let hit = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY);
@@ -2839,7 +2874,7 @@ impl eframe::App for CadApp {
                         Tool::Array => "1º clic: centro de giro · Rueda: ± copias · Ctrl: cada 5° · Shift: cada 1° · 2º clic o Enter.",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
                         Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor (o el vector entero si no tiene cruces).",
-                        Tool::Extend => "F: prolonga el extremo más cercano de la línea hasta la primera colisión.",
+                        Tool::Extend => "F: prolonga el extremo más cercano hasta colisionar · F×2: recorta los extremos salientes que atraviesan otros trazos.",
                         _ => &self.status,
                     };
                     ui.label(RichText::new(hint).size(14.0).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
