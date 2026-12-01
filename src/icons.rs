@@ -222,6 +222,18 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([Pos2::new(gc.x - gr * 0.42, gc.y), Pos2::new(gc.x + gr * 0.42, gc.y)], thin);
             painter.line_segment([Pos2::new(gc.x, gc.y - gr * 0.42), Pos2::new(gc.x, gc.y + gr * 0.42)], thin);
         }
+        Tool::Tangent => {
+            // Circle with a tangent line touching its top-left and contact dot
+            let cc = Pos2::new(c.x + r * 0.12, c.y + r * 0.18);
+            let cr = r * 0.62;
+            painter.circle_stroke(cc, cr, s);
+            // Tangent line at 45° touching top-left of circle
+            let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+            let touch = Pos2::new(cc.x - cr * inv_s2, cc.y - cr * inv_s2);
+            let dir = EguiVec2::new(inv_s2, -inv_s2);
+            painter.line_segment([touch - dir * (r * 0.85), touch + dir * (r * 0.85)], s);
+            painter.circle_filled(touch, 2.0, col);
+        }
     }
 }
 

@@ -373,14 +373,23 @@ pub fn draw_cad_scene(
         );
     }
 
-    // 3. Infinite Guides
+    // 3. Infinite Guides (subtle dark gray; highlighted in cyan when selected)
     let diag = canvas_rect.width().hypot(canvas_rect.height()) + 200.0;
-    let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 197, 255, 95));
+    let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(88, 96, 108, 115));
+    let guide_halo = Stroke::new(4.5, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 65));
+    let guide_sel = Stroke::new(1.8, Color32::from_rgb(0x38, 0xbd, 0xf8));
     for g in &doc.guides {
         let (p0, v) = g.line_def();
         let s0 = cam.world_to_screen(canvas_rect, p0);
         let dir = EguiVec2::new(v.x as f32, -(v.y as f32));
-        draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, guide_stroke, 7.0, 5.0);
+        let a = s0 - dir * diag;
+        let b = s0 + dir * diag;
+        if selected_ids.contains(&g.id) {
+            draw_dashed_line(&p, a, b, guide_halo, 7.0, 5.0);
+            draw_dashed_line(&p, a, b, guide_sel, 7.0, 5.0);
+        } else {
+            draw_dashed_line(&p, a, b, guide_stroke, 7.0, 5.0);
+        }
     }
 
     // 4. Region Fills

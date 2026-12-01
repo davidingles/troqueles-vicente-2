@@ -81,18 +81,28 @@ impl SpatialIndex {
 
     /// O(log N) nearest segment lookup within `max_dist` (in world mm).
     pub fn nearest_segment(&mut self, doc: &Document, pt: Vec2, max_dist: f64) -> Option<u64> {
+        self.nearest_segment_with_dist(doc, pt, max_dist).map(|(id, _)| id)
+    }
+
+    /// O(log N) nearest segment lookup returning `(id, distance_mm)`.
+    pub fn nearest_segment_with_dist(&mut self, doc: &Document, pt: Vec2, max_dist: f64) -> Option<(u64, f64)> {
         self.ensure_fresh(doc);
         let nearest = self.tree.nearest_neighbor(&[pt.x, pt.y])?;
         let d = dist_point_to_segment(pt, nearest.p1, nearest.p2);
         if d <= max_dist {
-            Some(nearest.id)
+            Some((nearest.id, d))
         } else {
             None
         }
     }
 
-    /// O(log N) guide hit-test within `max_dist`.
+    /// Guide hit-test within `max_dist`.
     pub fn nearest_guide<'a>(&self, doc: &'a Document, pt: Vec2, max_dist: f64) -> Option<&'a Guide> {
+        self.nearest_guide_with_dist(doc, pt, max_dist).map(|(g, _)| g)
+    }
+
+    /// Guide hit-test returning `(guide, distance_mm)`.
+    pub fn nearest_guide_with_dist<'a>(&self, doc: &'a Document, pt: Vec2, max_dist: f64) -> Option<(&'a Guide, f64)> {
         let mut best_d = max_dist;
         let mut best = None;
         for g in &doc.guides {
@@ -103,7 +113,36 @@ impl SpatialIndex {
                 best = Some(g);
             }
         }
-        best
+        best.map(|g| (g, best_d))
+    }
+
+    /// Returns all guide IDs whose infinite line crosses the AABB `[min, max]`.
+    pub fn guides_in_box(&self, doc: &Document, min: Vec2, max: Vec2) -> Vec<u64> {
+        let corners = [
+            Vec2::new(min.x, min.y),
+            Vec2::new(max.x, min.y),
+            Vec2::new(max.x, max.y),
+            Vec2::new(min.x, max.y),
+        ];
+        let mut out = Vec::new();
+        for g in &doc.guides {
+            let (p0, v) = g.line_def();
+            let mut has_pos = false;
+            let mut has_neg = false;
+            for c in corners {
+                let s = c.sub(p0).cross(v);
+                if s >= -1e-6 {
+                    has_pos = true;
+                }
+                if s <= 1e-6 {
+                    has_neg = true;
+                }
+            }
+            if has_pos && has_neg {
+                out.push(g.id);
+            }
+        }
+        out
     }
 
     /// O(log N + K) box-crossing selection using the R-Tree.
