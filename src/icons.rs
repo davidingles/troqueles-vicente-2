@@ -61,17 +61,28 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.add(egui::Shape::closed_line(pts, thin));
         }
         Tool::Move => {
-            // 4-way move arrows
-            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], s);
-            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], s);
-            let a = r * 0.36;
+            // 4-way move arrows + parallel lines badge
+            let mc = Pos2::new(c.x - r * 0.28, c.y);
+            let mr = r * 0.68;
+            painter.line_segment([Pos2::new(mc.x - mr, mc.y), Pos2::new(mc.x + mr, mc.y)], s);
+            painter.line_segment([Pos2::new(mc.x, mc.y - mr), Pos2::new(mc.x, mc.y + mr)], s);
+            let a = mr * 0.38;
             for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                let tip = Pos2::new(c.x + dx * r, c.y + dy * r);
+                let tip = Pos2::new(mc.x + dx * mr, mc.y + dy * mr);
                 let p1 = Pos2::new(tip.x - dx * a - dy * a * 0.7, tip.y - dy * a + dx * a * 0.7);
                 let p2 = Pos2::new(tip.x - dx * a + dy * a * 0.7, tip.y - dy * a - dx * a * 0.7);
                 painter.line_segment([tip, p1], thin);
                 painter.line_segment([tip, p2], thin);
             }
+            // Small parallel lines on the right
+            painter.line_segment(
+                [Pos2::new(c.x + r * 0.45, c.y + r * 0.45), Pos2::new(c.x + r * 0.78, c.y - r * 0.65)],
+                thin,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + r * 0.72, c.y + r * 0.65), Pos2::new(c.x + r * 1.05, c.y - r * 0.45)],
+                thin,
+            );
         }
         Tool::Dimension => {
             // Dimension line |<--->|
@@ -127,9 +138,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([Pos2::new(c.x, c.y - r * 0.8), Pos2::new(c.x, c.y + r * 0.8)], dim);
         }
         Tool::Parallel => {
-            // Two parallel diagonals
-            painter.line_segment([Pos2::new(c.x - r * 0.75, c.y + r * 0.45), Pos2::new(c.x + r * 0.35, c.y - r * 0.8)], s);
-            painter.line_segment([Pos2::new(c.x - r * 0.25, c.y + r * 0.85), Pos2::new(c.x + r * 0.85, c.y - r * 0.4)], s);
+            // Contorno: concentric donut (two concentric circles)
+            painter.circle_stroke(c, r * 0.88, s);
+            painter.circle_stroke(c, r * 0.44, thin);
         }
         Tool::Mirror => {
             // Vertical axis + two mirrored triangles
@@ -266,6 +277,19 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             let dir = EguiVec2::new(inv_s2, -inv_s2);
             painter.line_segment([touch - dir * (r * 0.85), touch + dir * (r * 0.85)], s);
             painter.circle_filled(touch, 2.0, col);
+        }
+        Tool::Transform => {
+            // Free-transform bounding box with corner squares + top rotation knob
+            let rr = Rect::from_center_size(Pos2::new(c.x, c.y + r * 0.14), EguiVec2::new(r * 1.45, r * 1.15));
+            painter.rect_stroke(rr, 0.0, dim, egui::StrokeKind::Middle);
+            for pt in [rr.left_top(), rr.right_top(), rr.right_bottom(), rr.left_bottom()] {
+                let h = Rect::from_center_size(pt, EguiVec2::splat(3.4));
+                painter.rect_filled(h, 0.0, col);
+            }
+            let top_mid = Pos2::new(rr.center().x, rr.min.y);
+            let knob = Pos2::new(rr.center().x, rr.min.y - r * 0.48);
+            painter.line_segment([top_mid, knob], thin);
+            painter.circle_filled(knob, 2.0, col);
         }
     }
 }

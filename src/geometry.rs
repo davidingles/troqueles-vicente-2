@@ -1747,6 +1747,223 @@ pub fn snap_moved_line_tangent(
     best
 }
 
+// ============================================================================
+// CONTORNO (CLOSED ISLAND / POLYGON PARALLEL OFFSET INWARD & OUTWARD)
+// ============================================================================
+
+pub fn polygon_signed_area(poly: &[Vec2]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum * 0.5
+}
+
+pub fn point_in_polygon_2d(pt: Vec2, poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersects = ((pi.y > pt.y) != (pj.y > pt.y))
+            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-18) + pi.x);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+pub fn dist_point_to_polygon_boundary(pt: Vec2, poly: &[Vec2]) -> f64 {
+    let n = poly.len();
+    if n < 2 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let d = dist_point_to_segment(pt, poly[i], poly[(i + 1) % n]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+/// Attempts to trace a simple closed polygon loop starting from `seg_id`.
+pub fn extract_closed_loop_for_segment(doc: &Document, seg_id: u64, tol: f64) -> Option<Vec<Vec2>> {
+    let start_idx = doc.find_segment_index(seg_id)?;
+    let start_seg = &doc.segments[start_idx];
+    let mut used = HashSet::new();
+    used.insert(start_seg.id);
+    let mut poly = vec![start_seg.p1, start_seg.p2];
+    let start_pt = start_seg.p1;
+    let mut cur_pt = start_seg.p2;
+
+    for _ in 0..doc.segments.len() {
+        if poly.len() >= 3 && cur_pt.dist(start_pt) <= tol {
+            poly.pop(); // remove duplicate closing vertex
+            if polygon_signed_area(&poly).abs() > 1.0 {
+                return Some(poly);
+            }
+            return None;
+        }
+        // Find next unused segment connected to cur_pt (prefer same group_id if present)
+        let mut next: Option<(u64, Vec2, bool)> = None;
+        for s in &doc.segments {
+            if used.contains(&s.id) {
+                continue;
+            }
+            let same_grp = start_seg.group_id.is_some() && s.group_id == start_seg.group_id;
+            if s.p1.dist(cur_pt) <= tol {
+                if next.as_ref().map_or(true, |n| same_grp && !n.2) {
+                    next = Some((s.id, s.p2, same_grp));
+                }
+            } else if s.p2.dist(cur_pt) <= tol {
+                if next.as_ref().map_or(true, |n| same_grp && !n.2) {
+                    next = Some((s.id, s.p1, same_grp));
+                }
+            }
+        }
+        if let Some((nid, npt, _)) = next {
+            used.insert(nid);
+            poly.push(npt);
+            cur_pt = npt;
+        } else {
+            break;
+        }
+    }
+    if poly.len() >= 3 && cur_pt.dist(start_pt) <= tol {
+        poly.pop();
+        if polygon_signed_area(&poly).abs() > 1.0 {
+            return Some(poly);
+        }
+    }
+    None
+}
+
+/// Offsets a closed polygon parallel to every edge.
+/// - `signed_offset > 0.0`: outward contour (hacia afuera)
+/// - `signed_offset < 0.0`: inward contour (hacia adentro)
+pub fn offset_closed_polygon(poly: &[Vec2], signed_offset: f64) -> Result<Vec<Vec2>, String> {
+    if poly.len() < 3 {
+        return Err("La figura cerrada necesita al menos 3 vértices.".into());
+    }
+    if !signed_offset.is_finite() || signed_offset.abs() < 0.05 {
+        return Err("La distancia de contorno debe ser al menos 0,5 mm.".into());
+    }
+
+    // Clean consecutive near-duplicate vertices
+    let mut clean: Vec<Vec2> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if clean.last().map_or(true, |last| last.dist(p) > 1e-4) {
+            clean.push(p);
+        }
+    }
+    if clean.len() >= 2 && clean.first().unwrap().dist(*clean.last().unwrap()) <= 1e-4 {
+        clean.pop();
+    }
+    if clean.len() < 3 {
+        return Err("Contorno degenerado.".into());
+    }
+
+    // Ensure CCW winding so right-hand normal (u.y, -u.x) points OUTWARD
+    let area0 = polygon_signed_area(&clean);
+    if area0.abs() < 1e-3 {
+        return Err("El área de la figura cerrada es nula.".into());
+    }
+    if area0 < 0.0 {
+        clean.reverse();
+    }
+
+    let n = clean.len();
+    let mut edge_lines: Vec<(Vec2, Vec2, Vec2)> = Vec::with_capacity(n); // (offset_pt, unit_dir, outward_normal)
+    for i in 0..n {
+        let a = clean[i];
+        let b = clean[(i + 1) % n];
+        let Some(u) = b.sub(a).normalized() else { continue };
+        let normal = Vec2::new(u.y, -u.x); // outward for CCW
+        let off_pt = a.add(normal.scale(signed_offset));
+        edge_lines.push((off_pt, u, normal));
+    }
+    let m = edge_lines.len();
+    if m < 3 {
+        return Err("Contorno degenerado.".into());
+    }
+
+    let miter_limit = signed_offset.abs() * 4.0;
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let (p_prev, u_prev, n_prev) = edge_lines[(i + m - 1) % m];
+        let (p_curr, u_curr, n_curr) = edge_lines[i];
+        let orig_v = clean[i];
+        if let Some((_, _, inter)) = line_line_intersection(p_prev, u_prev, p_curr, u_curr) {
+            if inter.dist(orig_v) <= miter_limit {
+                out.push(inter);
+            } else {
+                // Clamp sharp miter to avoid spikes
+                let avg_n = n_prev.add(n_curr).normalized().unwrap_or(n_curr);
+                out.push(orig_v.add(avg_n.scale(signed_offset)));
+            }
+        } else {
+            // Nearly collinear edges
+            out.push(orig_v.add(n_curr.scale(signed_offset)));
+        }
+    }
+
+    // Check if inward offset collapsed or inverted the polygon
+    let new_area = polygon_signed_area(&out);
+    if new_area <= 0.5 {
+        return Err("El contorno interior es demasiado grande y colapsa la figura.".into());
+    }
+    if signed_offset < 0.0 {
+        // Verify edges did not flip direction (classic inward collapse check for rectangles/polygons)
+        let mut flipped = 0usize;
+        for i in 0..out.len() {
+            let orig_dir = clean[(i + 1) % clean.len()].sub(clean[i]);
+            let new_dir = out[(i + 1) % out.len()].sub(out[i]);
+            if orig_dir.dot(new_dir) <= 0.0 {
+                flipped += 1;
+            }
+        }
+        if flipped > 0 && flipped * 2 >= out.len() {
+            return Err("El contorno interior colapsa a esa distancia.".into());
+        }
+    }
+
+    Ok(out)
+}
+
+/// Inserts a closed polygon contour into `doc` as segments.
+pub fn add_polygon_contour(
+    doc: &mut Document,
+    poly: &[Vec2],
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+    group: bool,
+) -> Vec<u64> {
+    let gid = if group { Some(doc.alloc_id()) } else { None };
+    let mut ids = Vec::with_capacity(poly.len());
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if let Some(id) = doc.add_segment(a, b, kind, stroke_color, gid) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,5 +2225,26 @@ mod tests {
         assert_eq!(quantize_positive_half_mm(7.3), 7.5);
         let v = quantize_vec2_half_mm(Vec2::new(10.3, -4.8));
         assert_eq!(v, Vec2::new(10.5, -5.0));
+    }
+
+    #[test]
+    fn contour_offset_expands_and_shrinks_closed_polygon() {
+        // 100 x 60 rectangle [0,100] x [0,60]
+        let rect = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 0.0),
+            Vec2::new(100.0, 60.0),
+            Vec2::new(0.0, 60.0),
+        ];
+        // Outward +10 mm -> [-10,110] x [-10,70] -> area = 120 * 80 = 9600
+        let outer = offset_closed_polygon(&rect, 10.0).unwrap();
+        assert!((polygon_signed_area(&outer) - 9600.0).abs() < 1e-3);
+
+        // Inward -10 mm -> [10,90] x [10,50] -> area = 80 * 40 = 3200
+        let inner = offset_closed_polygon(&rect, -10.0).unwrap();
+        assert!((polygon_signed_area(&inner) - 3200.0).abs() < 1e-3);
+
+        // Inward -35 mm -> collapses (height 60 -> -10)
+        assert!(offset_closed_polygon(&rect, -35.0).is_err());
     }
 }

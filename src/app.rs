@@ -53,6 +53,7 @@ pub enum Tool {
     ErasePartial,
     Zoom,
     Tangent,
+    Transform,
 }
 
 impl Tool {
@@ -69,7 +70,7 @@ impl Tool {
             Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo",
             Tool::Guide => "Guía",
-            Tool::Parallel => "Paralelo",
+            Tool::Parallel => "Contorno",
             Tool::Mirror => "Espejo",
             Tool::Array => "Rotar/Array",
             Tool::Group => "Grupo",
@@ -84,6 +85,7 @@ impl Tool {
             Tool::ErasePartial => "Borrado parcial",
             Tool::Zoom => "Zoom",
             Tool::Tangent => "Tangente",
+            Tool::Transform => "Transformar",
         }
     }
 
@@ -115,8 +117,34 @@ impl Tool {
             Tool::ErasePartial => Color32::from_rgb(0xfb, 0x71, 0x85),
             Tool::Zoom => Color32::from_rgb(0x60, 0xa5, 0xfa),
             Tool::Tangent => Color32::from_rgb(0xe8, 0x79, 0xf9),
+            Tool::Transform => Color32::from_rgb(0x06, 0xb6, 0xd4),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+    Rotate,
+    Move,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransformDragState {
+    pub handle: TransformHandle,
+    pub orig_min: Vec2,
+    pub orig_max: Vec2,
+    pub orig_segs: Vec<(u64, Vec2, Vec2)>,
+    pub start_world: Vec2,
+    pub start_angle_rad: f64,
+    pub last_angle_deg: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +180,12 @@ pub enum Draft {
     FirstSeg { id: u64, click: Vec2 },
     ParallelSeg(u64),
     ParallelGuide(u64),
+    ParallelContour {
+        polygon: Vec<Vec2>,
+        kind: StrokeKind,
+        stroke_color: Option<[u8; 3]>,
+        group: bool,
+    },
     ArrayCenter { center: Vec2, ids: Vec<u64> },
     Move {
         ids: Vec<u64>,
@@ -230,6 +264,8 @@ pub struct CadApp {
     pub tangent_radius_mm: f64,
     pub tangent_use_radius: bool,
     pub tangent_snap_active: bool,
+    pub transform_drag: Option<TransformDragState>,
+    pub last_canvas_rect: Option<Rect>,
 
     // Direct keyboard numeric buffer
     pub typed_buf: String,
@@ -332,6 +368,8 @@ impl Default for CadApp {
             tangent_radius_mm: 20.0,
             tangent_use_radius: false,
             tangent_snap_active: false,
+            transform_drag: None,
+            last_canvas_rect: None,
             typed_buf: String::new(),
             last_world_mouse: Vec2::ZERO,
             last_screen_mouse: None,
@@ -411,13 +449,27 @@ impl CadApp {
         self.stretch_focus_input = false;
         self.move_use_dist = false;
         self.move_repeat_armed = false;
+        self.transform_drag = None;
         if next == Tool::Array {
             self.array_copies = 0;
             self.array_use_angle = false;
         }
+        if next == Tool::Circle {
+            self.circle_use_radius = false;
+        }
         if next == Tool::Tangent {
             self.tangent_use_radius = false;
             self.tangent_snap_active = true;
+        }
+        if next == Tool::Transform {
+            if self.selected.is_empty() {
+                self.status = "Transformar: selecciona trazos, grupos o círculos (clic o cuadro) para abrir el marco de transformación.".into();
+            } else {
+                self.status = format!(
+                    "Transformar ({} elemento(s)): arrastra los cuadritos para escalar (Shift: proporcional), el tirador superior para girar o el interior para mover.",
+                    self.selected.len()
+                );
+            }
         }
     }
 
@@ -729,6 +781,196 @@ impl CadApp {
         }
     }
 
+    /// Computes `(new_len, signed_delta, target_pt)` for `G×3` (`MoveMode::Slide`).
+    /// When a numeric value is typed (`self.move_use_dist`), it ADDS that delta if the cursor has
+    /// virtually stretched the line (`mouse_proj >= orig_len`), or SUBTRACTS it if virtually shortened!
+    fn compute_slide_length(&self, fixed_pt: Vec2, end_pt: Vec2, cursor: Vec2) -> Option<(f64, f64, Vec2)> {
+        let u = end_pt.sub(fixed_pt).normalized()?;
+        let orig_len = fixed_pt.dist(end_pt);
+        let mouse_proj = cursor.sub(fixed_pt).dot(u);
+        let new_len = if self.move_use_dist {
+            let delta_mag = geometry::quantize_positive_half_mm(self.move_dist_mm);
+            let sign = if mouse_proj >= orig_len { 1.0 } else { -1.0 };
+            (orig_len + sign * delta_mag).max(0.5)
+        } else {
+            geometry::quantize_positive_half_mm(mouse_proj)
+        };
+        let signed_delta = new_len - orig_len;
+        let target = fixed_pt.add(u.scale(new_len));
+        Some((new_len, signed_delta, target))
+    }
+
+    /// Computes tight bounding box of all currently selected segments (for `Tool::Transform`).
+    fn selected_segments_bbox(&self) -> Option<(Vec2, Vec2)> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut any = false;
+        for s in &self.doc.segments {
+            if self.selected.contains(&s.id) {
+                any = true;
+                min_x = min_x.min(s.p1.x).min(s.p2.x);
+                min_y = min_y.min(s.p1.y).min(s.p2.y);
+                max_x = max_x.max(s.p1.x).max(s.p2.x);
+                max_y = max_y.max(s.p1.y).max(s.p2.y);
+            }
+        }
+        if any {
+            Some((Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)))
+        } else {
+            None
+        }
+    }
+
+    /// Hit-tests Illustrator/Photoshop-style transform handles in screen space.
+    fn hit_test_transform_handle(
+        &self,
+        canvas_rect: Rect,
+        bmin: Vec2,
+        bmax: Vec2,
+        sp: Pos2,
+    ) -> Option<TransformHandle> {
+        let tl = self.cam.world_to_screen(canvas_rect, Vec2::new(bmin.x, bmax.y));
+        let br = self.cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
+        let r = Rect::from_two_pos(tl, br);
+        let cx = r.center().x;
+        let cy = r.center().y;
+        let rot_knob = Pos2::new(cx, r.min.y - 24.0);
+
+        let handles = [
+            (TransformHandle::Rotate, rot_knob, 10.0_f32),
+            (TransformHandle::TopLeft, Pos2::new(r.min.x, r.min.y), 9.0),
+            (TransformHandle::TopRight, Pos2::new(r.max.x, r.min.y), 9.0),
+            (TransformHandle::BottomLeft, Pos2::new(r.min.x, r.max.y), 9.0),
+            (TransformHandle::BottomRight, Pos2::new(r.max.x, r.max.y), 9.0),
+            (TransformHandle::Top, Pos2::new(cx, r.min.y), 8.5),
+            (TransformHandle::Bottom, Pos2::new(cx, r.max.y), 8.5),
+            (TransformHandle::Left, Pos2::new(r.min.x, cy), 8.5),
+            (TransformHandle::Right, Pos2::new(r.max.x, cy), 8.5),
+        ];
+        for (h, pos, rad) in handles {
+            if sp.distance(pos) <= rad {
+                return Some(h);
+            }
+        }
+        // Corner outer rotation halos (like Illustrator/Photoshop when hovering just outside corners)
+        for corner in [
+            Pos2::new(r.min.x, r.min.y),
+            Pos2::new(r.max.x, r.min.y),
+            Pos2::new(r.min.x, r.max.y),
+            Pos2::new(r.max.x, r.max.y),
+        ] {
+            let d = sp.distance(corner);
+            if d > 9.0 && d <= 22.0 && !r.contains(sp) {
+                return Some(TransformHandle::Rotate);
+            }
+        }
+        if r.expand(3.0).contains(sp) {
+            return Some(TransformHandle::Move);
+        }
+        None
+    }
+
+    /// Applies live scale / rotate / move transformation from `self.transform_drag` snapshot.
+    fn apply_transform_drag(&mut self, world_cur: Vec2, ctrl: bool, shift: bool) {
+        let Some(drag) = self.transform_drag.clone() else { return };
+        let bmin = drag.orig_min;
+        let bmax = drag.orig_max;
+        let center = Vec2::new(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y));
+        let orig_w = (bmax.x - bmin.x).max(0.5);
+        let orig_h = (bmax.y - bmin.y).max(0.5);
+
+        match drag.handle {
+            TransformHandle::Rotate => {
+                let cur_ang = (world_cur.y - center.y).atan2(world_cur.x - center.x);
+                let mut deg = (cur_ang - drag.start_angle_rad).to_degrees();
+                while deg > 180.0 { deg -= 360.0; }
+                while deg <= -180.0 { deg += 360.0; }
+                if shift {
+                    deg = (deg / 15.0).round() * 15.0;
+                } else if ctrl {
+                    deg = (deg / 5.0).round() * 5.0;
+                }
+                let rad = deg.to_radians();
+                for &(id, op1, op2) in &drag.orig_segs {
+                    if let Some(idx) = self.doc.find_segment_index(id) {
+                        self.doc.segments[idx].p1 = op1.rotate_around(center, rad);
+                        self.doc.segments[idx].p2 = op2.rotate_around(center, rad);
+                    }
+                }
+                if let Some(d_mut) = &mut self.transform_drag {
+                    d_mut.last_angle_deg = deg;
+                }
+                self.doc.mark_changed();
+                self.status = format!("Transformar · Rotar {deg:+.1}° (Shift: 15° · Ctrl: 5°).");
+            }
+            TransformHandle::Move => {
+                let mut d = world_cur.sub(drag.start_world);
+                if self.ortho_mode || shift {
+                    d = geometry::snap_ortho_45(Vec2::ZERO, d);
+                }
+                d = geometry::quantize_vec2_half_mm(d);
+                for &(id, op1, op2) in &drag.orig_segs {
+                    if let Some(idx) = self.doc.find_segment_index(id) {
+                        self.doc.segments[idx].p1 = op1.add(d);
+                        self.doc.segments[idx].p2 = op2.add(d);
+                    }
+                }
+                self.doc.mark_changed();
+                self.status = format!("Transformar · Mover ΔX {:+.1} · ΔY {:+.1} mm.", d.x, d.y);
+            }
+            h => {
+                // Opposite anchor corner/edge
+                let ax = match h {
+                    TransformHandle::TopLeft | TransformHandle::Left | TransformHandle::BottomLeft => bmax.x,
+                    TransformHandle::TopRight | TransformHandle::Right | TransformHandle::BottomRight => bmin.x,
+                    _ => center.x,
+                };
+                let ay = match h {
+                    TransformHandle::TopLeft | TransformHandle::Top | TransformHandle::TopRight => bmin.y,
+                    TransformHandle::BottomLeft | TransformHandle::Bottom | TransformHandle::BottomRight => bmax.y,
+                    _ => center.y,
+                };
+                let affects_x = !matches!(h, TransformHandle::Top | TransformHandle::Bottom);
+                let affects_y = !matches!(h, TransformHandle::Left | TransformHandle::Right);
+
+                let mut sx = 1.0_f64;
+                let mut sy = 1.0_f64;
+                if affects_x {
+                    let sign = if ax == bmin.x { 1.0 } else { -1.0 };
+                    let new_w = geometry::quantize_positive_half_mm(((world_cur.x - ax) * sign).max(1.0));
+                    sx = new_w / orig_w;
+                }
+                if affects_y {
+                    let sign = if ay == bmin.y { 1.0 } else { -1.0 };
+                    let new_h = geometry::quantize_positive_half_mm(((world_cur.y - ay) * sign).max(1.0));
+                    sy = new_h / orig_h;
+                }
+                if shift && affects_x && affects_y {
+                    let uniform = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy };
+                    sx = uniform;
+                    sy = uniform;
+                }
+                for &(id, op1, op2) in &drag.orig_segs {
+                    if let Some(idx) = self.doc.find_segment_index(id) {
+                        self.doc.segments[idx].p1 = Vec2::new(ax + (op1.x - ax) * sx, ay + (op1.y - ay) * sy);
+                        self.doc.segments[idx].p2 = Vec2::new(ax + (op2.x - ax) * sx, ay + (op2.y - ay) * sy);
+                    }
+                }
+                self.doc.mark_changed();
+                self.status = format!(
+                    "Transformar · {:.1} × {:.1} mm ({:.0}% × {:.0}%){}",
+                    orig_w * sx,
+                    orig_h * sy,
+                    sx * 100.0,
+                    sy * 100.0,
+                    if shift { " [Proporcional]" } else { "" }
+                );
+            }
+        }
+    }
+
     fn compute_array_angle(&self, center: Vec2, ids: &[u64], cur: Vec2, ctrl: bool, shift: bool) -> f64 {
         if self.array_use_angle {
             return self.array_angle_deg;
@@ -861,6 +1103,7 @@ impl CadApp {
             self.stretch_focus_input = false;
             self.move_use_dist = false;
             self.move_repeat_armed = false;
+            self.transform_drag = None;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
             return;
@@ -872,6 +1115,7 @@ impl CadApp {
             if self.typed_buf.is_empty() {
                 self.move_use_dist = false;
                 self.line_use_len = false;
+                self.circle_use_radius = false;
                 self.parallel_use_dist = false;
                 self.tangent_use_radius = false;
             } else if let Ok(val) = self.typed_buf.parse::<f64>() {
@@ -884,6 +1128,10 @@ impl CadApp {
                         Tool::Line => {
                             self.line_len_mm = val;
                             self.line_use_len = true;
+                        }
+                        Tool::Circle => {
+                            self.circle_radius_mm = val;
+                            self.circle_use_radius = true;
                         }
                         Tool::Parallel => {
                             self.parallel_dist_mm = val;
@@ -998,20 +1246,42 @@ impl CadApp {
                                         self.line_use_len = true;
                                     }
                                 }
+                                Tool::Circle if matches!(self.draft, Some(Draft::CircleCenter(_))) => {
+                                    if val > 0.0 {
+                                        self.circle_radius_mm = val;
+                                        self.circle_use_radius = true;
+                                        let q = geometry::quantize_positive_half_mm(val);
+                                        self.status = format!(
+                                            "Círculo · Radio R = {q:.1} mm (Enter o clic para crear)."
+                                        );
+                                    }
+                                }
                                 Tool::Move if matches!(self.draft, Some(Draft::Move { .. })) => {
                                     if val > 0.0 {
                                         self.move_dist_mm = val;
                                         self.move_use_dist = true;
                                         let q = geometry::quantize_positive_half_mm(val);
-                                        self.status = format!(
-                                            "Distancia introducida: {q:.1} mm (paso 0,5 mm · Enter o clic para aplicar)."
-                                        );
+                                        if let Some(Draft::Move { mode: MoveMode::Slide, fixed_pt, end_pt, .. }) = self.draft {
+                                            if let Some((new_len, sdelta, _)) = self.compute_slide_length(fixed_pt, end_pt, self.last_world_mouse) {
+                                                self.status = format!(
+                                                    "Prolongar (G×3): {sdelta:+.1} mm → L = {new_len:.1} mm (Enter o clic)."
+                                                );
+                                            }
+                                        } else {
+                                            self.status = format!(
+                                                "Distancia introducida: {q:.1} mm (paso 0,5 mm · Enter o clic para aplicar)."
+                                            );
+                                        }
                                     }
                                 }
-                                Tool::Parallel if matches!(self.draft, Some(Draft::ParallelSeg(_) | Draft::ParallelGuide(_))) => {
+                                Tool::Parallel if matches!(self.draft, Some(Draft::ParallelSeg(_) | Draft::ParallelGuide(_) | Draft::ParallelContour { .. })) => {
                                     if val > 0.0 {
                                         self.parallel_dist_mm = val;
                                         self.parallel_use_dist = true;
+                                        let q = geometry::quantize_positive_half_mm(val);
+                                        self.status = format!(
+                                            "Contorno · Distancia = {q:.1} mm (Enter o clic para crear)."
+                                        );
                                     }
                                 }
                                 Tool::Tangent if matches!(&self.draft, Some(Draft::TangentTraces(v)) if v.len() == 2) => {
@@ -1057,6 +1327,25 @@ impl CadApp {
                 self.cam_3d.auto_fitted = false;
             }
             self.status = "Vista encuadrada al contenido (Q).".into();
+            return;
+        }
+        // Z: Zoom apuntando al cursor en incrementos como la ruleta del ratón (Shift+Z: alejar)
+        if ctx.input(|i| i.key_pressed(Key::Z)) {
+            if let Some(rect) = self.last_canvas_rect {
+                let target = self.last_screen_mouse.unwrap_or_else(|| rect.center());
+                let factor = if shift { 1.0 / 1.12 } else { 1.12 };
+                self.cam.zoom_at(rect, target, factor);
+                self.status = format!(
+                    "Zoom {:.0}% (Z: acercar · Shift+Z: alejar).",
+                    (self.cam.zoom / 2.2) * 100.0
+                );
+            }
+            return;
+        }
+        // C: Herramienta Círculo (clic centro, estirar y teclear radio directamente)
+        if ctx.input(|i| i.key_pressed(Key::C)) {
+            self.set_tool(Tool::Circle);
+            self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic).".into();
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::G)) {
@@ -1265,12 +1554,29 @@ impl CadApp {
                 self.move_use_dist = false;
                 self.status = format!("{} elemento(s) movido(s) {dist:.1} mm.", ns + ng);
             }
+            Some(Draft::CircleCenter(center)) if self.circle_use_radius => {
+                let r = geometry::quantize_positive_half_mm(self.circle_radius_mm);
+                self.circle_radius_mm = r;
+                let col = self.current_stroke_color();
+                self.doc.push_undo();
+                match geometry::add_circle(&mut self.doc, center, r, self.active_kind, col) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.circle_use_radius = false;
+                        self.status = format!("Círculo R = {r:.1} mm creado.");
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
             Some(Draft::Move {
                 single_id: Some(sid),
                 move_p1,
                 fixed_pt,
                 end_pt,
-                mode: MoveMode::Endpoint | MoveMode::Slide,
+                mode: MoveMode::Endpoint,
                 ..
             }) if self.move_use_dist => {
                 let len = geometry::quantize_positive_half_mm(self.move_dist_mm);
@@ -1286,6 +1592,74 @@ impl CadApp {
                     }
                     Err(e) => {
                         self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Some(Draft::Move {
+                single_id: Some(sid),
+                move_p1,
+                fixed_pt,
+                end_pt,
+                mode: MoveMode::Slide,
+                ..
+            }) if self.move_use_dist => {
+                if let Some((new_len, sdelta, target)) =
+                    self.compute_slide_length(fixed_pt, end_pt, self.last_world_mouse)
+                {
+                    self.doc.push_undo();
+                    match geometry::move_segment_endpoint(&mut self.doc, sid, move_p1, target) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.selected.clear();
+                            self.move_use_dist = false;
+                            self.status = format!(
+                                "Prolongar (G×3): {sdelta:+.1} mm aplicado (L = {new_len:.1} mm)."
+                            );
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                }
+            }
+            Some(Draft::ParallelContour {
+                polygon,
+                kind,
+                stroke_color,
+                group,
+            }) => {
+                let inside = geometry::point_in_polygon_2d(self.last_world_mouse, &polygon);
+                let sign = if inside { -1.0 } else { 1.0 };
+                let dist = if self.parallel_use_dist {
+                    geometry::quantize_positive_half_mm(self.parallel_dist_mm)
+                } else {
+                    geometry::quantize_positive_half_mm(geometry::dist_point_to_polygon_boundary(
+                        self.last_world_mouse,
+                        &polygon,
+                    ))
+                };
+                match geometry::offset_closed_polygon(&polygon, sign * dist) {
+                    Ok(new_poly) => {
+                        self.doc.push_undo();
+                        geometry::add_polygon_contour(&mut self.doc, &new_poly, kind, stroke_color, group);
+                        self.parallel_dist_mm = dist;
+                        self.parallel_use_dist = false;
+                        self.draft = if self.parallel_repeat {
+                            Some(Draft::ParallelContour {
+                                polygon: new_poly,
+                                kind,
+                                stroke_color,
+                                group,
+                            })
+                        } else {
+                            None
+                        };
+                        let side = if inside { "interior" } else { "exterior" };
+                        self.status = format!("Contorno {side} creado a {dist:.1} mm.");
+                    }
+                    Err(e) => {
                         self.status = e;
                     }
                 }
@@ -1572,7 +1946,27 @@ impl CadApp {
                 }
             }
             Tool::Circle => {
-                if self.circle_use_radius {
+                if let Some(Draft::CircleCenter(center)) = self.draft {
+                    let r = if self.circle_use_radius {
+                        geometry::quantize_positive_half_mm(self.circle_radius_mm)
+                    } else {
+                        geometry::quantize_positive_half_mm(center.dist(world_snap))
+                    };
+                    self.circle_radius_mm = r;
+                    let col = self.current_stroke_color();
+                    self.doc.push_undo();
+                    match geometry::add_circle(&mut self.doc, center, r, self.active_kind, col) {
+                        Ok(_) => {
+                            self.draft = None;
+                            self.circle_use_radius = false;
+                            self.status = format!("Círculo R = {r:.1} mm creado.");
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
+                    }
+                } else if self.circle_use_radius {
                     let r = geometry::quantize_positive_half_mm(self.circle_radius_mm);
                     self.circle_radius_mm = r;
                     let col = self.current_stroke_color();
@@ -1584,23 +1978,9 @@ impl CadApp {
                             self.status = e;
                         }
                     }
-                } else if let Some(Draft::CircleCenter(center)) = self.draft {
-                    let r = geometry::quantize_positive_half_mm(center.dist(world_snap));
-                    let col = self.current_stroke_color();
-                    self.doc.push_undo();
-                    match geometry::add_circle(&mut self.doc, center, r, self.active_kind, col) {
-                        Ok(_) => {
-                            self.draft = None;
-                            self.status = format!("Círculo R = {r:.1} mm creado.");
-                        }
-                        Err(e) => {
-                            self.doc.undo();
-                            self.status = e;
-                        }
-                    }
                 } else {
                     self.draft = Some(Draft::CircleCenter(world_snap));
-                    self.status = "Centro del círculo fijado. Clic en el borde para definir el radio.".into();
+                    self.status = "Centro del círculo fijado. Estira y escribe el radio + Enter (o 2º clic).".into();
                 }
             }
             Tool::Handle => {
@@ -1681,6 +2061,46 @@ impl CadApp {
             }
             Tool::Parallel => {
                 match self.draft.clone() {
+                    Some(Draft::ParallelContour {
+                        polygon,
+                        kind,
+                        stroke_color,
+                        group,
+                    }) => {
+                        let inside = geometry::point_in_polygon_2d(world_raw, &polygon);
+                        let sign = if inside { -1.0 } else { 1.0 };
+                        let dist = if self.parallel_use_dist {
+                            geometry::quantize_positive_half_mm(self.parallel_dist_mm)
+                        } else {
+                            geometry::quantize_positive_half_mm(geometry::dist_point_to_polygon_boundary(
+                                world_raw,
+                                &polygon,
+                            ))
+                        };
+                        match geometry::offset_closed_polygon(&polygon, sign * dist) {
+                            Ok(new_poly) => {
+                                self.doc.push_undo();
+                                geometry::add_polygon_contour(&mut self.doc, &new_poly, kind, stroke_color, group);
+                                self.parallel_dist_mm = dist;
+                                self.parallel_use_dist = false;
+                                self.draft = if self.parallel_repeat {
+                                    Some(Draft::ParallelContour {
+                                        polygon: new_poly,
+                                        kind,
+                                        stroke_color,
+                                        group,
+                                    })
+                                } else {
+                                    None
+                                };
+                                let side = if inside { "interior" } else { "exterior" };
+                                self.status = format!("Contorno {side} creado a {dist:.1} mm.");
+                            }
+                            Err(e) => {
+                                self.status = e;
+                            }
+                        }
+                    }
                     Some(Draft::ParallelSeg(id)) => {
                         if let Some(idx) = self.doc.find_segment_index(id) {
                             let seg = self.doc.segments[idx].clone();
@@ -1706,7 +2126,7 @@ impl CadApp {
                                 } else {
                                     None
                                 };
-                                self.status = format!("Paralelo creado a {dist:.1} mm. (Ctrl+Shift+S para repetir)");
+                                self.status = format!("Contorno/Paralelo creado a {dist:.1} mm. (Ctrl+Shift+S para repetir)");
                             }
                         }
                     }
@@ -1740,16 +2160,44 @@ impl CadApp {
                         }
                     }
                     _ => {
+                        // 1. Check if clicking near a segment that belongs to a closed figure/loop (e.g. rectangle, circle, handle)
+                        self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
                         if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, false) {
                             if is_guide {
                                 self.draft = Some(Draft::ParallelGuide(id));
                                 self.status = "Guía seleccionada. Clic en el lado deseado o escribe distancia + Enter.".into();
+                            } else if let Some(poly) = geometry::extract_closed_loop_for_segment(&self.doc, id, 0.45) {
+                                let (kind, stroke_color, group) = self
+                                    .doc
+                                    .find_segment_index(id)
+                                    .map(|idx| {
+                                        let s = &self.doc.segments[idx];
+                                        (s.kind, s.stroke_color, s.group_id.is_some())
+                                    })
+                                    .unwrap_or((self.active_kind, self.current_stroke_color(), false));
+                                self.draft = Some(Draft::ParallelContour {
+                                    polygon: poly,
+                                    kind,
+                                    stroke_color,
+                                    group,
+                                });
+                                self.status = "Figura cerrada detectada. Mueve hacia afuera o adentro y haz clic (o escribe distancia + Enter).".into();
                             } else {
                                 self.draft = Some(Draft::ParallelSeg(id));
-                                self.status = "Referencia seleccionada. Clic en el lado deseado o escribe distancia + Enter.".into();
+                                self.status = "Trazo abierto seleccionado. Clic en el lado deseado o escribe distancia + Enter.".into();
                             }
+                        } else if let Some(fid) = self.planar.face_at_point(world_raw) {
+                            // 2. Clicked directly inside a closed island / face!
+                            let poly = self.planar.faces[fid].polygon.clone();
+                            self.draft = Some(Draft::ParallelContour {
+                                polygon: poly,
+                                kind: self.active_kind,
+                                stroke_color: self.current_stroke_color(),
+                                group: false,
+                            });
+                            self.status = "Isla/figura cerrada detectada. Mueve hacia afuera o adentro y haz clic (o escribe distancia + Enter).".into();
                         } else {
-                            self.status = "Haz clic cerca de una línea o guía.".into();
+                            self.status = "Contorno: haz clic dentro de una isla/figura cerrada o sobre un trazo.".into();
                         }
                     }
                 }
@@ -1906,20 +2354,18 @@ impl CadApp {
                         }
                         MoveMode::Slide => {
                             if let Some(sid) = single_id {
-                                if let Some(u) = end_pt.sub(fixed_pt).normalized() {
+                                if let Some((new_len, sdelta, target)) =
+                                    self.compute_slide_length(fixed_pt, end_pt, world_snap)
+                                {
                                     self.doc.push_undo();
-                                    let proj = if self.move_use_dist {
-                                        geometry::quantize_positive_half_mm(self.move_dist_mm)
-                                    } else {
-                                        geometry::quantize_positive_half_mm(world_snap.sub(fixed_pt).dot(u))
-                                    };
-                                    let target = fixed_pt.add(u.scale(proj));
                                     match geometry::move_segment_endpoint(&mut self.doc, sid, move_p1, target) {
                                         Ok(_) => {
                                             self.draft = None;
                                             self.selected.clear();
                                             self.move_use_dist = false;
-                                            self.status = format!("Trazo prolongado (L = {proj:.1} mm, ángulo conservado).");
+                                            self.status = format!(
+                                                "Prolongar (G×3): {sdelta:+.1} mm (L = {new_len:.1} mm, ángulo conservado)."
+                                            );
                                         }
                                         Err(e) => { self.doc.undo(); self.status = e; }
                                     }
@@ -2222,6 +2668,39 @@ impl CadApp {
                     Err(e) => { self.doc.undo(); self.status = e; }
                 }
             }
+            Tool::Transform => {
+                // Clicking outside the transform box selects a segment/group/circle so its transform box appears immediately
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                    if ctrl {
+                        if !self.selected.remove(&id) {
+                            self.selected.insert(id);
+                        }
+                    } else if shift {
+                        let added = geometry::select_progressive_connected(&self.doc, &self.selected, id, world_raw, 0.5);
+                        self.selected.extend(added);
+                    } else {
+                        self.selected.clear();
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            if let Some(gid) = self.doc.segments[idx].group_id {
+                                for s in &self.doc.segments {
+                                    if s.group_id == Some(gid) {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                            } else {
+                                self.selected.insert(id);
+                            }
+                        }
+                    }
+                    self.status = format!(
+                        "Transformar ({} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar.",
+                        self.selected.len()
+                    );
+                } else {
+                    self.selected.clear();
+                    self.status = "Transformar: selecciona trazos, grupos o círculos (clic o cuadro).".into();
+                }
+            }
             Tool::Group | Tool::ErasePartial | Tool::Stretch | Tool::Zoom => {}
         }
     }
@@ -2276,9 +2755,71 @@ impl CadApp {
             }
             Tool::Array if self.draft.is_none() => {
                 let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
-                p.circle_stroke(s0, 6.0, Stroke::new(1.6, yellow));
+                p.circle_stroke(s0, 6.0, Stroke::new(1.6_f32, yellow));
                 p.text(s0 + EguiVec2::new(12.0, -8.0), Align2::LEFT_BOTTOM, format!("Centro de giro ({:.1}, {:.1})", world_cur.x, world_cur.y), FontId::proportional(11.5), yellow);
                 return;
+            }
+            Tool::Transform => {
+                if let Some((bmin, bmax)) = self.selected_segments_bbox() {
+                    let tl = self.cam.world_to_screen(canvas_rect, Vec2::new(bmin.x, bmax.y));
+                    let br = self.cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
+                    let r = Rect::from_two_pos(tl, br);
+                    let cx = r.center().x;
+                    let cy = r.center().y;
+                    let frame_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                    let handle_border = Stroke::new(1.5_f32, Color32::from_rgb(0x02, 0x84, 0xc7));
+
+                    // Virtual bounding frame
+                    p.rect_stroke(r, 0.0, Stroke::new(1.4_f32, frame_col), egui::StrokeKind::Middle);
+
+                    // Top rotation stem & circular handle
+                    let top_mid = Pos2::new(cx, r.min.y);
+                    let rot_knob = Pos2::new(cx, r.min.y - 24.0);
+                    p.line_segment([top_mid, rot_knob], Stroke::new(1.3_f32, frame_col));
+                    p.circle_filled(rot_knob, 5.0, Color32::WHITE);
+                    p.circle_stroke(rot_knob, 5.0, handle_border);
+
+                    // Center pivot crosshair
+                    p.line_segment([Pos2::new(cx - 5.0, cy), Pos2::new(cx + 5.0, cy)], Stroke::new(1.1_f32, frame_col));
+                    p.line_segment([Pos2::new(cx, cy - 5.0), Pos2::new(cx, cy + 5.0)], Stroke::new(1.1_f32, frame_col));
+
+                    // 8 white square resize handles (corners + edge midpoints)
+                    let pts = [
+                        Pos2::new(r.min.x, r.min.y),
+                        Pos2::new(cx, r.min.y),
+                        Pos2::new(r.max.x, r.min.y),
+                        Pos2::new(r.min.x, cy),
+                        Pos2::new(r.max.x, cy),
+                        Pos2::new(r.min.x, r.max.y),
+                        Pos2::new(cx, r.max.y),
+                        Pos2::new(r.max.x, r.max.y),
+                    ];
+                    for pt in pts {
+                        let hr = Rect::from_center_size(pt, EguiVec2::splat(8.0));
+                        p.rect_filled(hr, 1.0, Color32::WHITE);
+                        p.rect_stroke(hr, 1.0, handle_border, egui::StrokeKind::Middle);
+                    }
+
+                    // Dimensions / live rotation badge
+                    let w_mm = bmax.x - bmin.x;
+                    let h_mm = bmax.y - bmin.y;
+                    let badge = if let Some(drag) = &self.transform_drag {
+                        if drag.handle == TransformHandle::Rotate {
+                            format!("{:.1}° · {:.1} × {:.1} mm", drag.last_angle_deg, w_mm, h_mm)
+                        } else {
+                            format!("{w_mm:.1} × {h_mm:.1} mm")
+                        }
+                    } else {
+                        format!("{w_mm:.1} × {h_mm:.1} mm")
+                    };
+                    p.text(
+                        Pos2::new(cx, r.max.y + 10.0),
+                        Align2::CENTER_TOP,
+                        badge,
+                        FontId::proportional(12.0),
+                        frame_col,
+                    );
+                }
             }
             _ => {}
         }
@@ -2353,10 +2894,21 @@ impl CadApp {
             }
             Draft::CircleCenter(center) => {
                 let c = self.cam.world_to_screen(canvas_rect, *center);
-                let rad_mm = center.dist(world_cur);
+                let rad_mm = if self.circle_use_radius {
+                    geometry::quantize_positive_half_mm(self.circle_radius_mm)
+                } else {
+                    geometry::quantize_positive_half_mm(center.dist(world_cur))
+                };
                 let rad_px = (rad_mm * self.cam.zoom) as f32;
-                p.circle_stroke(c, rad_px, Stroke::new(1.6, active_col));
-                p.text(self.cam.world_to_screen(canvas_rect, world_cur) + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("R {rad_mm:.1} mm"), FontId::proportional(12.0), Color32::WHITE);
+                p.circle_stroke(c, rad_px, Stroke::new(1.7_f32, active_col));
+                let tag = if self.circle_use_radius { " [teclado · Enter o clic]" } else { "" };
+                p.text(
+                    self.cam.world_to_screen(canvas_rect, world_cur) + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("R {rad_mm:.1} mm{tag}"),
+                    FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
             }
             Draft::DimStart(start) => {
                 let d = world_cur.sub(*start);
@@ -2396,6 +2948,35 @@ impl CadApp {
                             }
                         }
                     }
+                }
+            }
+            Draft::ParallelContour { polygon, .. } => {
+                let inside = geometry::point_in_polygon_2d(self.last_world_mouse, polygon);
+                let sign = if inside { -1.0 } else { 1.0 };
+                let dist = if self.parallel_use_dist {
+                    geometry::quantize_positive_half_mm(self.parallel_dist_mm)
+                } else {
+                    geometry::quantize_positive_half_mm(geometry::dist_point_to_polygon_boundary(
+                        self.last_world_mouse,
+                        polygon,
+                    ))
+                };
+                if let Ok(off_poly) = geometry::offset_closed_polygon(polygon, sign * dist) {
+                    let col = if inside { Color32::from_rgb(0xf4, 0x72, 0xb6) } else { cyan };
+                    for i in 0..off_poly.len() {
+                        let a = self.cam.world_to_screen(canvas_rect, off_poly[i]);
+                        let b = self.cam.world_to_screen(canvas_rect, off_poly[(i + 1) % off_poly.len()]);
+                        draw_dashed_line(&p, a, b, Stroke::new(2.0_f32, col), 6.0, 4.0);
+                    }
+                    let side = if inside { "interior -" } else { "exterior +" };
+                    let typed = if self.parallel_use_dist { " [teclado]" } else { "" };
+                    p.text(
+                        self.cam.world_to_screen(canvas_rect, self.last_world_mouse) + EguiVec2::new(10.0, -8.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("Contorno {side}{dist:.1} mm{typed}"),
+                        FontId::proportional(12.5),
+                        col,
+                    );
                 }
             }
             Draft::ParallelSeg(id) => {
@@ -2641,18 +3222,25 @@ impl CadApp {
                 }
                 MoveMode::Slide => {
                     if let Some(u) = end_pt.sub(*fixed_pt).normalized() {
-                        let orig_len = fixed_pt.dist(*end_pt);
-                        let proj = world_cur.sub(*fixed_pt).dot(u).max(0.1);
-                        let target = fixed_pt.add(u.scale(proj));
-                        let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
-                        let n = self.cam.world_to_screen(canvas_rect, target);
-                        let ray_dir = EguiVec2::new(u.x as f32, -(u.y as f32));
-                        draw_dashed_line(&p, f - ray_dir * diag, f + ray_dir * diag, Stroke::new(1.1, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 90)), 4.0, 4.0);
-                        draw_dashed_line(&p, f, n, Stroke::new(2.2, cyan), 6.0, 4.0);
-                        p.circle_filled(f, 4.0, Color32::WHITE);
-                        p.circle_filled(n, 4.5, cyan);
-                        let dl = proj - orig_len;
-                        p.text(n + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Prolongar (G×3): {dl:+.1} mm (L {proj:.1} mm)"), FontId::proportional(12.0), cyan);
+                        if let Some((new_len, dl, target)) =
+                            self.compute_slide_length(*fixed_pt, *end_pt, world_cur)
+                        {
+                            let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
+                            let n = self.cam.world_to_screen(canvas_rect, target);
+                            let ray_dir = EguiVec2::new(u.x as f32, -(u.y as f32));
+                            draw_dashed_line(&p, f - ray_dir * diag, f + ray_dir * diag, Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 90)), 4.0, 4.0);
+                            draw_dashed_line(&p, f, n, Stroke::new(2.2_f32, cyan), 6.0, 4.0);
+                            p.circle_filled(f, 4.0, Color32::WHITE);
+                            p.circle_filled(n, 4.5, cyan);
+                            let tag = if self.move_use_dist { " [teclado]" } else { "" };
+                            p.text(
+                                n + EguiVec2::new(10.0, -8.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Prolongar (G×3): {dl:+.1} mm (L {new_len:.1} mm){tag}"),
+                                FontId::proportional(12.0),
+                                cyan,
+                            );
+                        }
                     }
                 }
             },
@@ -3845,8 +4433,8 @@ impl eframe::App for CadApp {
 
                 ui.add_space(4.0);
                 let row1 = [
-                    Tool::Select, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line, Tool::Pen,
-                    Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
+                    Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
+                    Tool::Pen, Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mirror,
                 ];
                 let row2 = [
@@ -3869,7 +4457,7 @@ impl eframe::App for CadApp {
                                     let accent = t.accent();
                                     let w = match t {
                                         Tool::ErasePartial => 112.0,
-                                        Tool::Array => 104.0,
+                                        Tool::Array | Tool::Transform => 104.0,
                                         _ => 92.0,
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
@@ -4172,12 +4760,14 @@ impl eframe::App for CadApp {
 
                     ui.separator();
                     let hint = match self.tool {
-                        Tool::Select => "Clic (incluso en vacío): trazo más cercano · Shift+clic: añadir unidos progresivamente · Ctrl+clic: sumar/quitar · Arrastrar: cuadro · Q: encuadrar.",
-                        Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×2/G×3: extremo/prolongar.",
+                        Tool::Select => "Clic (incluso en vacío): trazo más cercano · Shift+clic: añadir unidos progresivamente · Ctrl+clic: sumar/quitar · Arrastrar: cuadro · Z: zoom al cursor · Q: encuadrar.",
+                        Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
+                        Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
+                        Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
-                        Tool::Zoom => "Arrastra un rectángulo para enfocar zona · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
+                        Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · Shift u Ortogonal: 0°/45°/90° · Escribe cifra + Enter: longitud exacta.",
-                        Tool::Parallel => "P: 1º clic referencia · 2º clic o cifra + Enter para distancia.",
+                        Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro (1º giro sin copia) · Rueda: ampliar copias (0 = solo rotar) · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo tangente interior · 2 trazos + escribir radio + Enter: círculo R · Espacio: Círculo / Línea / Mover tangente.",
@@ -4518,6 +5108,7 @@ impl eframe::App for CadApp {
                 });
 
                 self.mouse_over_canvas = response.hovered();
+                self.last_canvas_rect = Some(canvas_rect);
                 self.last_screen_mouse = pointer_pos.filter(|p| canvas_rect.contains(*p));
 
                 let snap_tol_mm = 11.0 / self.cam.zoom.max(0.05);
@@ -4665,14 +5256,77 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Left-drag marquee for Select / Erase / ErasePartial / Stretch / Zoom
+                // Tool::Transform interactive bounding-box handles (scale, rotate, move)
+                let mut transform_handle_active = self.transform_drag.is_some();
+                if self.tool == Tool::Transform && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. })) {
+                    if let Some((bmin, bmax)) = self.selected_segments_bbox() {
+                        if let Some(sp) = self.last_screen_mouse {
+                            let hovered_h = self.hit_test_transform_handle(canvas_rect, bmin, bmax, sp);
+                            if let Some(h) = self.transform_drag.as_ref().map(|d| d.handle).or(hovered_h) {
+                                ctx.set_cursor_icon(match h {
+                                    TransformHandle::TopLeft | TransformHandle::BottomRight => CursorIcon::ResizeNwSe,
+                                    TransformHandle::TopRight | TransformHandle::BottomLeft => CursorIcon::ResizeNeSw,
+                                    TransformHandle::Top | TransformHandle::Bottom => CursorIcon::ResizeVertical,
+                                    TransformHandle::Left | TransformHandle::Right => CursorIcon::ResizeHorizontal,
+                                    TransformHandle::Rotate => CursorIcon::Grab,
+                                    TransformHandle::Move => CursorIcon::Move,
+                                });
+                            }
+                            if self.transform_drag.is_none()
+                                && response.hovered()
+                                && ctx.input(|i| i.pointer.primary_pressed())
+                            {
+                                if let Some(h) = hovered_h {
+                                    let orig_segs: Vec<(u64, Vec2, Vec2)> = self
+                                        .doc
+                                        .segments
+                                        .iter()
+                                        .filter(|s| self.selected.contains(&s.id))
+                                        .map(|s| (s.id, s.p1, s.p2))
+                                        .collect();
+                                    let center = Vec2::new(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y));
+                                    let start_world = self.cam.screen_to_world(canvas_rect, sp);
+                                    let start_angle_rad = (start_world.y - center.y).atan2(start_world.x - center.x);
+                                    self.doc.push_undo();
+                                    self.transform_drag = Some(TransformDragState {
+                                        handle: h,
+                                        orig_min: bmin,
+                                        orig_max: bmax,
+                                        orig_segs,
+                                        start_world,
+                                        start_angle_rad,
+                                        last_angle_deg: 0.0,
+                                    });
+                                    transform_handle_active = true;
+                                }
+                            }
+                        }
+                    }
+                    if self.transform_drag.is_some() {
+                        transform_handle_active = true;
+                        if ctx.input(|i| i.pointer.primary_down()) {
+                            if let Some(sp) = self.last_screen_mouse {
+                                let w = self.cam.screen_to_world(canvas_rect, sp);
+                                self.apply_transform_drag(w, ctrl, shift);
+                            }
+                        }
+                        if ctx.input(|i| i.pointer.primary_released()) {
+                            self.transform_drag = None;
+                        }
+                    }
+                }
+
+                // Left-drag marquee for Select / Transform (outside box) / Erase / ErasePartial / Stretch / Zoom
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
                 let marquee_tool = !self.picking_base
                     && !is_ruler_drag
                     && !is_parallel_repeat
-                    && (matches!(self.tool, Tool::Select | Tool::Erase | Tool::ErasePartial | Tool::Zoom)
-                        || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
+                    && !transform_handle_active
+                    && (matches!(
+                        self.tool,
+                        Tool::Select | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom
+                    ) || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
                         let w = self.cam.screen_to_world(canvas_rect, sp);
@@ -4693,13 +5347,21 @@ impl eframe::App for CadApp {
                             let min = Vec2::new(start.x.min(current.x), start.y.min(current.y));
                             let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
                             match self.tool {
-                                Tool::Select => {
+                                Tool::Select | Tool::Transform => {
                                     let seg_ids = self.spatial.segments_in_box(&self.doc, min, max);
-                                    let guide_ids = self.spatial.guides_in_box(&self.doc, min, max);
+                                    let guide_ids = if self.tool == Tool::Transform {
+                                        Vec::new()
+                                    } else {
+                                        self.spatial.guides_in_box(&self.doc, min, max)
+                                    };
                                     let n_s = seg_ids.len();
                                     let n_g = guide_ids.len();
                                     self.selected = seg_ids.into_iter().chain(guide_ids).collect();
-                                    self.status = if n_g > 0 {
+                                    self.status = if self.tool == Tool::Transform {
+                                        format!(
+                                            "Transformar ({n_s} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar."
+                                        )
+                                    } else if n_g > 0 {
                                         format!(
                                             "{n_s} trazo(s) y {n_g} guía(s) seleccionados. Pulsa G para mover o D/Supr para borrar."
                                         )
@@ -4778,8 +5440,9 @@ impl eframe::App for CadApp {
                 // - Marquee tools fire on release (or tiny drag <= 3.5px).
                 let primary_pressed = response.hovered()
                     && !is_ruler_drag
+                    && !transform_handle_active
                     && ctx.input(|i| i.pointer.primary_pressed());
-                let fire_primary = if is_ruler_drag {
+                let fire_primary = if is_ruler_drag || transform_handle_active {
                     false
                 } else if marquee_tool {
                     response.clicked_by(egui::PointerButton::Primary) || tiny_drag_as_click
@@ -4838,6 +5501,7 @@ impl eframe::App for CadApp {
                     self.dims_font_size,
                 );
                 if self.mouse_over_canvas
+                    || (self.tool == Tool::Transform && !self.selected.is_empty())
                     || matches!(
                         self.draft,
                         Some(
