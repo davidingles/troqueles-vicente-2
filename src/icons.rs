@@ -292,6 +292,17 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([top_mid, knob], thin);
             painter.circle_filled(knob, 2.0, col);
         }
+        Tool::Area => {
+            // Hatched closed polygon representing measured island area
+            let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.6, r * 1.35));
+            let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
+            painter.rect_filled(rr, 2.0, fill);
+            painter.rect_stroke(rr, 2.0, s, egui::StrokeKind::Middle);
+            // Diagonal area hatch lines inside
+            painter.line_segment([Pos2::new(rr.min.x + 2.0, rr.center().y), Pos2::new(rr.center().x, rr.min.y + 2.0)], thin);
+            painter.line_segment([Pos2::new(rr.min.x + 2.0, rr.max.y - 2.0), Pos2::new(rr.max.x - 2.0, rr.min.y + 2.0)], thin);
+            painter.line_segment([Pos2::new(rr.center().x, rr.max.y - 2.0), Pos2::new(rr.max.x - 2.0, rr.center().y)], thin);
+        }
     }
 }
 

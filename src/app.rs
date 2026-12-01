@@ -54,6 +54,7 @@ pub enum Tool {
     Zoom,
     Tangent,
     Transform,
+    Area,
 }
 
 impl Tool {
@@ -86,6 +87,7 @@ impl Tool {
             Tool::Zoom => "Zoom",
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
+            Tool::Area => "Área",
         }
     }
 
@@ -118,6 +120,7 @@ impl Tool {
             Tool::Zoom => Color32::from_rgb(0x60, 0xa5, 0xfa),
             Tool::Tangent => Color32::from_rgb(0xe8, 0x79, 0xf9),
             Tool::Transform => Color32::from_rgb(0x06, 0xb6, 0xd4),
+            Tool::Area => Color32::from_rgb(0x10, 0xb9, 0x81),
         }
     }
 }
@@ -180,6 +183,14 @@ pub struct ParallelRepeatState {
     pub ids: Vec<u64>,
     pub step_delta: Vec2,
     pub dist_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MeasuredArea {
+    pub polygon: Vec<Vec2>,
+    pub centroid: Vec2,
+    pub area_mm2: f64,
+    pub perimeter_mm: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +315,7 @@ pub struct CadApp {
     pub dim_scale: f32,
     pub dim_color: [u8; 3],
     pub transform_drag: Option<TransformDragState>,
+    pub measured_areas: Vec<MeasuredArea>,
     pub last_canvas_rect: Option<Rect>,
 
     // Direct keyboard numeric buffer
@@ -413,6 +425,7 @@ impl Default for CadApp {
             dim_scale: 1.0,
             dim_color: crate::model::default_dim_color(),
             transform_drag: None,
+            measured_areas: Vec::new(),
             last_canvas_rect: None,
             typed_buf: String::new(),
             last_world_mouse: Vec2::ZERO,
@@ -545,6 +558,53 @@ impl CadApp {
     /// Returns `(id, is_guide)` for the closest segment or guide at `pt`.
     /// When both exist within `hit_tol`, the closer one wins.
     /// If `fallback_any` is true and neither is within `hit_tol`, falls back to the nearest segment (or guide).
+    /// Measures the closed island (planar face or closed loop/circle) at `pt`.
+    fn measure_island_at(&self, pt: Vec2) -> Option<MeasuredArea> {
+        let poly_opt = if let Some(fid) = self.planar.face_at_point(pt) {
+            Some(self.planar.faces[fid].polygon.clone())
+        } else {
+            // Fallback: check if `pt` is inside any detected circle
+            let circles = geometry::detect_circles(&self.doc);
+            if let Some(c) = circles.iter().find(|c| pt.dist(c.center) <= c.radius) {
+                let steps = 64usize;
+                let pts: Vec<Vec2> = (0..steps)
+                    .map(|i| {
+                        let a = (i as f64) * std::f64::consts::TAU / (steps as f64);
+                        Vec2::new(c.center.x + c.radius * a.cos(), c.center.y + c.radius * a.sin())
+                    })
+                    .collect();
+                Some(pts)
+            } else {
+                None
+            }
+        };
+        let poly = poly_opt?;
+        if poly.len() < 3 {
+            return None;
+        }
+        let area_mm2 = geometry::polygon_signed_area(&poly).abs();
+        if area_mm2 < 0.1 {
+            return None;
+        }
+        let mut perim = 0.0;
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            perim += a.dist(b);
+            cx += a.x;
+            cy += a.y;
+        }
+        let n = poly.len() as f64;
+        Some(MeasuredArea {
+            polygon: poly,
+            centroid: Vec2::new(cx / n, cy / n),
+            area_mm2,
+            perimeter_mm: perim,
+        })
+    }
+
     fn print_document(&mut self) {
         if self.doc.segments.is_empty() {
             self.status = "No hay trazos para imprimir.".into();
@@ -3100,6 +3160,38 @@ impl CadApp {
                     }
                 }
             }
+            Tool::Area => {
+                self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+                if let Some(m) = self.measure_island_at(world_raw) {
+                    if !shift {
+                        self.measured_areas.clear();
+                    }
+                    let a_mm2 = m.area_mm2;
+                    let a_cm2 = a_mm2 / 100.0;
+                    let a_m2 = a_mm2 / 1_000_000.0;
+                    let perim = m.perimeter_mm;
+                    self.measured_areas.push(m);
+                    if self.measured_areas.len() > 1 {
+                        let tot: f64 = self.measured_areas.iter().map(|x| x.area_mm2).sum();
+                        self.status = format!(
+                            "Área acumulada ({} islas): {:.1} mm² · {:.2} cm² · {:.4} m²",
+                            self.measured_areas.len(),
+                            tot,
+                            tot / 100.0,
+                            tot / 1_000_000.0
+                        );
+                    } else {
+                        self.status = format!(
+                            "Área de la isla: {a_mm2:.1} mm² · {a_cm2:.2} cm² · {a_m2:.4} m² (Perímetro: {perim:.1} mm)"
+                        );
+                    }
+                } else {
+                    if !shift {
+                        self.measured_areas.clear();
+                    }
+                    self.status = "Haz clic dentro de una isla o figura cerrada para calcular su área.".into();
+                }
+            }
             Tool::Group | Tool::ErasePartial | Tool::Zoom => {}
         }
     }
@@ -3219,6 +3311,37 @@ impl CadApp {
                         frame_col,
                     );
                 }
+            }
+            Tool::Area => {
+                let em = Color32::from_rgb(0x10, 0xb9, 0x81);
+                let draw_island = |m: &MeasuredArea, stroke_col: Color32, alpha: u8| {
+                    let pts: Vec<Pos2> = m
+                        .polygon
+                        .iter()
+                        .map(|&pt| self.cam.world_to_screen(canvas_rect, pt))
+                        .collect();
+                    if pts.len() >= 3 {
+                        p.add(egui::Shape::closed_line(pts, Stroke::new(2.2_f32, stroke_col)));
+                        let cs = self.cam.world_to_screen(canvas_rect, m.centroid);
+                        let lbl = format!(
+                            "{:.1} mm²\n({:.2} cm² · {:.4} m²)",
+                            m.area_mm2,
+                            m.area_mm2 / 100.0,
+                            m.area_mm2 / 1_000_000.0
+                        );
+                        p.circle_filled(cs, 3.5, Color32::from_rgba_unmultiplied(stroke_col.r(), stroke_col.g(), stroke_col.b(), alpha));
+                        p.text(cs + EguiVec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, lbl, FontId::proportional(12.5), stroke_col);
+                    }
+                };
+                for m in &self.measured_areas {
+                    draw_island(m, em, 255);
+                }
+                if self.mouse_over_canvas {
+                    if let Some(hov) = self.measure_island_at(self.last_world_mouse) {
+                        draw_island(&hov, Color32::from_rgb(0x5e, 0xea, 0xd4), 190);
+                    }
+                }
+                return;
             }
             _ => {}
         }
@@ -5133,9 +5256,9 @@ impl eframe::App for CadApp {
                     Tool::Mirror,
                 ];
                 let row2 = [
-                    Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect, Tool::Extend,
-                    Tool::Trim, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase, Tool::ErasePartial,
-                    Tool::Zoom,
+                    Tool::Array, Tool::Tangent, Tool::Area, Tool::Group, Tool::SmartTrim, Tool::Intersect,
+                    Tool::Extend, Tool::Trim, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
+                    Tool::ErasePartial, Tool::Zoom,
                 ];
 
                 ui.horizontal(|ui| {
@@ -5606,6 +5729,33 @@ impl eframe::App for CadApp {
                         }
                         Tool::Scale => {
                             wheel_f64(ui, "Factor", &mut self.scale_factor, 0.1, 0.05, 100.0);
+                        }
+                        Tool::Area => {
+                            if !self.measured_areas.is_empty() {
+                                let tot_mm2: f64 = self.measured_areas.iter().map(|m| m.area_mm2).sum();
+                                let tot_perim: f64 = self.measured_areas.iter().map(|m| m.perimeter_mm).sum();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1} mm²  ·  {:.2} cm²  ·  {:.4} m²  (Perímetro: {:.1} mm)",
+                                        tot_mm2,
+                                        tot_mm2 / 100.0,
+                                        tot_mm2 / 1_000_000.0,
+                                        tot_perim
+                                    ))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(0x34, 0xd3, 0x99)),
+                                );
+                                if opt_action_btn(ui, "Limpiar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
+                                    self.measured_areas.clear();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Haz clic dentro de cualquier isla o figura cerrada (Shift+clic para sumar varias)")
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(0x5e, 0xea, 0xd4)),
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -6536,6 +6686,7 @@ impl eframe::App for CadApp {
                 );
                 if self.mouse_over_canvas
                     || (self.tool == Tool::Transform && !self.selected.is_empty())
+                    || (self.tool == Tool::Area && !self.measured_areas.is_empty())
                     || matches!(
                         self.draft,
                         Some(
