@@ -54,10 +54,35 @@ pub fn export_svg_1to1(doc: &Document) -> String {
     ));
     out.push_str("  <!-- Troqueles Vicente 2.0 — Escala 1:1 mm (1 unidad = 1 mm) -->\n");
 
+    let circles = crate::geometry::detect_circles(doc);
+    let mut circle_seg_ids = std::collections::HashSet::new();
+    for c in &circles {
+        for &sid in &c.seg_ids {
+            circle_seg_ids.insert(sid);
+        }
+    }
+
     // Cut layer
     out.push_str("  <g id=\"CUT\" fill=\"none\" stroke=\"#009ee3\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n");
+    for c in &circles {
+        let first_seg = c.seg_ids.first().and_then(|id| doc.find_segment_index(*id)).map(|i| &doc.segments[i]);
+        if first_seg.map_or(true, |s| s.kind == StrokeKind::Cut) {
+            let cx = c.center.x - min_x + margin;
+            let cy = max_y - c.center.y + margin;
+            let r = c.radius;
+            if let Some(Some([cr, cg, cb])) = first_seg.map(|s| s.stroke_color) {
+                out.push_str(&format!(
+                    "    <circle cx=\"{cx:.4}\" cy=\"{cy:.4}\" r=\"{r:.4}\" stroke=\"#{cr:02x}{cg:02x}{cb:02x}\"/>\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    <circle cx=\"{cx:.4}\" cy=\"{cy:.4}\" r=\"{r:.4}\"/>\n"
+                ));
+            }
+        }
+    }
     for s in &doc.segments {
-        if s.kind != StrokeKind::Cut {
+        if s.kind != StrokeKind::Cut || circle_seg_ids.contains(&s.id) {
             continue;
         }
         let x1 = s.p1.x - min_x + margin;
@@ -78,8 +103,19 @@ pub fn export_svg_1to1(doc: &Document) -> String {
 
     // Fold / Crease layer
     out.push_str("  <g id=\"CREASE\" fill=\"none\" stroke=\"#e5007d\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n");
+    for c in &circles {
+        let first_seg = c.seg_ids.first().and_then(|id| doc.find_segment_index(*id)).map(|i| &doc.segments[i]);
+        if first_seg.map_or(false, |s| s.kind == StrokeKind::Fold) {
+            let cx = c.center.x - min_x + margin;
+            let cy = max_y - c.center.y + margin;
+            let r = c.radius;
+            out.push_str(&format!(
+                "    <circle cx=\"{cx:.4}\" cy=\"{cy:.4}\" r=\"{r:.4}\"/>\n"
+            ));
+        }
+    }
     for s in &doc.segments {
-        if s.kind != StrokeKind::Fold {
+        if s.kind != StrokeKind::Fold || circle_seg_ids.contains(&s.id) {
             continue;
         }
         let x1 = s.p1.x - min_x + margin;
@@ -512,7 +548,31 @@ pub fn export_dxf_1to1(doc: &Document) -> String {
     );
     // Entities
     out.push_str("0\nSECTION\n2\nENTITIES\n");
+    let circles = crate::geometry::detect_circles(doc);
+    let mut circle_seg_ids = std::collections::HashSet::new();
+    for c in &circles {
+        for &sid in &c.seg_ids {
+            circle_seg_ids.insert(sid);
+        }
+        let kind = c
+            .seg_ids
+            .first()
+            .and_then(|id| doc.find_segment_index(*id))
+            .map(|i| doc.segments[i].kind)
+            .unwrap_or(StrokeKind::Cut);
+        let (layer, color) = match kind {
+            StrokeKind::Cut => ("CUT", 5),
+            StrokeKind::Fold => ("CREASE", 6),
+        };
+        out.push_str(&format!(
+            "0\nCIRCLE\n8\n{layer}\n62\n{color}\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n40\n{:.4}\n",
+            c.center.x, c.center.y, c.radius
+        ));
+    }
     for s in &doc.segments {
+        if circle_seg_ids.contains(&s.id) {
+            continue;
+        }
         let (layer, color) = match s.kind {
             StrokeKind::Cut => ("CUT", 5),
             StrokeKind::Fold => ("CREASE", 6),

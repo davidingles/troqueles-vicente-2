@@ -541,7 +541,15 @@ pub fn draw_cad_scene(
         );
     }
 
-    // 6. Segments (with frustum culling — drawn ON TOP of dimensions & guides)
+    // 6. Segments & True Smooth Circles (drawn ON TOP of dimensions & guides)
+    let circles = crate::geometry::detect_circles(doc);
+    let mut circle_seg_ids: HashSet<u64> = HashSet::new();
+    for c in &circles {
+        for &sid in &c.seg_ids {
+            circle_seg_ids.insert(sid);
+        }
+    }
+
     let margin = 10.0 / cam.zoom.max(0.05);
     let c_min_x = min_wx - margin;
     let c_max_x = max_wx + margin;
@@ -549,6 +557,9 @@ pub fn draw_cad_scene(
     let c_max_y = max_wy + margin;
 
     for seg in &doc.segments {
+        if circle_seg_ids.contains(&seg.id) {
+            continue; // Rendered below as a true mathematical GPU circle (zero facets!)
+        }
         let sx_min = seg.p1.x.min(seg.p2.x);
         let sx_max = seg.p1.x.max(seg.p2.x);
         let sy_min = seg.p1.y.min(seg.p2.y);
@@ -568,6 +579,34 @@ pub fn draw_cad_scene(
             p.line_segment([a, b], Stroke::new(2.4_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)));
         } else {
             p.line_segment([a, b], Stroke::new(1.35_f32, base_col));
+        }
+    }
+
+    // Render detected circles as TRUE smooth curves (zero straight-line facets at any zoom!)
+    for c in &circles {
+        if c.center.x + c.radius < c_min_x
+            || c.center.x - c.radius > c_max_x
+            || c.center.y + c.radius < c_min_y
+            || c.center.y - c.radius > c_max_y
+        {
+            continue;
+        }
+        let cs = cam.world_to_screen(canvas_rect, c.center);
+        let r_px = (c.radius * cam.zoom) as f32;
+        let is_sel = c.seg_ids.iter().any(|id| selected_ids.contains(id));
+        let rgb = c
+            .seg_ids
+            .first()
+            .and_then(|id| doc.find_segment_index(*id))
+            .map(|idx| doc.segments[idx].effective_rgb())
+            .unwrap_or_else(|| StrokeKind::Cut.default_rgb());
+        let base_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        if is_sel {
+            let halo = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 72);
+            p.circle_stroke(cs, r_px, Stroke::new(6.0_f32, halo));
+            p.circle_stroke(cs, r_px, Stroke::new(2.4_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)));
+        } else {
+            p.circle_stroke(cs, r_px, Stroke::new(1.35_f32, base_col));
         }
     }
 }

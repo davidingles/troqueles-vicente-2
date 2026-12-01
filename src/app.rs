@@ -68,7 +68,7 @@ impl Tool {
             Tool::Rect => "Rectángulo",
             Tool::Circle => "Círculo",
             Tool::Handle => "Asa",
-            Tool::StrokeColor => "Trazo",
+            Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
             Tool::Mirror => "Espejo",
@@ -182,6 +182,14 @@ pub struct ParallelRepeatState {
     pub dist_mm: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenDragTarget {
+    NewNode(usize),
+    Anchor(usize),
+    HandleIn(usize),
+    HandleOut(usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum Draft {
     LineStart(Vec2),
@@ -196,7 +204,11 @@ pub enum Draft {
         anchor: Vec2,
     },
     DimMoveLabel(u64),
-    PenNodes(Vec<Vec2>),
+    PenBezier {
+        nodes: Vec<crate::model::BezierNode>,
+        drag: Option<PenDragTarget>,
+        closed: bool,
+    },
     FirstSeg { id: u64, click: Vec2 },
     ParallelSeg(u64),
     ParallelGuide(u64),
@@ -533,6 +545,47 @@ impl CadApp {
     /// Returns `(id, is_guide)` for the closest segment or guide at `pt`.
     /// When both exist within `hit_tol`, the closer one wins.
     /// If `fallback_any` is true and neither is within `hit_tol`, falls back to the nearest segment (or guide).
+    /// Commits an Illustrator-style cubic Bezier path (`nodes`, `closed`) into smooth CAD curve segments.
+    fn commit_pen_bezier(&mut self, nodes: &[crate::model::BezierNode], closed: bool) {
+        if nodes.len() < 2 {
+            self.draft = None;
+            return;
+        }
+        self.doc.push_undo();
+        let col = self.current_stroke_color();
+        let gid = Some(self.doc.alloc_id());
+        let span_count = if closed { nodes.len() } else { nodes.len() - 1 };
+        let mut segs_added = 0usize;
+        for i in 0..span_count {
+            let n0 = &nodes[i];
+            let n1 = &nodes[(i + 1) % nodes.len()];
+            if n0.handle_out.is_none() && n1.handle_in.is_none() {
+                if self.doc.add_segment(n0.anchor, n1.anchor, self.active_kind, col, gid).is_some() {
+                    segs_added += 1;
+                }
+            } else {
+                let c1 = n0.handle_out.unwrap_or(n0.anchor);
+                let c2 = n1.handle_in.unwrap_or(n1.anchor);
+                let pts = geometry::sample_cubic_bezier(n0.anchor, c1, c2, n1.anchor, 32);
+                for k in 0..pts.len().saturating_sub(1) {
+                    if self.doc.add_segment(pts[k], pts[k + 1], self.active_kind, col, gid).is_some() {
+                        segs_added += 1;
+                    }
+                }
+            }
+        }
+        self.draft = None;
+        if segs_added == 0 {
+            self.doc.undo();
+        } else {
+            self.status = format!(
+                "Curva Pluma {} creada ({} nodos).",
+                if closed { "cerrada" } else { "abierta" },
+                nodes.len()
+            );
+        }
+    }
+
     /// Computes strictly parallel (perpendicular) displacement for a set of dimensions being placed.
     fn compute_dim_parallel_offset(dims: &[(Vec2, Vec2, String)], anchor: Vec2, cursor: Vec2) -> Vec2 {
         if let Some((p1, p2, _)) = dims.first() {
@@ -1282,6 +1335,20 @@ impl CadApp {
             return;
         }
 
+        // Backspace while drawing a Bezier Pen curve removes the last placed node
+        if ctx.input(|i| i.key_pressed(Key::Backspace)) && self.typed_buf.is_empty() {
+            if let Some(Draft::PenBezier { nodes, .. }) = &mut self.draft {
+                if nodes.len() > 1 {
+                    nodes.pop();
+                    self.status = format!("Pluma: último nodo eliminado ({} restante(s)).", nodes.len());
+                } else {
+                    self.draft = None;
+                    self.status = "Pluma: trazado cancelado.".into();
+                }
+                return;
+            }
+        }
+
         // Delete / Backspace
         if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
             && !self.selected.is_empty()
@@ -1952,13 +2019,8 @@ impl CadApp {
                     self.status = "Número de cota recolocado con línea indicadora.".into();
                 }
             }
-            Some(Draft::PenNodes(nodes)) if nodes.len() >= 2 => {
-                self.doc.push_undo();
-                for i in 0..(nodes.len() - 1) {
-                    self.doc.add_segment(nodes[i], nodes[i + 1], self.active_kind, self.current_stroke_color(), None);
-                }
-                self.draft = None;
-                self.status = "Trazado Pluma finalizado.".into();
+            Some(Draft::PenBezier { nodes, closed, .. }) if nodes.len() >= 2 => {
+                self.commit_pen_bezier(&nodes, closed);
             }
             _ => {}
         }
@@ -2334,19 +2396,7 @@ impl CadApp {
                 }
             },
             Tool::Pen => {
-                if let Some(Draft::PenNodes(mut nodes)) = self.draft.take() {
-                    let pt = if (self.ortho_mode || shift) && !nodes.is_empty() {
-                        geometry::snap_ortho_45(*nodes.last().unwrap(), world_snap)
-                    } else {
-                        world_snap
-                    };
-                    nodes.push(pt);
-                    self.draft = Some(Draft::PenNodes(nodes));
-                    self.status = "Vértice añadido. Siguiente clic o Enter para finalizar.".into();
-                } else {
-                    self.draft = Some(Draft::PenNodes(vec![world_snap]));
-                    self.status = "Inicio de Pluma fijado. Clic para añadir vértices, Enter para terminar.".into();
-                }
+                // Handled directly in canvas press/drag/release loop for real-time Illustrator Bezier handles
             }
             Tool::Guide => {
                 self.doc.push_undo();
@@ -3338,20 +3388,94 @@ impl CadApp {
                     );
                 }
             }
-            Draft::PenNodes(nodes) => {
-                for i in 0..nodes.len().saturating_sub(1) {
-                    p.line_segment(
-                        [self.cam.world_to_screen(canvas_rect, nodes[i]), self.cam.world_to_screen(canvas_rect, nodes[i + 1])],
-                        Stroke::new(1.8, active_col),
-                    );
-                }
-                if let Some(&last) = nodes.last() {
-                    let cur = if self.ortho_mode || shift {
-                        geometry::snap_ortho_45(last, world_cur)
+            Draft::PenBezier { nodes, drag, closed } => {
+                let purple = Color32::from_rgb(0xc0, 0x84, 0xfc);
+                let handle_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                let span_count = if *closed && nodes.len() >= 2 {
+                    nodes.len()
+                } else {
+                    nodes.len().saturating_sub(1)
+                };
+                // 1. Draw all committed Bezier spans smoothly
+                for i in 0..span_count {
+                    let n0 = &nodes[i];
+                    let n1 = &nodes[(i + 1) % nodes.len()];
+                    if n0.handle_out.is_none() && n1.handle_in.is_none() {
+                        p.line_segment(
+                            [
+                                self.cam.world_to_screen(canvas_rect, n0.anchor),
+                                self.cam.world_to_screen(canvas_rect, n1.anchor),
+                            ],
+                            Stroke::new(2.0_f32, active_col),
+                        );
                     } else {
-                        world_cur
-                    };
-                    draw_dashed_line(&p, self.cam.world_to_screen(canvas_rect, last), self.cam.world_to_screen(canvas_rect, cur), Stroke::new(1.5, active_col), 5.0, 4.0);
+                        let c1 = n0.handle_out.unwrap_or(n0.anchor);
+                        let c2 = n1.handle_in.unwrap_or(n1.anchor);
+                        let pts: Vec<Pos2> = geometry::sample_cubic_bezier(n0.anchor, c1, c2, n1.anchor, 32)
+                            .into_iter()
+                            .map(|pt| self.cam.world_to_screen(canvas_rect, pt))
+                            .collect();
+                        p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, active_col)));
+                    }
+                }
+                // 2. Live rubber-band curve from last node to cursor (when not currently dragging a handle)
+                if drag.is_none() && !*closed {
+                    if let Some(last) = nodes.last() {
+                        let cur = if self.ortho_mode || shift {
+                            geometry::snap_ortho_45(last.anchor, world_cur)
+                        } else {
+                            world_cur
+                        };
+                        if let Some(h_out) = last.handle_out {
+                            let pts: Vec<Pos2> =
+                                geometry::sample_cubic_bezier(last.anchor, h_out, cur, cur, 24)
+                                    .into_iter()
+                                    .map(|pt| self.cam.world_to_screen(canvas_rect, pt))
+                                    .collect();
+                            for k in 0..pts.len().saturating_sub(1) {
+                                if k % 2 == 0 {
+                                    p.line_segment([pts[k], pts[k + 1]], Stroke::new(1.6_f32, purple));
+                                }
+                            }
+                        } else {
+                            draw_dashed_line(
+                                &p,
+                                self.cam.world_to_screen(canvas_rect, last.anchor),
+                                self.cam.world_to_screen(canvas_rect, cur),
+                                Stroke::new(1.5_f32, purple),
+                                5.0,
+                                4.0,
+                            );
+                        }
+                    }
+                }
+                // 3. Draw Illustrator-style anchor squares + handle arms & circular knobs
+                for (i, n) in nodes.iter().enumerate() {
+                    let a_s = self.cam.world_to_screen(canvas_rect, n.anchor);
+                    if let Some(hi) = n.handle_in {
+                        let hi_s = self.cam.world_to_screen(canvas_rect, hi);
+                        p.line_segment([a_s, hi_s], Stroke::new(1.2_f32, handle_col));
+                        p.circle_filled(hi_s, 4.0, Color32::WHITE);
+                        p.circle_stroke(hi_s, 4.0, Stroke::new(1.4_f32, purple));
+                    }
+                    if let Some(ho) = n.handle_out {
+                        let ho_s = self.cam.world_to_screen(canvas_rect, ho);
+                        p.line_segment([a_s, ho_s], Stroke::new(1.2_f32, handle_col));
+                        p.circle_filled(ho_s, 4.0, Color32::WHITE);
+                        p.circle_stroke(ho_s, 4.0, Stroke::new(1.4_f32, purple));
+                    }
+                    let sq = Rect::from_center_size(a_s, EguiVec2::splat(7.5));
+                    p.rect_filled(sq, 1.0, if i == 0 { Color32::from_rgb(0x22, 0xc5, 0x5e) } else { Color32::WHITE });
+                    p.rect_stroke(sq, 1.0, Stroke::new(1.5_f32, purple), egui::StrokeKind::Middle);
+                }
+                // Close-loop indicator ring on node 0 when hovering near it with >= 3 nodes
+                if nodes.len() >= 3 && !*closed {
+                    if let Some(sp) = self.last_screen_mouse {
+                        let s0 = self.cam.world_to_screen(canvas_rect, nodes[0].anchor);
+                        if sp.distance(s0) <= 12.0 {
+                            p.circle_stroke(s0, 9.0, Stroke::new(2.0_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)));
+                        }
+                    }
                 }
             }
             Draft::FirstSeg { id, click } if self.tool == Tool::Intersect => {
@@ -4991,7 +5115,7 @@ impl eframe::App for CadApp {
                                     let accent = t.accent();
                                     let w = match t {
                                         Tool::ErasePartial => 112.0,
-                                        Tool::Array | Tool::Transform => 104.0,
+                                        Tool::Array | Tool::Transform | Tool::StrokeColor => 104.0,
                                         _ => 92.0,
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
@@ -5262,6 +5386,31 @@ impl eframe::App for CadApp {
                                     .suffix("×"),
                             );
                         }
+                        Tool::Pen => {
+                            let node_count = match &self.draft {
+                                Some(Draft::PenBezier { nodes, .. }) => nodes.len(),
+                                _ => 0,
+                            };
+                            if node_count >= 2 && opt_action_btn(ui, "Finalizar curva (Enter)", Color32::from_rgb(0x93, 0x33, 0xea)) {
+                                if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
+                                    self.commit_pen_bezier(&nodes, closed);
+                                }
+                            }
+                            if node_count >= 3 && opt_action_btn(ui, "Cerrar curva", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                if let Some(Draft::PenBezier { nodes, .. }) = self.draft.clone() {
+                                    self.commit_pen_bezier(&nodes, true);
+                                }
+                            }
+                            if node_count >= 1 && opt_action_btn(ui, "Quitar último nodo", Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                if let Some(Draft::PenBezier { nodes, .. }) = &mut self.draft {
+                                    if nodes.len() > 1 {
+                                        nodes.pop();
+                                    } else {
+                                        self.draft = None;
+                                    }
+                                }
+                            }
+                        }
                         Tool::Line => {
                             if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.5, 10000.0) {
                                 self.line_use_len = true;
@@ -5434,6 +5583,7 @@ impl eframe::App for CadApp {
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · Shift u Ortogonal: 0°/45°/90° · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro (1º giro sin copia) · Rueda: ampliar copias (0 = solo rotar) · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
@@ -5824,6 +5974,12 @@ impl eframe::App for CadApp {
                     } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
                         // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
                         self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
+                    } else if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.take() {
+                        if nodes.len() >= 2 {
+                            self.commit_pen_bezier(&nodes, closed);
+                        } else {
+                            self.status = "Pluma soltada.".into();
+                        }
                     } else if self.draft.is_some() {
                         self.draft = None;
                         self.typed_buf.clear();
@@ -5944,6 +6100,150 @@ impl eframe::App for CadApp {
                             } else {
                                 self.status = "Guía cancelada.".into();
                             }
+                        }
+                    }
+                }
+
+                // Illustrator-style Bezier Pen tool: click for corner, click+drag for smooth handles, Alt breaks symmetry,
+                // drag existing anchors/handles anytime, click node 0 to close!
+                let is_pen_active = self.tool == Tool::Pen && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
+                if is_pen_active {
+                    if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                        if let Some(sp) = ctx.input(|i| i.pointer.interact_pos()).or(self.last_screen_mouse) {
+                            if draw_area_rect.contains(sp) {
+                                let raw = self.cam.screen_to_world(canvas_rect, sp);
+                                let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
+                                let mut handled = false;
+                                if let Some(Draft::PenBezier { nodes, drag, closed }) = &mut self.draft {
+                                    // 1. Hit-test existing Bezier handles first
+                                    for i in 0..nodes.len() {
+                                        if let Some(ho) = nodes[i].handle_out {
+                                            if sp.distance(self.cam.world_to_screen(canvas_rect, ho)) <= 9.0 {
+                                                *drag = Some(PenDragTarget::HandleOut(i));
+                                                handled = true;
+                                                break;
+                                            }
+                                        }
+                                        if let Some(hi) = nodes[i].handle_in {
+                                            if sp.distance(self.cam.world_to_screen(canvas_rect, hi)) <= 9.0 {
+                                                *drag = Some(PenDragTarget::HandleIn(i));
+                                                handled = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // 2. Hit-test node 0 to close the loop (when >= 3 nodes)
+                                    if !handled && nodes.len() >= 3 && !*closed {
+                                        let s0 = self.cam.world_to_screen(canvas_rect, nodes[0].anchor);
+                                        if sp.distance(s0) <= 12.0 {
+                                            *closed = true;
+                                            *drag = Some(PenDragTarget::NewNode(0));
+                                            handled = true;
+                                            self.status = "Pluma: cerrando curva (arrastra para suavizar el cierre o suelta).".into();
+                                        }
+                                    }
+                                    // 3. Hit-test any other existing anchor to reposition it
+                                    if !handled {
+                                        for i in 0..nodes.len() {
+                                            let sa = self.cam.world_to_screen(canvas_rect, nodes[i].anchor);
+                                            if sp.distance(sa) <= 9.0 {
+                                                *drag = Some(PenDragTarget::Anchor(i));
+                                                handled = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // 4. Add a new Bezier node and start pulling its handles
+                                    if !handled {
+                                        let pt = if (self.ortho_mode || shift) && !nodes.is_empty() {
+                                            geometry::snap_ortho_45(nodes.last().unwrap().anchor, snapped)
+                                        } else {
+                                            snapped
+                                        };
+                                        let idx = nodes.len();
+                                        nodes.push(crate::model::BezierNode {
+                                            anchor: pt,
+                                            handle_in: None,
+                                            handle_out: None,
+                                        });
+                                        *drag = Some(PenDragTarget::NewNode(idx));
+                                        self.status = format!(
+                                            "Pluma: nodo #{} añadido (arrastra para sacar manejadores Bézier · Alt: romper simetría · Enter/clic der: finalizar).",
+                                            idx + 1
+                                        );
+                                    }
+                                } else {
+                                    self.draft = Some(Draft::PenBezier {
+                                        nodes: vec![crate::model::BezierNode {
+                                            anchor: snapped,
+                                            handle_in: None,
+                                            handle_out: None,
+                                        }],
+                                        drag: Some(PenDragTarget::NewNode(0)),
+                                        closed: false,
+                                    });
+                                    self.status = "Pluma: 1º nodo fijado (arrastra para sacar manejadores Bézier, luego haz clic en el siguiente punto).".into();
+                                }
+                            }
+                        }
+                    }
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        if let Some(sp) = self.last_screen_mouse {
+                            let raw = self.cam.screen_to_world(canvas_rect, sp);
+                            let drag_tol = 3.0 / self.cam.zoom.max(0.05);
+                            if let Some(Draft::PenBezier { nodes, drag: Some(target), .. }) = &mut self.draft {
+                                match *target {
+                                    PenDragTarget::NewNode(i) if i < nodes.len() => {
+                                        let a = nodes[i].anchor;
+                                        let v = raw.sub(a);
+                                        if v.len() > drag_tol {
+                                            nodes[i].handle_out = Some(a.add(v));
+                                            if !alt {
+                                                nodes[i].handle_in = Some(a.sub(v));
+                                            }
+                                        }
+                                    }
+                                    PenDragTarget::HandleOut(i) if i < nodes.len() => {
+                                        let a = nodes[i].anchor;
+                                        let v = raw.sub(a);
+                                        nodes[i].handle_out = Some(raw);
+                                        if !alt && nodes[i].handle_in.is_some() {
+                                            nodes[i].handle_in = Some(a.sub(v));
+                                        }
+                                    }
+                                    PenDragTarget::HandleIn(i) if i < nodes.len() => {
+                                        let a = nodes[i].anchor;
+                                        let v = raw.sub(a);
+                                        nodes[i].handle_in = Some(raw);
+                                        if !alt && nodes[i].handle_out.is_some() {
+                                            nodes[i].handle_out = Some(a.sub(v));
+                                        }
+                                    }
+                                    PenDragTarget::Anchor(i) if i < nodes.len() => {
+                                        let d = raw.sub(nodes[i].anchor);
+                                        nodes[i].anchor = raw;
+                                        if let Some(hi) = &mut nodes[i].handle_in {
+                                            *hi = hi.add(d);
+                                        }
+                                        if let Some(ho) = &mut nodes[i].handle_out {
+                                            *ho = ho.add(d);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if ctx.input(|i| i.pointer.primary_released()) {
+                        let mut should_commit_closed = None;
+                        if let Some(Draft::PenBezier { nodes, drag, closed }) = &mut self.draft {
+                            *drag = None;
+                            if *closed && nodes.len() >= 3 {
+                                should_commit_closed = Some(nodes.clone());
+                            }
+                        }
+                        if let Some(nodes) = should_commit_closed {
+                            self.commit_pen_bezier(&nodes, true);
                         }
                     }
                 }
@@ -6206,6 +6506,7 @@ impl eframe::App for CadApp {
                                 | Draft::TangentTraces(_)
                                 | Draft::RulerGuideDrag { .. }
                                 | Draft::ParallelRepeat(_)
+                                | Draft::PenBezier { .. }
                         )
                     )
                 {

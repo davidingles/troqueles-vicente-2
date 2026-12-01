@@ -123,7 +123,7 @@ pub fn add_rectangle(
     Ok(ids)
 }
 
-/// Adds a circle approximated by 48 segments (grouped together).
+/// Adds a circle (high-res 128-step curve rendered as a true GPU circle and exported as SVG/DXF CIRCLE).
 pub fn add_circle(
     doc: &mut Document,
     center: Vec2,
@@ -134,7 +134,7 @@ pub fn add_circle(
     if !radius.is_finite() || radius < 0.1 {
         return Err("El radio debe ser mayor o igual a 0,1 mm.".into());
     }
-    let steps = 48usize;
+    let steps = 128usize;
     let group_id = Some(doc.alloc_id());
     let mut ids = Vec::with_capacity(steps);
     for i in 0..steps {
