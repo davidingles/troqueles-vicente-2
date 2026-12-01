@@ -545,6 +545,30 @@ impl CadApp {
     /// Returns `(id, is_guide)` for the closest segment or guide at `pt`.
     /// When both exist within `hit_tol`, the closer one wins.
     /// If `fallback_any` is true and neither is within `hit_tol`, falls back to the nearest segment (or guide).
+    fn print_document(&mut self) {
+        if self.doc.segments.is_empty() {
+            self.status = "No hay trazos para imprimir.".into();
+            return;
+        }
+        let html = io_cad::export_printable_html(&self.doc);
+        let path = std::env::temp_dir().join("troqueles_vicente_print.html");
+        match std::fs::write(&path, html) {
+            Ok(_) => {
+                #[cfg(target_os = "windows")]
+                let res = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &path.to_string_lossy()])
+                    .spawn();
+                #[cfg(not(target_os = "windows"))]
+                let res = std::process::Command::new("xdg-open").arg(&path).spawn();
+                match res {
+                    Ok(_) => self.status = "Diálogo de impresión vectorial 1:1 mm abierto.".into(),
+                    Err(e) => self.status = format!("No se pudo abrir la vista de impresión: {e}"),
+                }
+            }
+            Err(e) => self.status = format!("Error preparando impresión: {e}"),
+        }
+    }
+
     /// Commits an Illustrator-style cubic Bezier path (`nodes`, `closed`) into smooth CAD curve segments.
     fn commit_pen_bezier(&mut self, nodes: &[crate::model::BezierNode], closed: bool) {
         if nodes.len() < 2 {
@@ -1223,6 +1247,12 @@ impl CadApp {
                 self.draft = None;
                 self.status = "Rehacer aplicado.".into();
             }
+            return;
+        }
+
+        // Ctrl + P: Imprimir
+        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::P)) {
+            self.print_document();
             return;
         }
 
@@ -5016,6 +5046,13 @@ impl eframe::App for CadApp {
                         self.preferred_base_pt = None;
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
+                    }
+                    if ui
+                        .button(RichText::new("Imprimir").strong().color(Color32::from_rgb(0x38, 0xbd, 0xf8)))
+                        .on_hover_text("Imprimir o guardar en PDF a escala vectorial 1:1 mm (Ctrl+P)")
+                        .clicked()
+                    {
+                        self.print_document();
                     }
                     ui.separator();
 

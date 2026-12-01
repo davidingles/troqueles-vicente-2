@@ -131,6 +131,95 @@ pub fn export_svg_1to1(doc: &Document) -> String {
     out
 }
 
+/// Generates a print-ready HTML document embedding the exact 1:1 mm vector SVG (including user
+/// dimensions/cotas) that automatically opens the native OS Print / Save-as-PDF dialog.
+pub fn export_printable_html(doc: &Document) -> String {
+    let mut svg = export_svg_1to1(doc);
+    // Inject user dimensions (cotas) into the SVG right before </svg> if any exist
+    if !doc.dimensions.is_empty() && !doc.segments.is_empty() {
+        let mut min_x = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for s in &doc.segments {
+            min_x = min_x.min(s.p1.x).min(s.p2.x);
+            max_y = max_y.max(s.p1.y).max(s.p2.y);
+        }
+        let margin = 5.0;
+        let mut dims_svg = String::from("  <g id=\"DIMENSIONS\" fill=\"none\" stroke-width=\"0.28\" font-family=\"Arial, sans-serif\" font-size=\"3.5\">\n");
+        for d in &doc.dimensions {
+            let (p1, p2) = d.line_endpoints();
+            let x1 = p1.x - min_x + margin;
+            let y1 = max_y - p1.y + margin;
+            let x2 = p2.x - min_x + margin;
+            let y2 = max_y - p2.y + margin;
+            let [r, g, b] = d.color;
+            let hex = format!("#{r:02x}{g:02x}{b:02x}");
+            if d.offset.len() > 0.15 {
+                let ax1 = d.p1.x - min_x + margin;
+                let ay1 = max_y - d.p1.y + margin;
+                let ax2 = d.p2.x - min_x + margin;
+                let ay2 = max_y - d.p2.y + margin;
+                dims_svg.push_str(&format!(
+                    "    <line x1=\"{ax1:.3}\" y1=\"{ay1:.3}\" x2=\"{x1:.3}\" y2=\"{y1:.3}\" stroke=\"{hex}\" stroke-opacity=\"0.55\"/>\n"
+                ));
+                dims_svg.push_str(&format!(
+                    "    <line x1=\"{ax2:.3}\" y1=\"{ay2:.3}\" x2=\"{x2:.3}\" y2=\"{y2:.3}\" stroke=\"{hex}\" stroke-opacity=\"0.55\"/>\n"
+                ));
+            }
+            dims_svg.push_str(&format!(
+                "    <line x1=\"{x1:.3}\" y1=\"{y1:.3}\" x2=\"{x2:.3}\" y2=\"{y2:.3}\" stroke=\"{hex}\"/>\n"
+            ));
+            let tp = d.text_pos.unwrap_or_else(|| p1.mid(p2));
+            let tx = tp.x - min_x + margin;
+            let ty = max_y - tp.y + margin - 1.2;
+            dims_svg.push_str(&format!(
+                "    <text x=\"{tx:.3}\" y=\"{ty:.3}\" fill=\"{hex}\" text-anchor=\"middle\">{}</text>\n",
+                d.label
+            ));
+        }
+        dims_svg.push_str("  </g>\n");
+        if let Some(pos) = svg.rfind("</svg>") {
+            svg.insert_str(pos, &dims_svg);
+        }
+    }
+
+    let cut_mm = doc.total_cut_length_mm();
+    let fold_mm = doc.total_fold_length_mm();
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<title>Imprimir — Troqueles Vicente 2.0</title>
+<style>
+  @page {{ margin: 8mm; }}
+  body {{ margin: 0; padding: 16px; background: #ffffff; color: #0f172a; font-family: system-ui, -apple-system, sans-serif; }}
+  .toolbar {{ display: flex; align-items: center; gap: 12px; margin-bottom: 14px; padding: 10px 14px; background: #0f172a; color: #e2e8f0; border-radius: 8px; }}
+  .toolbar button {{ background: #0284c7; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 14px; }}
+  .toolbar button:hover {{ background: #0369a1; }}
+  .sheet {{ display: flex; justify-content: center; align-items: center; }}
+  svg {{ max-width: 100%; height: auto; }}
+  @media print {{
+    body {{ padding: 0; }}
+    .toolbar {{ display: none !important; }}
+    svg {{ max-width: 100%; max-height: 100vh; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <button onclick="window.print()">Imprimir / Guardar PDF</button>
+    <span>Troqueles Vicente 2.0 · Escala vectorial 1:1 mm · Corte: {cut_mm:.1} mm · Hendido: {fold_mm:.1} mm</span>
+  </div>
+  <div class="sheet">
+{svg}
+  </div>
+  <script>window.addEventListener('load', () => setTimeout(() => window.print(), 180));</script>
+</body>
+</html>
+"#
+    )
+}
+
 // ============================================================================
 // IMPORT SVG 1:1 MILLIMETERS
 // ============================================================================
