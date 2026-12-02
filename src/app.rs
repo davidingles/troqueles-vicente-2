@@ -6424,159 +6424,146 @@ impl eframe::App for CadApp {
                     Tool::ErasePartial, Tool::Zoom,
                 ];
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
 
-                    // Left: single row of large icon-only CAD tools with shortcut key letter on the right
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
-                        for &t in &all_tools {
-                            let is_active = self.tool == t
-                                || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
-                            let accent = t.accent();
-                            let key_badge = t.shortcut_key();
-                            let w = if key_badge.is_some() {
-                                if t == Tool::Move { 50.0 } else { 44.0 }
+                    // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
+                    for &t in &all_tools {
+                        let is_active = self.tool == t
+                            || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
+                        let accent = t.accent();
+                        let key_badge = t.shortcut_key();
+                        let w = if key_badge.is_some() {
+                            if t == Tool::Move { 50.0 } else { 44.0 }
+                        } else {
+                            38.0
+                        };
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(w, 46.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_text(t.shortcut_hint());
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x02, 0x84, 0xc7)
                             } else {
-                                38.0
-                            };
-                            let (rect, resp) = ui.allocate_exact_size(
-                                EguiVec2::new(w, 44.0),
-                                egui::Sense::click(),
-                            );
-                            let resp = resp.on_hover_text(t.shortcut_hint());
-                            let hovered = resp.hovered();
-                            let disp_accent = if light { darken_for_light(accent) } else { accent };
-                            let bg = if is_active {
-                                if light {
-                                    Color32::from_rgb(0x02, 0x84, 0xc7)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
-                                }
-                            } else if hovered {
-                                btn_hover
-                            } else {
-                                btn_bg
-                            };
-                            let border = if is_active {
-                                Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                            } else if hovered {
-                                Stroke::new(1.0_f32, disp_accent)
-                            } else {
-                                Stroke::new(1.0_f32, btn_border)
-                            };
-                            let p = ui.painter();
-                            p.rect_filled(rect, 6.0, bg);
-                            p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
-
-                            let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
-                            let icon_size = if t == Tool::Move {
-                                EguiVec2::new(30.0, 24.0)
-                            } else {
-                                EguiVec2::splat(26.0)
-                            };
-                            if let Some(k) = key_badge {
-                                let icon_center = Pos2::new(rect.min.x + (w - 13.0) * 0.5 + 2.0, rect.center().y);
-                                let icon_rect = Rect::from_center_size(icon_center, icon_size);
-                                icons::draw_tool_icon(p, icon_rect, t, icon_fg);
-                                let key_col = if is_active {
-                                    Color32::WHITE
-                                } else if light {
-                                    Color32::from_rgb(0x47, 0x55, 0x69)
-                                } else {
-                                    Color32::from_rgb(0xcb, 0xd5, 0xe1)
-                                };
-                                p.text(
-                                    Pos2::new(rect.max.x - 4.0, rect.center().y + 1.0),
-                                    Align2::RIGHT_CENTER,
-                                    k,
-                                    FontId::proportional(11.5),
-                                    key_col,
-                                );
-                            } else {
-                                let icon_rect = Rect::from_center_size(rect.center(), icon_size);
-                                icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
                             }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            btn_bg
+                        };
+                        let border = if is_active {
+                            Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                        } else if hovered {
+                            Stroke::new(1.0_f32, disp_accent)
+                        } else {
+                            Stroke::new(1.0_f32, btn_border)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 6.0, bg);
+                        p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
 
-                            if resp.clicked() {
-                                if t == Tool::Circle {
-                                    match self.tool {
-                                        Tool::Circle => self.set_tool(Tool::Rect),
-                                        Tool::Rect => self.set_tool(Tool::Star),
-                                        _ => self.set_tool(Tool::Circle),
-                                    }
-                                } else {
-                                    self.set_tool(t);
+                        let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
+                        let icon_size = if t == Tool::Move {
+                            EguiVec2::new(30.0, 24.0)
+                        } else {
+                            EguiVec2::splat(26.0)
+                        };
+                        if let Some(k) = key_badge {
+                            let icon_center = Pos2::new(rect.center().x - 3.5, rect.center().y + 2.5);
+                            let icon_rect = Rect::from_center_size(icon_center, icon_size);
+                            icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                            let key_pos = Pos2::new(rect.max.x - 4.0, rect.min.y + 2.5);
+                            let key_font = FontId::proportional(13.0);
+                            p.text(key_pos, Align2::RIGHT_TOP, k, key_font.clone(), icon_fg);
+                            p.text(key_pos + EguiVec2::new(0.75, 0.0), Align2::RIGHT_TOP, k, key_font, icon_fg);
+                        } else {
+                            let icon_rect = Rect::from_center_size(rect.center(), icon_size);
+                            icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                        }
+
+                        if resp.clicked() {
+                            if t == Tool::Circle {
+                                match self.tool {
+                                    Tool::Circle => self.set_tool(Tool::Rect),
+                                    Tool::Rect => self.set_tool(Tool::Star),
+                                    _ => self.set_tool(Tool::Circle),
                                 }
+                            } else {
+                                self.set_tool(t);
                             }
                         }
-                    });
+                    }
 
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
-                    // Right: 5 Database Category Buttons
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(5.0, 0.0);
-                        for cat in CatalogCategory::ALL {
-                            let rgb = cat.accent_rgb();
-                            let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            let is_open = self.show_catalog_modal && self.catalog_category == cat;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                EguiVec2::new(82.0, 44.0),
-                                egui::Sense::click(),
-                            );
-                            let hovered = resp.hovered();
-                            let disp_accent = if light { darken_for_light(accent) } else { accent };
-                            let bg = if is_open {
-                                if light {
-                                    Color32::from_rgb(0x02, 0x84, 0xc7)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
-                                }
-                            } else if hovered {
-                                btn_hover
+                    // Right: 5 large Database Category Buttons, vertically centered with tool buttons
+                    ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                    for cat in CatalogCategory::ALL {
+                        let rgb = cat.accent_rgb();
+                        let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let is_open = self.show_catalog_modal && self.catalog_category == cat;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(98.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_open {
+                            if light {
+                                Color32::from_rgb(0x02, 0x84, 0xc7)
                             } else {
-                                card_bg
-                            };
-                            let border = if is_open || hovered {
-                                Stroke::new(1.5_f32, disp_accent)
-                            } else {
-                                Stroke::new(
-                                    1.0_f32,
-                                    if light {
-                                        btn_border
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110)
-                                    },
-                                )
-                            };
-                            let p = ui.painter();
-                            p.rect_filled(rect, 7.0, bg);
-                            p.rect_stroke(rect, 7.0, border, egui::StrokeKind::Inside);
-
-                            let icon_rect = Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.min.y + 16.0),
-                                EguiVec2::new(30.0, 22.0),
-                            );
-                            icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
-                            p.text(
-                                Pos2::new(rect.center().x, rect.max.y - 8.0),
-                                Align2::CENTER_CENTER,
-                                cat.label(),
-                                FontId::proportional(11.0),
-                                if is_open { Color32::WHITE } else { text_primary },
-                            );
-
-                            if resp
-                                .on_hover_text(format!("Abrir base de datos: {}", cat.label()))
-                                .clicked()
-                            {
-                                self.catalog_category = cat;
-                                self.catalog_entries = templates::list_database_entries(cat);
-                                self.show_catalog_modal = true;
+                                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
                             }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_open || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(40.0, 30.0),
+                        );
+                        icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            cat.label(),
+                            FontId::proportional(12.5),
+                            if is_open { Color32::WHITE } else { text_primary },
+                        );
+
+                        if resp
+                            .on_hover_text(format!("Abrir base de datos: {}", cat.label()))
+                            .clicked()
+                        {
+                            self.catalog_category = cat;
+                            self.catalog_entries = templates::list_database_entries(cat);
+                            self.show_catalog_modal = true;
                         }
-                    });
+                    }
                 });
             });
 
