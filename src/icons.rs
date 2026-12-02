@@ -630,3 +630,90 @@ pub fn draw_floppy_icon(painter: &Painter, rect: Rect, col: Color32) {
     );
     painter.rect_stroke(lbl, 0.5, thin, egui::StrokeKind::Middle);
 }
+
+/// Draws a miniature B1 (FEFCO 0201) dieline icon matching the classic cyan-cut / magenta-fold layout:
+/// left glue tab + 4 panels (L, A, L, A) + top and bottom slotted flaps.
+pub fn draw_b1_box_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
+    let cut_col = if active && light {
+        Color32::WHITE
+    } else if light {
+        Color32::from_rgb(0x02, 0x84, 0xc7)
+    } else {
+        Color32::from_rgb(0x00, 0xb8, 0xf5)
+    };
+    let fold_col = if active && light {
+        Color32::from_rgb(0xfb, 0xcf, 0xe8)
+    } else if light {
+        Color32::from_rgb(0xbe, 0x18, 0x5d)
+    } else {
+        Color32::from_rgb(0xec, 0x29, 0x7b)
+    };
+
+    let cut = Stroke::new(1.15_f32, cut_col);
+    let fold = Stroke::new(1.15_f32, fold_col);
+
+    let pt = |u: f32, v: f32| -> Pos2 {
+        Pos2::new(
+            rect.min.x + u * rect.width(),
+            rect.min.y + v * rect.height(),
+        )
+    };
+
+    let us = [0.08_f32, 0.35, 0.54, 0.81, 1.00];
+    let v_top = 0.04_f32;
+    let v_f1 = 0.33_f32;
+    let v_f2 = 0.67_f32;
+    let v_bot = 0.96_f32;
+    let gap = 0.012_f32;
+
+    // 1. Left glue tab (trapezoidal cyan cut)
+    painter.line_segment([pt(us[0], v_f1), pt(0.0, v_f1 + 0.04)], cut);
+    painter.line_segment([pt(0.0, v_f1 + 0.04), pt(0.0, v_f2 - 0.04)], cut);
+    painter.line_segment([pt(0.0, v_f2 - 0.04), pt(us[0], v_f2)], cut);
+
+    // 2. Top & bottom flaps (4 panels with slot gaps, cyan cut)
+    for i in 0..4 {
+        let fu0 = if i == 0 { us[i] } else { us[i] + gap };
+        let fu1 = if i == 3 { us[i + 1] } else { us[i + 1] - gap };
+
+        // Top flap
+        painter.line_segment([pt(fu0, v_f1), pt(fu0, v_top)], cut);
+        painter.line_segment([pt(fu0, v_top), pt(fu1, v_top)], cut);
+        painter.line_segment([pt(fu1, v_top), pt(fu1, v_f1)], cut);
+
+        // Bottom flap
+        painter.line_segment([pt(fu0, v_f2), pt(fu0, v_bot)], cut);
+        painter.line_segment([pt(fu0, v_bot), pt(fu1, v_bot)], cut);
+        painter.line_segment([pt(fu1, v_bot), pt(fu1, v_f2)], cut);
+    }
+
+    // 3. Rightmost middle band cut
+    painter.line_segment([pt(us[4], v_f1), pt(us[4], v_f2)], cut);
+
+    // 4. Interior fold grid (magenta)
+    painter.line_segment([pt(us[0], v_f1), pt(us[4], v_f1)], fold);
+    painter.line_segment([pt(us[0], v_f2), pt(us[4], v_f2)], fold);
+    for &u in &us[0..4] {
+        painter.line_segment([pt(u, v_f1), pt(u, v_f2)], fold);
+    }
+}
+
+/// Draws a distinctive icon for "Calcular Hendidos": blue outer cut frame + red/magenta inner fold crease + sparkle.
+pub fn draw_calc_folds_icon(painter: &Painter, rect: Rect) {
+    let r = rect.shrink(1.5);
+    let cut = Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+    let fold = Stroke::new(1.7_f32, Color32::from_rgb(0xf4, 0x3f, 0x5e));
+    let spark = Stroke::new(1.3_f32, Color32::from_rgb(0xfb, 0xbf, 0x24));
+
+    // Outer cut rectangle (blue)
+    painter.rect_stroke(r, 2.0, cut, egui::StrokeKind::Middle);
+    // Inner crease/fold cross (red/magenta)
+    let cx = r.center().x;
+    let cy = r.center().y;
+    painter.line_segment([Pos2::new(cx, r.min.y + 1.5), Pos2::new(cx, r.max.y - 1.5)], fold);
+    painter.line_segment([Pos2::new(r.min.x + 1.5, cy), Pos2::new(r.max.x - 1.5, cy)], fold);
+    // Tiny golden sparkle at top-right corner
+    let sp = Pos2::new(r.max.x - 1.5, r.min.y + 1.5);
+    painter.line_segment([Pos2::new(sp.x - 2.6, sp.y), Pos2::new(sp.x + 2.6, sp.y)], spark);
+    painter.line_segment([Pos2::new(sp.x, sp.y - 2.6), Pos2::new(sp.x, sp.y + 2.6)], spark);
+}

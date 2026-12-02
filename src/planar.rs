@@ -541,10 +541,340 @@ pub fn build_planar_graph_with_options(
     graph
 }
 
+/// Automatically classifies every vector segment in `doc` into:
+/// - **Cut** (`StrokeKind::Cut`, blue `#009ee3`): outer perimeter edges, cutouts/holes, arcs/circles, and dangling slits.
+/// - **Fold** (`StrokeKind::Fold`, red/magenta `#e5007d`): interior edges shared between two distinct planar panels.
+///
+/// If a single straight segment spans both an exterior cut portion and an interior fold portion
+/// (e.g. across a T-junction in an imported DXF/SVG), it is cleanly split at the transition points.
+/// Returns `(cut_count, fold_count)`.
+pub fn classify_cuts_and_folds(doc: &mut Document) -> (usize, usize) {
+    if doc.segments.is_empty() {
+        return (0, 0);
+    }
+
+    let orig_segs = doc.segments.clone();
+    let n = orig_segs.len();
+
+    let mut raw: Vec<(Vec2, Vec2, f64, f64, f64, f64, bool)> = Vec::with_capacity(n);
+    for s in &orig_segs {
+        let valid = s.length() >= MIN_SEG_LEN;
+        raw.push((
+            s.p1,
+            s.p2,
+            s.p1.x.min(s.p2.x) - SPLIT_EPS,
+            s.p1.x.max(s.p2.x) + SPLIT_EPS,
+            s.p1.y.min(s.p2.y) - SPLIT_EPS,
+            s.p1.y.max(s.p2.y) + SPLIT_EPS,
+            valid,
+        ));
+    }
+
+    // 1. Collect split parameters (proper intersections + T-junctions)
+    let mut splits: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; n];
+    for i in 0..n {
+        if !raw[i].6 {
+            continue;
+        }
+        let (a1, a2, amin_x, amax_x, amin_y, amax_y, _) = raw[i];
+        for j in (i + 1)..n {
+            if !raw[j].6 {
+                continue;
+            }
+            let (b1, b2, bmin_x, bmax_x, bmin_y, bmax_y, _) = raw[j];
+            if amax_x < bmin_x || amin_x > bmax_x || amax_y < bmin_y || amin_y > bmax_y {
+                continue;
+            }
+            if let Some((t, u)) = seg_seg_intersection_t(a1, a2, b1, b2) {
+                splits[i].push(t);
+                splits[j].push(u);
+            } else {
+                if let Some(t) = seg_param_if_on_segment(a1, a2, b1, SPLIT_EPS) {
+                    splits[i].push(t);
+                }
+                if let Some(t) = seg_param_if_on_segment(a1, a2, b2, SPLIT_EPS) {
+                    splits[i].push(t);
+                }
+                if let Some(u) = seg_param_if_on_segment(b1, b2, a1, SPLIT_EPS) {
+                    splits[j].push(u);
+                }
+                if let Some(u) = seg_param_if_on_segment(b1, b2, a2, SPLIT_EPS) {
+                    splits[j].push(u);
+                }
+            }
+        }
+    }
+
+    // 2. Weld vertices and build undirected edge map + per-segment sub-edge list
+    let mut verts: Vec<Vec2> = Vec::new();
+    let mut grid_cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let cell_size = WELD_EPS * 2.0;
+
+    let mut add_or_weld = |pt: Vec2| -> usize {
+        let cx = (pt.x / cell_size).floor() as i64;
+        let cy = (pt.y / cell_size).floor() as i64;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = grid_cells.get(&(cx + dx, cy + dy)) {
+                    for &vid in bucket {
+                        if verts[vid].dist(pt) <= WELD_EPS {
+                            return vid;
+                        }
+                    }
+                }
+            }
+        }
+        let id = verts.len();
+        verts.push(pt);
+        grid_cells.entry((cx, cy)).or_default().push(id);
+        id
+    };
+
+    let mut edge_index: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut seg_subs: Vec<Vec<(f64, f64, (usize, usize))>> = vec![Vec::new(); n];
+
+    for i in 0..n {
+        if !raw[i].6 {
+            continue;
+        }
+        let (p1, p2) = (orig_segs[i].p1, orig_segs[i].p2);
+        let ts = &mut splits[i];
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        let mut dedup_t: Vec<f64> = Vec::with_capacity(ts.len());
+        for &t in ts.iter() {
+            if dedup_t.last().map_or(true, |&prev| (t - prev).abs() > 1e-4) {
+                dedup_t.push(t);
+            }
+        }
+        let dir = p2 - p1;
+        for w in dedup_t.windows(2) {
+            let sp1 = p1 + dir * w[0];
+            let sp2 = p1 + dir * w[1];
+            if sp1.dist(sp2) < MIN_SEG_LEN {
+                continue;
+            }
+            let u = add_or_weld(sp1);
+            let v = add_or_weld(sp2);
+            if u == v {
+                continue;
+            }
+            let key = if u < v { (u, v) } else { (v, u) };
+            edge_index.entry(key).or_insert_with(|| {
+                let idx = edges.len();
+                edges.push(key);
+                idx
+            });
+            seg_subs[i].push((w[0], w[1], key));
+        }
+    }
+
+    // 3. Build half-edges and trace minimal interior faces
+    let num_he = edges.len() * 2;
+    let mut he_from = vec![0usize; num_he];
+    let mut he_to = vec![0usize; num_he];
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+
+    for (ei, &(u, v)) in edges.iter().enumerate() {
+        let h0 = ei * 2;
+        let h1 = ei * 2 + 1;
+        he_from[h0] = u;
+        he_to[h0] = v;
+        he_from[h1] = v;
+        he_to[h1] = u;
+        outgoing[u].push(h0);
+        outgoing[v].push(h1);
+    }
+
+    let mut pos_in_out = vec![0usize; num_he];
+    for (v, list) in outgoing.iter_mut().enumerate() {
+        let vp = verts[v];
+        list.sort_by(|&a, &b| {
+            let da = verts[he_to[a]] - vp;
+            let db = verts[he_to[b]] - vp;
+            let ang_a = da.y.atan2(da.x);
+            let ang_b = db.y.atan2(db.x);
+            ang_a.partial_cmp(&ang_b).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (idx, &he) in list.iter().enumerate() {
+            pos_in_out[he] = idx;
+        }
+    }
+
+    let mut visited = vec![false; num_he];
+    let mut he_face: Vec<Option<usize>> = vec![None; num_he];
+    let mut face_count = 0usize;
+
+    for start_he in 0..num_he {
+        if visited[start_he] {
+            continue;
+        }
+        let mut cycle_hes: Vec<usize> = Vec::new();
+        let mut curr = start_he;
+        let mut valid = true;
+        let max_steps = num_he + 2;
+
+        while !visited[curr] {
+            visited[curr] = true;
+            cycle_hes.push(curr);
+            let v = he_to[curr];
+            let twin = curr ^ 1;
+            let list = &outgoing[v];
+            if list.is_empty() {
+                valid = false;
+                break;
+            }
+            let idx = pos_in_out[twin];
+            let next_idx = if idx == 0 { list.len() - 1 } else { idx - 1 };
+            curr = list[next_idx];
+            if cycle_hes.len() > max_steps {
+                valid = false;
+                break;
+            }
+        }
+
+        if !valid || curr != start_he || cycle_hes.len() < 3 {
+            continue;
+        }
+        let poly: Vec<Vec2> = cycle_hes.iter().map(|&he| verts[he_from[he]]).collect();
+        let (signed_area, _) = signed_area_and_centroid(&poly);
+        if signed_area < MIN_FACE_AREA_MM2 {
+            continue;
+        }
+        let fid = face_count;
+        face_count += 1;
+        for &he in &cycle_hes {
+            he_face[he] = Some(fid);
+        }
+    }
+
+    // 4. Determine Cut vs Fold for each undirected edge
+    let mut edge_is_fold: HashMap<(usize, usize), bool> = HashMap::with_capacity(edges.len());
+    for (ei, &key) in edges.iter().enumerate() {
+        let is_fold = matches!((he_face[ei * 2], he_face[ei * 2 + 1]), (Some(fa), Some(fb)) if fa != fb);
+        edge_is_fold.insert(key, is_fold);
+    }
+
+    // 5. Apply classification to document segments (preserving IDs where unsplit)
+    doc.push_undo();
+    let mut new_segs = Vec::with_capacity(orig_segs.len());
+    let mut cut_count = 0usize;
+    let mut fold_count = 0usize;
+
+    for (i, seg) in orig_segs.into_iter().enumerate() {
+        if seg_subs[i].is_empty() {
+            let mut s = seg;
+            s.kind = StrokeKind::Cut;
+            s.stroke_color = Some(StrokeKind::Cut.default_rgb());
+            new_segs.push(s);
+            cut_count += 1;
+            continue;
+        }
+
+        // Merge consecutive sub-segments with the same StrokeKind
+        let mut runs: Vec<(f64, f64, StrokeKind)> = Vec::new();
+        for &(t0, t1, key) in &seg_subs[i] {
+            let kind = if edge_is_fold.get(&key).copied().unwrap_or(false) {
+                StrokeKind::Fold
+            } else {
+                StrokeKind::Cut
+            };
+            if let Some(last) = runs.last_mut() {
+                if last.2 == kind && (t0 - last.1).abs() < 1e-3 {
+                    last.1 = t1;
+                    continue;
+                }
+            }
+            runs.push((t0, t1, kind));
+        }
+
+        // Absorb short slot-gap Cut stubs (e.g. 1..15 mm flap-slot clearances) that sit
+        // along a segment whose main span is a Fold line, so B1/tray fold lines stay intact.
+        let seg_len = seg.length();
+        if runs.len() > 1 && runs.iter().any(|r| r.2 == StrokeKind::Fold) {
+            for r in &mut runs {
+                if r.2 == StrokeKind::Cut && (r.1 - r.0) * seg_len <= 15.0 {
+                    r.2 = StrokeKind::Fold;
+                }
+            }
+            // Re-merge adjacent runs with identical StrokeKind
+            let mut merged: Vec<(f64, f64, StrokeKind)> = Vec::with_capacity(runs.len());
+            for (t0, t1, kind) in runs {
+                if let Some(last) = merged.last_mut() {
+                    if last.2 == kind && (t0 - last.1).abs() < 1e-3 {
+                        last.1 = t1;
+                        continue;
+                    }
+                }
+                merged.push((t0, t1, kind));
+            }
+            runs = merged;
+        }
+
+        if runs.len() == 1 {
+            let kind = runs[0].2;
+            let mut s = seg;
+            s.kind = kind;
+            s.stroke_color = Some(kind.default_rgb());
+            new_segs.push(s);
+            if kind == StrokeKind::Fold {
+                fold_count += 1;
+            } else {
+                cut_count += 1;
+            }
+        } else {
+            let dir = seg.p2 - seg.p1;
+            let group_id = seg.group_id;
+            for (t0, t1, kind) in runs {
+                let sp1 = seg.p1 + dir * t0;
+                let sp2 = seg.p1 + dir * t1;
+                if sp1.dist(sp2) < MIN_SEG_LEN {
+                    continue;
+                }
+                let id = doc.alloc_id();
+                new_segs.push(crate::model::Segment {
+                    id,
+                    p1: sp1,
+                    p2: sp2,
+                    kind,
+                    stroke_color: Some(kind.default_rgb()),
+                    group_id,
+                });
+                if kind == StrokeKind::Fold {
+                    fold_count += 1;
+                } else {
+                    cut_count += 1;
+                }
+            }
+        }
+    }
+
+    doc.segments = new_segs;
+    doc.mark_changed();
+    (cut_count, fold_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry;
+    use crate::templates;
+
+    #[test]
+    fn test_classify_cuts_and_folds_b1() {
+        let mut doc = templates::generate_b1_box(&templates::B1Params::default());
+        let expected_cuts = doc.segments.iter().filter(|s| s.kind == StrokeKind::Cut).count();
+        let expected_folds = doc.segments.iter().filter(|s| s.kind == StrokeKind::Fold).count();
+        // Strip all colors and force everything to Cut + black
+        for s in &mut doc.segments {
+            s.kind = StrokeKind::Cut;
+            s.stroke_color = Some([0, 0, 0]);
+        }
+        let (cuts, folds) = classify_cuts_and_folds(&mut doc);
+        assert_eq!(cuts, expected_cuts);
+        assert_eq!(folds, expected_folds);
+        assert!(doc.segments.iter().all(|s| s.stroke_color == Some(s.kind.default_rgb())));
+    }
 
     #[test]
     fn test_planar_cross_five_faces_four_hinges() {

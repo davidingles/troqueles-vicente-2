@@ -477,6 +477,12 @@ pub struct CadApp {
     // Fase 4: Catalog Database (5 categories), Parametric B1, Piezas & Artwork Overlay
     pub show_b1_modal: bool,
     pub b1_params: B1Params,
+    pub quick_b1_active: bool,
+    pub quick_b1_ancho: String,
+    pub quick_b1_largo: String,
+    pub quick_b1_alto: String,
+    pub quick_b1_focus_first: bool,
+    pub quick_b1_prev_doc: Option<Document>,
     pub show_catalog_modal: bool,
     pub catalog_category: CatalogCategory,
     pub catalog_search: String,
@@ -590,6 +596,12 @@ impl Default for CadApp {
             mesh_3d_key: (u64::MAX, 0, 0, BoardMaterial::Kraft, None),
             show_b1_modal: false,
             b1_params: B1Params::default(),
+            quick_b1_active: false,
+            quick_b1_ancho: String::new(),
+            quick_b1_largo: String::new(),
+            quick_b1_alto: String::new(),
+            quick_b1_focus_first: false,
+            quick_b1_prev_doc: None,
             show_catalog_modal: false,
             catalog_category: CatalogCategory::Cajas,
             catalog_search: String::new(),
@@ -5815,7 +5827,240 @@ impl CadApp {
         }
     }
 
+    fn open_quick_b1(&mut self) {
+        let fmt_mm = |v: f64| -> String {
+            if (v - v.round()).abs() < 1e-6 {
+                format!("{:.0}", v)
+            } else {
+                format!("{:.1}", v)
+            }
+        };
+        if !self.quick_b1_active {
+            self.quick_b1_prev_doc = Some(self.doc.clone());
+        }
+        self.quick_b1_ancho = fmt_mm(self.b1_params.width_mm);
+        self.quick_b1_largo = fmt_mm(self.b1_params.length_mm);
+        self.quick_b1_alto = fmt_mm(self.b1_params.height_mm);
+        self.quick_b1_active = true;
+        self.quick_b1_focus_first = true;
+        let doc = templates::generate_b1_box(&self.b1_params);
+        let lbl = format!(
+            "Caja B1 {:.0}×{:.0}×{:.0} mm",
+            self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
+        );
+        self.load_template_doc(doc, &lbl);
+    }
+
+    fn show_quick_b1_modal(&mut self, ctx: &egui::Context) {
+        if !self.quick_b1_active {
+            return;
+        }
+
+        let parse_dim = |s: &str| -> Option<f64> {
+            let trimmed = s.trim().replace(',', ".");
+            trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 10.0 && *v <= 5000.0)
+        };
+
+        // Compute screen position directly below the B1 box on the canvas
+        let screen_rect = ctx.screen_rect();
+        let canvas_rect = self.last_canvas_rect.unwrap_or(screen_rect);
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for s in &self.doc.segments {
+            min_x = min_x.min(s.p1.x).min(s.p2.x);
+            min_y = min_y.min(s.p1.y).min(s.p2.y);
+            max_x = max_x.max(s.p1.x).max(s.p2.x);
+        }
+        let (cx, top_y) = if min_x.is_finite() {
+            let bl = self.cam.world_to_screen(canvas_rect, Vec2::new(min_x, min_y));
+            let br = self.cam.world_to_screen(canvas_rect, Vec2::new(max_x, min_y));
+            let center_x = (0.5 * (bl.x + br.x))
+                .clamp(canvas_rect.min.x + 230.0, (canvas_rect.max.x - 230.0).max(canvas_rect.min.x + 230.0));
+            let box_bot_y = bl.y.max(br.y);
+            let y = (box_bot_y + 14.0)
+                .clamp(canvas_rect.min.y + 40.0, (canvas_rect.max.y - 118.0).max(canvas_rect.min.y + 40.0));
+            (center_x, y)
+        } else {
+            (
+                canvas_rect.center().x,
+                (canvas_rect.center().y + 120.0).min(canvas_rect.max.y - 118.0),
+            )
+        };
+
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+        let mut dims_changed = false;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            do_cancel = true;
+        }
+
+        let light = self.light_mode;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(if light { Color32::from_rgb(0xf8, 0xfa, 0xfc) } else { Color32::from_rgb(0x11, 0x18, 0x27) })
+            .stroke(Stroke::new(
+                1.5_f32,
+                if light { Color32::from_rgb(0x02, 0x84, 0xc7) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) },
+            ))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 10));
+
+        egui::Area::new(egui::Id::new("quick_b1_modal_area"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(cx, top_y))
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Caja B1")
+                                .strong()
+                                .size(13.5)
+                                .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) }),
+                        );
+                        let total_w = 2.0 * self.b1_params.length_mm + 2.0 * self.b1_params.width_mm + self.b1_params.glue_tab_mm;
+                        let total_h = self.b1_params.height_mm + self.b1_params.width_mm;
+                        ui.label(
+                            RichText::new(format!("· Pliego {:.0} × {:.0} mm", total_w, total_h))
+                                .size(11.5)
+                                .color(if light { Color32::from_rgb(0x47, 0x55, 0x69) } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 0.0);
+
+                        // Ancho
+                        ui.label(RichText::new("Ancho").strong().size(12.5));
+                        let ancho_id = egui::Id::new("quick_b1_ancho_input");
+                        let ancho_out = egui::TextEdit::singleline(&mut self.quick_b1_ancho)
+                            .id(ancho_id)
+                            .desired_width(64.0)
+                            .hint_text("mm")
+                            .show(ui);
+                        if self.quick_b1_focus_first {
+                            ancho_out.response.request_focus();
+                            let mut state = ancho_out.state;
+                            let end = egui::text::CCursor::new(self.quick_b1_ancho.chars().count());
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                end,
+                            )));
+                            state.store(ctx, ancho_id);
+                            self.quick_b1_focus_first = false;
+                        }
+                        if ancho_out.response.changed() {
+                            dims_changed = true;
+                        }
+                        if ancho_out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            do_confirm = true;
+                        }
+
+                        // Largo
+                        ui.label(RichText::new("Largo").strong().size(12.5));
+                        let largo_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_b1_largo)
+                                .id(egui::Id::new("quick_b1_largo_input"))
+                                .desired_width(64.0)
+                                .hint_text("mm"),
+                        );
+                        if largo_resp.changed() {
+                            dims_changed = true;
+                        }
+                        if largo_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            do_confirm = true;
+                        }
+
+                        // Alto
+                        ui.label(RichText::new("Alto").strong().size(12.5));
+                        let alto_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_b1_alto)
+                                .id(egui::Id::new("quick_b1_alto_input"))
+                                .desired_width(64.0)
+                                .hint_text("mm"),
+                        );
+                        if alto_resp.changed() {
+                            dims_changed = true;
+                        }
+                        if alto_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            do_confirm = true;
+                        }
+
+                        let ok_btn = egui::Button::new(RichText::new("Crear").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
+                        if ui.add_sized([68.0, 24.0], ok_btn).clicked() {
+                            do_confirm = true;
+                        }
+                        if ui.add_sized([26.0, 24.0], egui::Button::new("✕")).on_hover_text("Cancelar (Esc)").clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if dims_changed {
+            let mut updated = false;
+            if let Some(w) = parse_dim(&self.quick_b1_ancho) {
+                if (w - self.b1_params.width_mm).abs() > 1e-6 {
+                    self.b1_params.width_mm = w;
+                    updated = true;
+                }
+            }
+            if let Some(l) = parse_dim(&self.quick_b1_largo) {
+                if (l - self.b1_params.length_mm).abs() > 1e-6 {
+                    self.b1_params.length_mm = l;
+                    updated = true;
+                }
+            }
+            if let Some(h) = parse_dim(&self.quick_b1_alto) {
+                if (h - self.b1_params.height_mm).abs() > 1e-6 {
+                    self.b1_params.height_mm = h;
+                    updated = true;
+                }
+            }
+            if updated {
+                let doc = templates::generate_b1_box(&self.b1_params);
+                let lbl = format!(
+                    "Caja B1 {:.0}×{:.0}×{:.0} mm",
+                    self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
+                );
+                self.load_template_doc(doc, &lbl);
+            }
+        }
+
+        if do_cancel {
+            if let Some(prev) = self.quick_b1_prev_doc.take() {
+                self.doc = prev;
+                self.selected.clear();
+                self.pending_fit = true;
+                self.cam_3d.auto_fitted = false;
+                self.status = "Creación rápida de Caja B1 cancelada.".into();
+            }
+            self.quick_b1_active = false;
+        } else if do_confirm {
+            if let Some(w) = parse_dim(&self.quick_b1_ancho) {
+                self.b1_params.width_mm = w;
+            }
+            if let Some(l) = parse_dim(&self.quick_b1_largo) {
+                self.b1_params.length_mm = l;
+            }
+            if let Some(h) = parse_dim(&self.quick_b1_alto) {
+                self.b1_params.height_mm = h;
+            }
+            let doc = templates::generate_b1_box(&self.b1_params);
+            let lbl = format!(
+                "Caja B1 {:.0}×{:.0}×{:.0} mm",
+                self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
+            );
+            self.load_template_doc(doc, &lbl);
+            self.quick_b1_prev_doc = None;
+            self.quick_b1_active = false;
+        }
+    }
+
     fn show_fase4_modals(&mut self, ctx: &egui::Context) {
+        self.show_quick_b1_modal(ctx);
         // --- MODAL: NUEVA CAJA B1 (FEFCO 0201) ---
         if self.show_b1_modal {
             let mut open = self.show_b1_modal;
@@ -6272,9 +6517,10 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    // File icons: Abrir (yellow folder), Importar (green folder), Guardar (yellow floppy), Exportar (green floppy)
+                    // File icons: Abrir (yellow folder), Importar (green folder), Guardar (yellow floppy), Exportar (green floppy), Ploter (red floppy)
                     let yellow_ico = if light { Color32::from_rgb(0xb4, 0x7b, 0x04) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) };
                     let green_ico = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
+                    let red_ico = if light { Color32::from_rgb(0xb9, 0x1c, 0x1c) } else { Color32::from_rgb(0xef, 0x44, 0x44) };
 
                     // Abrir (carpeta amarilla)
                     {
@@ -6350,6 +6596,17 @@ impl eframe::App for CadApp {
                                 }
                             },
                         );
+                    }
+
+                    // Ploter (disquete rojo)
+                    {
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { red_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_floppy_icon(p, rect.shrink(3.0), red_ico);
+                        let _ = resp.on_hover_text("ploter");
                     }
                     ui.separator();
 
@@ -6499,6 +6756,45 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Quick B1 button (right of Zoom): miniature B1 dieline icon
+                    {
+                        let is_active = self.quick_b1_active;
+                        let accent = Color32::from_rgb(0x00, 0xb8, 0xf5);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(52.0, 46.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_text("Caja B1 rápida (Ancho × Largo × Alto)");
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x02, 0x84, 0xc7)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            btn_bg
+                        };
+                        let border = if is_active {
+                            Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                        } else if hovered {
+                            Stroke::new(1.0_f32, disp_accent)
+                        } else {
+                            Stroke::new(1.0_f32, btn_border)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 6.0, bg);
+                        p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+                        let icon_rect = Rect::from_center_size(rect.center(), EguiVec2::new(42.0, 22.0));
+                        icons::draw_b1_box_icon(p, icon_rect, light, is_active);
+                        if resp.clicked() {
+                            self.open_quick_b1();
+                        }
+                    }
+
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -6564,6 +6860,92 @@ impl eframe::App for CadApp {
                             self.show_catalog_modal = true;
                         }
                     }
+                });
+
+                // --- HERRAMIENTAS ESPECIALES (estética diferenciada) ---
+                ui.add_space(4.0);
+                let special_frame = egui::Frame::NONE
+                    .fill(if light {
+                        Color32::from_rgb(0xee, 0xf2, 0xff)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0x43, 0x38, 0xca, 28)
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if light {
+                            Color32::from_rgb(0xa5, 0xb4, 0xfc)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0x81, 0x8c, 0xf8, 120)
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 4));
+
+                special_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 0.0);
+                        ui.label(
+                            RichText::new("✦ ESPECIALES")
+                                .size(10.5)
+                                .strong()
+                                .color(if light {
+                                    Color32::from_rgb(0x43, 0x38, 0xca)
+                                } else {
+                                    Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                }),
+                        );
+
+                        // Special Tool 1: Calcular Hendidos
+                        {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                EguiVec2::new(150.0, 26.0),
+                                egui::Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            let fill = if hovered {
+                                Color32::from_rgb(0x63, 0x66, 0xf1)
+                            } else if light {
+                                Color32::from_rgb(0x4f, 0x46, 0xe5)
+                            } else {
+                                Color32::from_rgb(0x37, 0x30, 0xa3)
+                            };
+                            let border = if hovered {
+                                Stroke::new(1.5_f32, Color32::from_rgb(0xfb, 0xbf, 0x24))
+                            } else {
+                                Stroke::new(1.2_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(rect, 13.0, fill);
+                            p.rect_stroke(rect, 13.0, border, egui::StrokeKind::Inside);
+
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(rect.min.x + 17.0, rect.center().y),
+                                EguiVec2::splat(16.0),
+                            );
+                            icons::draw_calc_folds_icon(p, icon_rect);
+                            p.text(
+                                Pos2::new(rect.min.x + 31.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "Calcular Hendidos",
+                                FontId::proportional(12.0),
+                                Color32::WHITE,
+                            );
+
+                            if resp
+                                .on_hover_text(
+                                    "Analiza el troquel y clasifica automáticamente líneas de corte (azul) y hendidos/dobleces (rojo)",
+                                )
+                                .clicked()
+                            {
+                                let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
+                                self.selected.clear();
+                                self.cam_3d.auto_fitted = false;
+                                self.status = format!(
+                                    "Calcular Hendidos: {cuts} líneas de corte (azul) y {folds} hendidos (rojo) detectados."
+                                );
+                            }
+                        }
+                    });
                 });
             });
 
@@ -6916,6 +7298,24 @@ impl eframe::App for CadApp {
                                     .show_value(true)
                                     .suffix("×"),
                             );
+                            ui.separator();
+                            ui.label(RichText::new("Auto-cotas").size(13.5).strong().color(Color32::from_rgb(0x38, 0xbd, 0xf8)));
+                            for (mode, label) in [
+                                (DimsMode::Hidden, "Ocultas"),
+                                (DimsMode::Principales, "Principales"),
+                                (DimsMode::Todas, "Todas"),
+                            ] {
+                                if opt_mode_btn(ui, label, self.dims_mode == mode, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                    self.dims_mode = mode;
+                                }
+                            }
+                            if self.dims_mode != DimsMode::Hidden {
+                                ui.add(
+                                    egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text("Tamaño de texto de auto-cotas");
+                            }
                         }
                         Tool::Pen => {
                             let node_count = match &self.draft {
@@ -7566,34 +7966,9 @@ impl eframe::App for CadApp {
 
                     ui.add_space(8.0);
 
-                    // --- COTAS ---
+                    // --- ÁREAS ---
                     card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("COTAS").size(10.5).strong().color(text_muted));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (mode, label) in [
-                                (DimsMode::Hidden, "Ocultas"),
-                                (DimsMode::Principales, "Princ."),
-                                (DimsMode::Todas, "Todas"),
-                            ] {
-                                let active = self.dims_mode == mode;
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(11.0)
-                                        .color(if active { Color32::WHITE } else { text_muted }),
-                                )
-                                .fill(if active {
-                                    Color32::from_rgb(0x02, 0x84, 0xc7)
-                                } else {
-                                    btn_bg
-                                });
-                                if ui.add_sized([53.0, 24.0], btn).clicked() {
-                                    self.dims_mode = mode;
-                                }
-                            }
-                        });
-                        ui.add(egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0).show_value(false));
+                        ui.label(RichText::new("ÁREAS").size(10.5).strong().color(text_muted));
                         ui.add_space(4.0);
                         ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
                         ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).show_value(false));
