@@ -8,7 +8,7 @@ use crate::fold_3d::{self, BoardMaterial, FoldedMesh3D};
 use crate::geometry;
 use crate::icons;
 use crate::io_cad;
-use crate::model::{Camera2D, Dimension, Document, GuideOrientation, StrokeKind, Vec2};
+use crate::model::{Camera2D, Dimension, DimensionKind, Document, GuideOrientation, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
 use crate::spatial::{SnapResult, SpatialIndex};
@@ -76,7 +76,7 @@ impl Tool {
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
             Tool::Mirror => "Espejo",
-            Tool::Array => "Rotar/Array",
+            Tool::Array => "Rotar",
             Tool::Group => "Grupo",
             Tool::SmartTrim => "Trim",
             Tool::Intersect => "Intersección",
@@ -96,8 +96,11 @@ impl Tool {
     pub fn is_icon_only(self) -> bool {
         matches!(
             self,
-            Tool::Dimension
+            Tool::Select
+                | Tool::Transform
+                | Tool::Dimension
                 | Tool::Move
+                | Tool::Stretch
                 | Tool::Line
                 | Tool::Pen
                 | Tool::Pencil
@@ -105,7 +108,10 @@ impl Tool {
                 | Tool::Circle
                 | Tool::Star
                 | Tool::Handle
+                | Tool::StrokeColor
                 | Tool::Parallel
+                | Tool::Mirror
+                | Tool::Array
                 | Tool::Tangent
                 | Tool::Group
                 | Tool::SmartTrim
@@ -114,9 +120,30 @@ impl Tool {
                 | Tool::Fillet
                 | Tool::Chamfer
                 | Tool::Erase
+                | Tool::ErasePartial
                 | Tool::Scale
                 | Tool::Zoom
         )
+    }
+
+    pub fn shortcut_key(self) -> Option<&'static str> {
+        match self {
+            Tool::Select => Some("S"),
+            Tool::Move => Some("G"),
+            Tool::Dimension => Some("M"),
+            Tool::Line => Some("L"),
+            Tool::Pen => Some("P"),
+            Tool::Pencil => Some("N"),
+            Tool::Circle => Some("C"),
+            Tool::Mirror => Some("O"),
+            Tool::Array => Some("R"),
+            Tool::SmartTrim => Some("T"),
+            Tool::Intersect => Some("I"),
+            Tool::Extend => Some("F"),
+            Tool::Erase => Some("D"),
+            Tool::Zoom => Some("Z"),
+            _ => None,
+        }
     }
 
     pub fn accent(self) -> Color32 {
@@ -159,18 +186,18 @@ impl Tool {
             Tool::Move => "Mover (G)",
             Tool::Stretch => "Desplazar (Shift+M)",
             Tool::Dimension => "Acotar (M)",
-            Tool::Line => "Línea (L)",
+            Tool::Line => "Línea (L · L×2: curvar)",
             Tool::Pen => "Pluma (P)",
-            Tool::Pencil => "Lápiz",
+            Tool::Pencil => "Lápiz (N · N×2: suavizar spline · N×3: cerrar)",
             Tool::Rect => "Rectángulo (C×2)",
             Tool::Circle => "Círculo (C) / Rectángulo (C×2) / Triángulo-Estrella (C×3)",
             Tool::Star => "Triángulo / Estrella (C×3)",
             Tool::Handle => "Asa",
-            Tool::StrokeColor => "Trazo/Color (R)",
+            Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
-            Tool::Mirror => "Espejo",
-            Tool::Array => "Rotar/Array",
+            Tool::Mirror => "Espejo (O)",
+            Tool::Array => "Rotar (R) / Array (R×2)",
             Tool::Group => "Grupo (Ctrl+G)",
             Tool::SmartTrim => "Trim (T)",
             Tool::Intersect => "Intersección (I)",
@@ -224,6 +251,9 @@ pub enum DimMode {
     PointToPoint,
     OrthoVectors,
     ChainLine,
+    Radius,
+    Diameter,
+    Angle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +313,17 @@ pub enum Draft {
     DimPlace {
         dims: Vec<(Vec2, Vec2, String)>,
         anchor: Vec2,
+    },
+    DimCirclePlace {
+        center: Vec2,
+        radius: f64,
+        is_diameter: bool,
+    },
+    DimAngleFirst(u64),
+    DimAnglePlace {
+        vertex: Vec2,
+        dir1: Vec2,
+        dir2: Vec2,
     },
     DimMoveLabel(u64),
     PenBezier {
@@ -367,6 +408,7 @@ pub struct CadApp {
     pub mirror_copies: usize,
     pub array_angle_deg: f64,
     pub array_use_angle: bool,
+    pub array_mode: bool,
     pub array_copies: usize,
     pub scale_factor: f64,
     pub move_copy: bool,
@@ -380,6 +422,8 @@ pub struct CadApp {
     pub circle_radius_mm: f64,
     pub circle_use_radius: bool,
     pub star_points: usize,
+    pub star_points_input: String,
+    star_wheel_accum: f32,
     pub tangent_mode: TangentMode,
     pub tangent_radius_mm: f64,
     pub tangent_use_radius: bool,
@@ -484,6 +528,7 @@ impl Default for CadApp {
             mirror_copies: 1,
             array_angle_deg: 45.0,
             array_use_angle: false,
+            array_mode: false,
             array_copies: 0,
             scale_factor: 1.0,
             move_copy: false,
@@ -497,6 +542,8 @@ impl Default for CadApp {
             circle_radius_mm: 25.0,
             circle_use_radius: false,
             star_points: 3,
+            star_points_input: "3".into(),
+            star_wheel_accum: 0.0,
             tangent_mode: TangentMode::Circle,
             tangent_radius_mm: 20.0,
             tangent_use_radius: false,
@@ -623,14 +670,17 @@ impl CadApp {
         self.tool = next;
         self.draft = None;
         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
         self.stretch_xy_input.clear();
         self.stretch_focus_input = false;
         self.xy_dim_input.clear();
         self.xy_dim_focus = false;
         self.move_use_dist = false;
         self.move_repeat_armed = false;
+        self.line_bezier_mode = false;
         self.transform_drag = None;
         if next == Tool::Array {
+            self.array_mode = false;
             self.array_copies = 0;
             self.array_use_angle = false;
         }
@@ -640,6 +690,9 @@ impl CadApp {
         if next == Tool::Tangent {
             self.tangent_use_radius = false;
             self.tangent_snap_active = true;
+        }
+        if next == Tool::Star {
+            self.star_points_input = self.star_points.to_string();
         }
         if next == Tool::Transform {
             if self.selected.is_empty() {
@@ -651,6 +704,54 @@ impl CadApp {
                 );
             }
         }
+    }
+
+    const STAR_POINTS_MIN: usize = 3;
+    const STAR_POINTS_MAX: usize = 128;
+
+    fn set_star_points(&mut self, n: usize, sync_input: bool) {
+        let clamped = n.clamp(Self::STAR_POINTS_MIN, Self::STAR_POINTS_MAX);
+        self.star_points = clamped;
+        if sync_input {
+            self.star_points_input = clamped.to_string();
+        }
+        if let Some(Draft::StarInner { points, .. }) = &mut self.draft {
+            *points = clamped;
+        }
+        self.status = if clamped == 3 {
+            "Triángulo / Estrella: 3 puntas (triángulo). Rueda o teclea un número (3–128).".into()
+        } else {
+            format!("Estrella: {} puntas (rueda o teclea un número).", clamped)
+        };
+    }
+
+    /// Low-sensitivity wheel step for star points using raw scroll delta.
+    /// Caps each event so one physical notch never jumps multiple points, and
+    /// accumulates smooth/high-res wheel ticks before stepping by 1.
+    fn apply_star_wheel_delta(&mut self, raw_scroll_y: f32) -> bool {
+        if raw_scroll_y.abs() <= 0.01 {
+            return false;
+        }
+        if (raw_scroll_y > 0.0 && self.star_wheel_accum < 0.0)
+            || (raw_scroll_y < 0.0 && self.star_wheel_accum > 0.0)
+        {
+            self.star_wheel_accum = 0.0;
+        }
+        self.star_wheel_accum += raw_scroll_y.clamp(-45.0, 45.0);
+        const STAR_WHEEL_THRESHOLD: f32 = 45.0;
+        if self.star_wheel_accum.abs() >= STAR_WHEEL_THRESHOLD {
+            let dir_up = self.star_wheel_accum > 0.0;
+            self.star_wheel_accum = 0.0;
+            let next = if dir_up {
+                (self.star_points + 1).min(Self::STAR_POINTS_MAX)
+            } else {
+                self.star_points.saturating_sub(1).max(Self::STAR_POINTS_MIN)
+            };
+            self.typed_buf.clear();
+            self.set_star_points(next, true);
+            return true;
+        }
+        false
     }
 
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
@@ -782,6 +883,7 @@ impl CadApp {
             }
         }
         self.draft = None;
+        self.line_bezier_mode = false;
         if segs_added == 0 {
             self.doc.undo();
         } else {
@@ -791,6 +893,41 @@ impl CadApp {
                 nodes.len()
             );
         }
+    }
+
+    /// Converts the segment nearest to `pt` into a 2-node editable Bezier spline with handles.
+    fn convert_nearest_line_to_bezier(&mut self, pt: Vec2) -> bool {
+        if let Some(id) = self.spatial.nearest_segment(&self.doc, pt, f64::INFINITY) {
+            if let Some(idx) = self.doc.find_segment_index(id) {
+                let seg = self.doc.segments[idx].clone();
+                let d = seg.p2.sub(seg.p1);
+                let h1 = seg.p1.add(d.scale(1.0 / 3.0));
+                let h2 = seg.p1.add(d.scale(2.0 / 3.0));
+                self.doc.push_undo();
+                self.doc.segments.remove(idx);
+                self.doc.mark_changed();
+                self.selected.remove(&id);
+                self.draft = Some(Draft::PenBezier {
+                    nodes: vec![
+                        crate::model::BezierNode {
+                            anchor: seg.p1,
+                            handle_in: None,
+                            handle_out: Some(h1),
+                        },
+                        crate::model::BezierNode {
+                            anchor: seg.p2,
+                            handle_in: Some(h2),
+                            handle_out: None,
+                        },
+                    ],
+                    drag: None,
+                    closed: false,
+                });
+                self.status = "Línea convertida a spline con manejadores: arrastra los manejadores azules (Enter / clic der para confirmar).".into();
+                return true;
+            }
+        }
+        false
     }
 
     /// Computes strictly parallel (perpendicular) displacement for a set of dimensions being placed.
@@ -820,12 +957,91 @@ impl CadApp {
                 offset,
                 text_pos: None,
                 color: col,
+                kind: DimensionKind::Linear,
             });
         }
         self.doc.mark_changed();
         self.draft = None;
         self.selected.clear();
         self.status = format!("{count} cota(s) {msg_suffix}. Pulsa N cerca de un número para moverlo.");
+    }
+
+    fn commit_circle_dimension(&mut self, center: Vec2, radius: f64, is_diameter: bool, cursor: Vec2) {
+        let dir = cursor.sub(center).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+        let dist = cursor.dist(center);
+        let text_pos = if dist > radius * 1.15 {
+            Some(cursor)
+        } else {
+            None
+        };
+        let (p1, p2, label, kind) = if is_diameter {
+            (
+                center.sub(dir.scale(radius)),
+                center.add(dir.scale(radius)),
+                format!("Ø {:.1} mm", radius * 2.0),
+                DimensionKind::Diameter,
+            )
+        } else {
+            (
+                center,
+                center.add(dir.scale(radius)),
+                format!("R {radius:.1} mm"),
+                DimensionKind::Radius,
+            )
+        };
+        self.doc.push_undo();
+        let id = self.doc.alloc_id();
+        self.doc.dimensions.push(Dimension {
+            id,
+            p1,
+            p2,
+            label: label.clone(),
+            offset: Vec2::ZERO,
+            text_pos,
+            color: self.dim_color,
+            kind,
+        });
+        self.doc.mark_changed();
+        self.draft = None;
+        self.selected.clear();
+        self.status = format!("Cota {label} fijada. Pulsa N cerca del número para moverlo.");
+    }
+
+    fn commit_angle_dimension(&mut self, vertex: Vec2, dir1: Vec2, dir2: Vec2, cursor: Vec2) {
+        let (start_angle, sweep_angle, arc_radius) =
+            geometry::compute_angle_dimension_sector(vertex, dir1, dir2, cursor);
+        let deg = sweep_angle.to_degrees();
+        let label = format!("{deg:.1}°");
+        let p1 = Vec2::new(
+            vertex.x + start_angle.cos() * arc_radius,
+            vertex.y + start_angle.sin() * arc_radius,
+        );
+        let end_a = start_angle + sweep_angle;
+        let p2 = Vec2::new(
+            vertex.x + end_a.cos() * arc_radius,
+            vertex.y + end_a.sin() * arc_radius,
+        );
+        self.doc.push_undo();
+        let id = self.doc.alloc_id();
+        self.doc.dimensions.push(Dimension {
+            id,
+            p1,
+            p2,
+            label: label.clone(),
+            offset: Vec2::ZERO,
+            text_pos: None,
+            color: self.dim_color,
+            kind: DimensionKind::Angle {
+                vertex,
+                start_angle,
+                sweep_angle,
+                arc_radius,
+            },
+        });
+        self.doc.mark_changed();
+        self.draft = None;
+        self.selected.clear();
+        self.status = format!("Cota angular {label} fijada. Pulsa N cerca del número para moverlo.");
     }
 
     /// Deletes a guide or an ENTIRE connected shape (circle, square, rectangle, group, or chain of joined traces).
@@ -1141,6 +1357,7 @@ impl CadApp {
             self.move_dist_mm = dist;
             self.move_use_dist = false;
             self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
             self.status = format!("{} elemento(s) movido(s) ortogonalmente {dist:.1} mm.", ns + ng);
             return;
         }
@@ -1158,6 +1375,7 @@ impl CadApp {
         self.move_dist_mm = dist;
         self.move_use_dist = false;
         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
         if self.move_repeat_armed {
             self.draft = Some(Draft::ParallelRepeat(rep));
             self.status = format!(
@@ -1516,12 +1734,14 @@ impl CadApp {
             self.selected.clear();
             self.last_anchor = None;
             self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
             self.stretch_xy_input.clear();
             self.stretch_focus_input = false;
             self.xy_dim_input.clear();
             self.xy_dim_focus = false;
             self.move_use_dist = false;
             self.move_repeat_armed = false;
+            self.line_bezier_mode = false;
             self.transform_drag = None;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
@@ -1559,6 +1779,19 @@ impl CadApp {
                         Tool::Tangent => {
                             self.tangent_radius_mm = val;
                             self.tangent_use_radius = true;
+                        }
+                        Tool::Star => {
+                            if let Ok(n) = self.typed_buf.parse::<usize>() {
+                                if n >= Self::STAR_POINTS_MIN {
+                                    self.set_star_points(n, true);
+                                } else {
+                                    self.status = format!(
+                                        "Estrella: escribiendo puntas \"{}\"… (mín. {}).",
+                                        self.typed_buf,
+                                        Self::STAR_POINTS_MIN
+                                    );
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1663,6 +1896,26 @@ impl CadApp {
                             self.xy_dim_focus = true;
                             continue;
                         }
+                        if self.tool == Tool::Star {
+                            if txt.chars().all(|c| c.is_ascii_digit()) {
+                                if self.typed_buf.len() >= 3 {
+                                    self.typed_buf.clear();
+                                }
+                                self.typed_buf.push_str(&txt);
+                                if let Ok(n) = self.typed_buf.parse::<usize>() {
+                                    if n >= Self::STAR_POINTS_MIN {
+                                        self.set_star_points(n, true);
+                                    } else {
+                                        self.status = format!(
+                                            "Estrella: escribiendo puntas \"{}\"… (mín. {}).",
+                                            self.typed_buf,
+                                            Self::STAR_POINTS_MIN
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let ch = if txt == "," { "." } else { txt.as_str() };
                         self.typed_buf.push_str(ch);
                         if let Ok(val) = self.typed_buf.parse::<f64>() {
@@ -1745,6 +1998,7 @@ impl CadApp {
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
             self.confirm_active_draft_with_enter();
             self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
             return;
         }
 
@@ -1777,38 +2031,114 @@ impl CadApp {
             self.status = "Desplazar (Shift+M): arrastra un rectángulo para envolver los trazos/extremos a desplazar.".into();
             return;
         }
-        // M: Acotar (M×1: punto a punto · M×2: ortogonal vector-vector · M×3: línea paralelas)
+        // M: Acotar — cicla por todos los botones de la barra (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo)
         if !shift && ctx.input(|i| i.key_pressed(Key::M)) {
             if self.tool != Tool::Dimension {
                 self.set_tool(Tool::Dimension);
                 self.dim_mode = DimMode::PointToPoint;
-                self.status = "Acotar (M×1): Punto a punto. Pulsa M otra vez para Ortogonal vector-vector.".into();
+                self.dim_axis_lock = DimAxisLock::Free;
+                self.status = "Acotar: Punto a punto. Pulsa M para pasar al siguiente modo.".into();
             } else {
                 self.draft = None;
-                self.dim_mode = match self.dim_mode {
-                    DimMode::PointToPoint => {
-                        self.status = "Acotar (M×2): Ortogonal de vector a vector. Pulsa M otra vez para Línea continua.".into();
-                        DimMode::OrthoVectors
+                match (self.dim_mode, self.dim_axis_lock) {
+                    (DimMode::PointToPoint, DimAxisLock::Free) => {
+                        self.dim_axis_lock = DimAxisLock::X;
+                        self.status = "Acotar: Eje X (horizontal). Pulsa M para pasar a Y.".into();
                     }
-                    DimMode::OrthoVectors => {
-                        self.status = "Acotar (M×3): Línea larga H/V que acota todas las paralelas que cruce.".into();
-                        DimMode::ChainLine
+                    (DimMode::PointToPoint, DimAxisLock::X) => {
+                        self.dim_axis_lock = DimAxisLock::Y;
+                        self.status = "Acotar: Eje Y (vertical). Pulsa M para pasar a Ortogonal vector-vector.".into();
                     }
-                    DimMode::ChainLine => {
-                        self.status = "Acotar (M×1): Punto a punto.".into();
-                        DimMode::PointToPoint
+                    (DimMode::PointToPoint, DimAxisLock::Y) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::OrthoVectors;
+                        self.status = "Acotar: Ortogonal vector-vector. Pulsa M para pasar a Línea paralelas.".into();
                     }
-                };
+                    (DimMode::OrthoVectors, _) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::ChainLine;
+                        self.status = "Acotar: Línea paralelas. Pulsa M para pasar a Radio.".into();
+                    }
+                    (DimMode::ChainLine, _) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::Radius;
+                        self.status = "Acotar: Radio — haz clic en un círculo o arco.".into();
+                    }
+                    (DimMode::Radius, _) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::Diameter;
+                        self.status = "Acotar: Diámetro — haz clic en un círculo o arco.".into();
+                    }
+                    (DimMode::Diameter, _) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::Angle;
+                        self.status = "Acotar: Ángulo — haz clic en 1ª línea y luego en 2ª línea.".into();
+                    }
+                    (DimMode::Angle, _) => {
+                        self.dim_axis_lock = DimAxisLock::Free;
+                        self.dim_mode = DimMode::PointToPoint;
+                        self.status = "Acotar: Punto a punto.".into();
+                    }
+                }
             }
             return;
         }
-        // N: Desplazar el número de la cota más cercana con línea indicadora
-        if !shift && ctx.input(|i| i.key_pressed(Key::N)) && self.mouse_over_canvas {
+        // N: Lápiz (N×1) · Suavizar trazado cercano a spline de Pluma (N×2) · Cerrar trazado (N×3)
+        if !shift && ctx.input(|i| i.key_pressed(Key::N)) {
+            if self.tool != Tool::Pencil {
+                self.set_tool(Tool::Pencil);
+                self.status = "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado.".into();
+            } else if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
+                if !closed {
+                    if nodes.len() >= 3 {
+                        let anchors: Vec<Vec2> = nodes.iter().map(|n| n.anchor).collect();
+                        let closed_nodes = geometry::polyline_to_smooth_bezier_nodes(&anchors, true, 0.0);
+                        self.draft = Some(Draft::PenBezier {
+                            nodes: closed_nodes,
+                            drag: None,
+                            closed: true,
+                        });
+                        self.status = "Lápiz (N×3): trazado cerrado en spline suave · Enter o clic der para confirmar (o ajusta manejadores).".into();
+                    } else {
+                        self.status = "Se necesitan al menos 3 nodos para cerrar el trazado.".into();
+                    }
+                } else if nodes.len() >= 3 {
+                    self.commit_pen_bezier(&nodes, true);
+                }
+            } else if let Some(seed_id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
+                let (seg_ids, pts, was_closed) = geometry::extract_ordered_chain_at(&self.doc, seed_id, 0.45);
+                if pts.len() >= 2 && !seg_ids.is_empty() {
+                    let smooth_eps = (self.pencil_smooth_mm * 1.6).max(1.5);
+                    let nodes = geometry::polyline_to_smooth_bezier_nodes(&pts, was_closed, smooth_eps);
+                    let id_set: HashSet<u64> = seg_ids.iter().copied().collect();
+                    self.doc.push_undo();
+                    self.doc.segments.retain(|s| !id_set.contains(&s.id));
+                    self.doc.mark_changed();
+                    self.selected.clear();
+                    let n_nodes = nodes.len();
+                    self.draft = Some(Draft::PenBezier {
+                        nodes,
+                        drag: None,
+                        closed: was_closed,
+                    });
+                    self.status = format!(
+                        "Lápiz (N×2): trazado suavizado a spline de Pluma ({n_nodes} nodos) · 3ª N: cerrar trazado · Enter o clic der: confirmar."
+                    );
+                } else {
+                    self.status = "Lápiz (N×2): no se pudo extraer un trazado válido.".into();
+                }
+            } else {
+                self.status = "Lápiz (N×2): no hay ningún trazado en el lienzo para suavizar.".into();
+            }
+            return;
+        }
+        // Shift+N: Desplazar el número de la cota más cercana con línea indicadora
+        if shift && ctx.input(|i| i.key_pressed(Key::N)) && self.mouse_over_canvas {
             let pt = self.last_world_mouse;
             let mut best: Option<(u64, f64)> = None;
             for dim in &self.doc.dimensions {
                 let (a, b) = dim.line_endpoints();
-                let label_pt = dim.text_pos.unwrap_or_else(|| a.mid(b));
+                let label_pt = dim.text_pos.unwrap_or_else(|| dim.line_midpoint());
                 let d_lbl = pt.dist(label_pt);
                 let d_seg = geometry::dist_point_to_segment(pt, a, b);
                 let d = d_lbl.min(d_seg);
@@ -1818,7 +2148,7 @@ impl CadApp {
             }
             if let Some((dim_id, _)) = best {
                 self.draft = Some(Draft::DimMoveLabel(dim_id));
-                self.status = "Tecla N: mueve el número de la cota al lugar deseado y haz clic (o Enter). Esc: cancelar.".into();
+                self.status = "Shift+N: mueve el número de la cota al lugar deseado y haz clic (o Enter). Esc: cancelar.".into();
             } else {
                 self.status = "No hay cotas en el lienzo para mover su número.".into();
             }
@@ -1883,8 +2213,26 @@ impl CadApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::L)) {
-            self.set_tool(Tool::Line);
-            self.status = "Línea (L) activa.".into();
+            if self.tool != Tool::Line {
+                self.set_tool(Tool::Line);
+                self.line_bezier_mode = false;
+                self.status = "Línea (L) activa · 2ª L: curvar la línea más cercana con manejadores.".into();
+            } else if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
+                if nodes.len() >= 2 {
+                    self.commit_pen_bezier(&nodes, closed);
+                } else {
+                    self.draft = None;
+                    self.line_bezier_mode = false;
+                }
+            } else {
+                self.line_bezier_mode = true;
+                self.draft = None;
+                self.xy_dim_input.clear();
+                self.xy_dim_focus = false;
+                if !self.convert_nearest_line_to_bezier(self.last_world_mouse) {
+                    self.status = "Línea · Curvar (L×2): haz clic en una línea para convertirla en spline con manejadores.".into();
+                }
+            }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::P)) {
@@ -1966,19 +2314,43 @@ impl CadApp {
             }
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::R)) {
-            if !self.selected.is_empty() {
-                let ids: Vec<u64> = self.selected.iter().copied().collect();
-                self.doc.push_undo();
-                let n = geometry::apply_color_to_segments(&mut self.doc, &ids, StrokeKind::Fold.default_rgb());
-                self.status = format!("Tecla R: {n} trazo(s) convertidos a hendido magenta.");
-            } else if self.mouse_over_canvas {
-                if let Some(id) = self.spatial.nearest_segment(&self.doc, self.last_world_mouse, f64::INFINITY) {
-                    self.doc.push_undo();
-                    geometry::apply_color_to_segments(&mut self.doc, &[id], StrokeKind::Fold.default_rgb());
-                    self.status = "Tecla R: trazo convertido a hendido magenta.".into();
-                }
+        // O: Espejo (O×2 alterna Vertical / Horizontal)
+        if !shift && ctx.input(|i| i.key_pressed(Key::O)) {
+            if self.tool != Tool::Mirror {
+                self.set_tool(Tool::Mirror);
+                self.status = "Espejo (O): haz clic para espejar · O o Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo.".into();
+            } else {
+                self.mirror_vertical = !self.mirror_vertical;
+                self.mirror_use_angle = false;
+                self.status = format!(
+                    "Espejo (O): eje {}.",
+                    if self.mirror_vertical { "vertical" } else { "horizontal" }
+                );
             }
+            return;
+        }
+        // R: Rotar · R×2: Array (copias circulares)
+        if !shift && ctx.input(|i| i.key_pressed(Key::R)) {
+            if self.tool != Tool::Array {
+                self.set_tool(Tool::Array);
+                self.array_mode = false;
+                self.array_copies = 0;
+                self.status = "Rotar (R): 1º clic en el centro de giro · Pulsa R otra vez para activar Array.".into();
+            } else if !self.array_mode {
+                self.array_mode = true;
+                if self.array_copies == 0 {
+                    self.array_copies = 3;
+                }
+                self.status = format!(
+                    "Array (R×2): {} copia(s) · Rueda para ajustar copias · Pulsa R para volver a Rotar.",
+                    self.array_copies
+                );
+            } else {
+                self.array_mode = false;
+                self.array_copies = 0;
+                self.status = "Rotar (R): rotación simple (sin copias).".into();
+            }
+            return;
         }
     }
 
@@ -2289,6 +2661,12 @@ impl CadApp {
                 let offset = Self::compute_dim_parallel_offset(&dims, anchor, self.last_world_mouse);
                 self.commit_dimensions(dims, offset, "desplazada(s) en paralelo");
             }
+            Some(Draft::DimCirclePlace { center, radius, is_diameter }) => {
+                self.commit_circle_dimension(center, radius, is_diameter, self.last_world_mouse);
+            }
+            Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) => {
+                self.commit_angle_dimension(vertex, dir1, dir2, self.last_world_mouse);
+            }
             Some(Draft::DimMoveLabel(dim_id)) => {
                 let target = geometry::quantize_vec2_half_mm(self.last_world_mouse);
                 if let Some(dim) = self.doc.dimensions.iter().find(|d| d.id == dim_id).cloned() {
@@ -2304,6 +2682,11 @@ impl CadApp {
             }
             Some(Draft::PenBezier { nodes, closed, .. }) if nodes.len() >= 2 => {
                 self.commit_pen_bezier(&nodes, closed);
+                if self.tool == Tool::Pen {
+                    self.last_tool = Some(Tool::Pen);
+                    self.tool = Tool::Select;
+                    self.status.push_str(" · Pluma soltada.");
+                }
             }
             _ => {}
         }
@@ -2311,6 +2694,7 @@ impl CadApp {
 
     fn handle_canvas_click(&mut self, world_raw: Vec2, world_snap: Vec2, hit_tol: f64, ctrl: bool, shift: bool) {
         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
         self.last_f_seg = None;
         if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
             let target = geometry::quantize_vec2_half_mm(world_raw);
@@ -2330,6 +2714,14 @@ impl CadApp {
         if let Some(Draft::DimPlace { dims, anchor }) = self.draft.clone() {
             let offset = Self::compute_dim_parallel_offset(&dims, anchor, world_raw);
             self.commit_dimensions(dims, offset, "desplazada(s) en paralelo");
+            return;
+        }
+        if let Some(Draft::DimCirclePlace { center, radius, is_diameter }) = self.draft.clone() {
+            self.commit_circle_dimension(center, radius, is_diameter, world_raw);
+            return;
+        }
+        if let Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) = self.draft.clone() {
+            self.commit_angle_dimension(vertex, dir1, dir2, world_raw);
             return;
         }
         if let Some(Draft::ParallelRepeat(rep)) = self.draft.clone() {
@@ -2465,36 +2857,8 @@ impl CadApp {
             }
             Tool::Line => {
                 if self.line_bezier_mode && self.draft.is_none() {
-                    if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            let seg = self.doc.segments[idx].clone();
-                            let d = seg.p2.sub(seg.p1);
-                            let h1 = seg.p1.add(d.scale(1.0 / 3.0));
-                            let h2 = seg.p1.add(d.scale(2.0 / 3.0));
-                            self.doc.push_undo();
-                            self.doc.segments.remove(idx);
-                            self.doc.mark_changed();
-                            self.selected.remove(&id);
-                            self.draft = Some(Draft::PenBezier {
-                                nodes: vec![
-                                    crate::model::BezierNode {
-                                        anchor: seg.p1,
-                                        handle_in: None,
-                                        handle_out: Some(h1),
-                                    },
-                                    crate::model::BezierNode {
-                                        anchor: seg.p2,
-                                        handle_in: Some(h2),
-                                        handle_out: None,
-                                    },
-                                ],
-                                drag: None,
-                                closed: false,
-                            });
-                            self.status = "Línea convertida a curva con manejadores: arrastra los manejadores azules (Enter / clic der para confirmar).".into();
-                        }
-                    } else {
-                        self.status = "No hay ninguna línea para convertir en curva con manejadores.".into();
+                    if !self.convert_nearest_line_to_bezier(world_raw) {
+                        self.status = "No hay ninguna línea para convertir en spline con manejadores.".into();
                     }
                     return;
                 }
@@ -2649,6 +3013,8 @@ impl CadApp {
                         if outer_r >= 0.5 {
                             let base_angle = (world_snap.y - center.y).atan2(world_snap.x - center.x);
                             let points = self.star_points.max(3);
+                            self.typed_buf.clear();
+                            self.star_wheel_accum = 0.0;
                             self.draft = Some(Draft::StarInner {
                                 center,
                                 outer_r,
@@ -2661,9 +3027,11 @@ impl CadApp {
                         }
                     }
                     _ => {
+                        self.typed_buf.clear();
+                        self.star_wheel_accum = 0.0;
                         self.draft = Some(Draft::StarCenter(world_snap));
                         self.status = format!(
-                            "Centro fijado ({} puntas). Usa la rueda para sumar/restar puntas y haz 2º clic para el tamaño.",
+                            "Centro fijado ({} puntas). Usa la rueda o teclea el nº de puntas y haz 2º clic para el tamaño.",
                             self.star_points
                         );
                     }
@@ -2775,6 +3143,70 @@ impl CadApp {
                     } else {
                         self.draft = Some(Draft::DimChainStart(world_snap));
                         self.status = "Acotar (M×3): inicio fijado. Traza una línea larga H o V cruzando las líneas paralelas.".into();
+                    }
+                }
+                DimMode::Radius | DimMode::Diameter => {
+                    let is_diameter = self.dim_mode == DimMode::Diameter;
+                    if let Some((center, radius)) = geometry::find_circle_or_arc_at(&self.doc, world_raw, hit_tol) {
+                        self.draft = Some(Draft::DimCirclePlace {
+                            center,
+                            radius,
+                            is_diameter,
+                        });
+                        self.status = if is_diameter {
+                            format!(
+                                "Diámetro Ø {:.1} mm detectado: gira el ratón para orientarlo (saca el cursor fuera para línea indicadora) y haz clic.",
+                                radius * 2.0
+                            )
+                        } else {
+                            format!(
+                                "Radio R {radius:.1} mm detectado: gira el ratón para orientarlo (saca el cursor fuera para línea indicadora) y haz clic."
+                            )
+                        };
+                    } else {
+                        self.status = if is_diameter {
+                            "Acotar Diámetro: no se detectó ningún círculo o arco cerca del cursor. Haz clic sobre un círculo o curva.".into()
+                        } else {
+                            "Acotar Radio: no se detectó ningún círculo o arco cerca del cursor. Haz clic sobre un círculo o curva.".into()
+                        };
+                    }
+                }
+                DimMode::Angle => {
+                    if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
+                        if let Some(Draft::DimAngleFirst(id1)) = self.draft {
+                            if id1 == id {
+                                self.status = "Selecciona una segunda línea distinta para medir el ángulo.".into();
+                                return;
+                            }
+                            if let (Some(i1), Some(i2)) = (self.doc.find_segment_index(id1), self.doc.find_segment_index(id)) {
+                                let s1 = &self.doc.segments[i1];
+                                let s2 = &self.doc.segments[i2];
+                                if let (Some(d1), Some(d2), Some(vertex)) = (
+                                    s1.p2.sub(s1.p1).normalized(),
+                                    s2.p2.sub(s2.p1).normalized(),
+                                    geometry::line_line_intersection_infinite(s1.p1, s1.p2, s2.p1, s2.p2),
+                                ) {
+                                    self.selected.clear();
+                                    self.draft = Some(Draft::DimAnglePlace {
+                                        vertex,
+                                        dir1: d1,
+                                        dir2: d2,
+                                    });
+                                    self.status = "Ángulo listo: mueve el ratón al cuadrante/radio deseado y haz clic para fijarlo.".into();
+                                } else {
+                                    self.draft = None;
+                                    self.selected.clear();
+                                    self.status = "Las dos líneas son paralelas (0° / 180°).".into();
+                                }
+                            }
+                        } else {
+                            self.draft = Some(Draft::DimAngleFirst(id));
+                            self.selected.clear();
+                            self.selected.insert(id);
+                            self.status = "Acotar Ángulo (M×6): 1ª línea seleccionada. Haz clic en la 2ª línea.".into();
+                        }
+                    } else {
+                        self.status = "No hay líneas en el lienzo.".into();
                     }
                 }
             },
@@ -3810,10 +4242,15 @@ impl CadApp {
                 let cur_s = self.cam.world_to_screen(canvas_rect, world_cur);
                 draw_dashed_line(&p, c, cur_s, Stroke::new(1.1_f32, cyan), 5.0, 4.0);
                 let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
+                let star_hint = if !self.typed_buf.is_empty() && self.tool == Tool::Star {
+                    format!("{n} puntas [tecleado: {}] · R = {outer_r:.1} mm", self.typed_buf)
+                } else {
+                    format!("{n} puntas · R = {outer_r:.1} mm (rueda o teclea nº)")
+                };
                 p.text(
                     cur_s + EguiVec2::new(10.0, -8.0),
                     Align2::LEFT_BOTTOM,
-                    format!("{n} puntas · R = {outer_r:.1} mm (rueda: +/- puntas)"),
+                    star_hint,
                     FontId::proportional(12.0),
                     label_col,
                 );
@@ -3935,6 +4372,105 @@ impl CadApp {
                         self.dim_scale,
                     );
                 }
+            }
+            Draft::DimCirclePlace { center, radius, is_diameter } => {
+                let cursor = self.last_world_mouse;
+                let dir = cursor.sub(*center).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                let text_pos = if cursor.dist(*center) > *radius * 1.15 {
+                    Some(cursor)
+                } else {
+                    None
+                };
+                let (p1, p2, label, kind) = if *is_diameter {
+                    (
+                        center.sub(dir.scale(*radius)),
+                        center.add(dir.scale(*radius)),
+                        format!("Ø {:.1} mm", *radius * 2.0),
+                        DimensionKind::Diameter,
+                    )
+                } else {
+                    (
+                        *center,
+                        center.add(dir.scale(*radius)),
+                        format!("R {:.1} mm", *radius),
+                        DimensionKind::Radius,
+                    )
+                };
+                renderer_2d::draw_dimension_typed(
+                    &p,
+                    canvas_rect,
+                    &self.cam,
+                    p1,
+                    p2,
+                    Vec2::ZERO,
+                    text_pos,
+                    &label,
+                    self.dim_color,
+                    self.dim_scale,
+                    &kind,
+                );
+            }
+            Draft::DimAngleFirst(id1) => {
+                if let Some(id2) = self.spatial.clone_nearest_readonly(&self.doc, self.last_world_mouse) {
+                    if id2 != *id1 {
+                        if let (Some(i1), Some(i2)) = (self.doc.find_segment_index(*id1), self.doc.find_segment_index(id2)) {
+                            let s1 = &self.doc.segments[i1];
+                            let s2 = &self.doc.segments[i2];
+                            if let (Some(d1), Some(d2), Some(vertex)) = (
+                                s1.p2.sub(s1.p1).normalized(),
+                                s2.p2.sub(s2.p1).normalized(),
+                                geometry::line_line_intersection_infinite(s1.p1, s1.p2, s2.p1, s2.p2),
+                            ) {
+                                let (start_angle, sweep_angle, arc_radius) =
+                                    geometry::compute_angle_dimension_sector(vertex, d1, d2, self.last_world_mouse);
+                                let label = format!("{:.1}°", sweep_angle.to_degrees());
+                                let kind = DimensionKind::Angle {
+                                    vertex,
+                                    start_angle,
+                                    sweep_angle,
+                                    arc_radius,
+                                };
+                                renderer_2d::draw_dimension_typed(
+                                    &p,
+                                    canvas_rect,
+                                    &self.cam,
+                                    vertex,
+                                    vertex,
+                                    Vec2::ZERO,
+                                    None,
+                                    &label,
+                                    self.dim_color,
+                                    self.dim_scale,
+                                    &kind,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Draft::DimAnglePlace { vertex, dir1, dir2 } => {
+                let (start_angle, sweep_angle, arc_radius) =
+                    geometry::compute_angle_dimension_sector(*vertex, *dir1, *dir2, self.last_world_mouse);
+                let label = format!("{:.1}°", sweep_angle.to_degrees());
+                let kind = DimensionKind::Angle {
+                    vertex: *vertex,
+                    start_angle,
+                    sweep_angle,
+                    arc_radius,
+                };
+                renderer_2d::draw_dimension_typed(
+                    &p,
+                    canvas_rect,
+                    &self.cam,
+                    *vertex,
+                    *vertex,
+                    Vec2::ZERO,
+                    None,
+                    &label,
+                    self.dim_color,
+                    self.dim_scale,
+                    &kind,
+                );
             }
             Draft::DimMoveLabel(dim_id) => {
                 if let Some(dim) = self.doc.dimensions.iter().find(|d| d.id == *dim_id) {
@@ -5880,119 +6416,105 @@ impl eframe::App for CadApp {
                 });
 
                 ui.add_space(4.0);
-                let row1 = [
+                let all_tools = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
                     Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
-                    Tool::Mirror,
-                ];
-                let row2 = [
-                    Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
+                    Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
                 ];
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 0.0);
+                    ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
 
-                    // Left: 2 rows of CAD tools with crisp GPU vector icons
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
-                        for row in [row1.as_slice(), row2.as_slice()] {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
-                                for &t in row {
-                                    let is_active = self.tool == t
-                                        || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
-                                    let accent = t.accent();
-                                    let icon_only = t.is_icon_only();
-                                    let w = if icon_only {
-                                        if t == Tool::Move { 40.0 } else { 32.0 }
-                                    } else {
-                                        match t {
-                                            Tool::ErasePartial => 112.0,
-                                            Tool::Array | Tool::Transform | Tool::StrokeColor => 104.0,
-                                            _ => 92.0,
-                                        }
-                                    };
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        EguiVec2::new(w, 26.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let resp = resp.on_hover_text(t.shortcut_hint());
-                                    let hovered = resp.hovered();
-                                    let disp_accent = if light { darken_for_light(accent) } else { accent };
-                                    let bg = if is_active {
-                                        if light {
-                                            Color32::from_rgb(0x02, 0x84, 0xc7)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
-                                        }
-                                    } else if hovered {
-                                        btn_hover
-                                    } else {
-                                        btn_bg
-                                    };
-                                    let border = if is_active {
-                                        Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                                    } else if hovered {
-                                        Stroke::new(1.0_f32, disp_accent)
-                                    } else {
-                                        Stroke::new(1.0_f32, btn_border)
-                                    };
-                                    let p = ui.painter();
-                                    p.rect_filled(rect, 6.0, bg);
-                                    p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
-
-                                    let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
-                                    if icon_only {
-                                        let icon_size = if t == Tool::Move {
-                                            EguiVec2::new(30.0, 21.0)
-                                        } else {
-                                            EguiVec2::splat(20.0)
-                                        };
-                                        let icon_rect = Rect::from_center_size(rect.center(), icon_size);
-                                        icons::draw_tool_icon(p, icon_rect, t, icon_fg);
-                                    } else {
-                                        let icon_rect = Rect::from_center_size(
-                                            Pos2::new(rect.min.x + 14.0, rect.center().y),
-                                            EguiVec2::splat(16.0),
-                                        );
-                                        let lbl_fg = if is_active {
-                                            Color32::WHITE
-                                        } else if light {
-                                            text_primary
-                                        } else {
-                                            accent
-                                        };
-                                        icons::draw_tool_icon(p, icon_rect, t, icon_fg);
-                                        p.text(
-                                            Pos2::new(rect.min.x + 26.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            t.label(),
-                                            FontId::proportional(11.8),
-                                            lbl_fg,
-                                        );
-                                    }
-
-                                    if resp.clicked() {
-                                        if t == Tool::Circle {
-                                            match self.tool {
-                                                Tool::Circle => self.set_tool(Tool::Rect),
-                                                Tool::Rect => self.set_tool(Tool::Star),
-                                                _ => self.set_tool(Tool::Circle),
-                                            }
-                                        } else {
-                                            self.set_tool(t);
-                                        }
-                                    }
+                    // Left: single row of large icon-only CAD tools with shortcut key letter on the right
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
+                        for &t in &all_tools {
+                            let is_active = self.tool == t
+                                || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
+                            let accent = t.accent();
+                            let key_badge = t.shortcut_key();
+                            let w = if key_badge.is_some() {
+                                if t == Tool::Move { 50.0 } else { 44.0 }
+                            } else {
+                                38.0
+                            };
+                            let (rect, resp) = ui.allocate_exact_size(
+                                EguiVec2::new(w, 44.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp.on_hover_text(t.shortcut_hint());
+                            let hovered = resp.hovered();
+                            let disp_accent = if light { darken_for_light(accent) } else { accent };
+                            let bg = if is_active {
+                                if light {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
                                 }
-                            });
+                            } else if hovered {
+                                btn_hover
+                            } else {
+                                btn_bg
+                            };
+                            let border = if is_active {
+                                Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                            } else if hovered {
+                                Stroke::new(1.0_f32, disp_accent)
+                            } else {
+                                Stroke::new(1.0_f32, btn_border)
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(rect, 6.0, bg);
+                            p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+
+                            let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
+                            let icon_size = if t == Tool::Move {
+                                EguiVec2::new(30.0, 24.0)
+                            } else {
+                                EguiVec2::splat(26.0)
+                            };
+                            if let Some(k) = key_badge {
+                                let icon_center = Pos2::new(rect.min.x + (w - 13.0) * 0.5 + 2.0, rect.center().y);
+                                let icon_rect = Rect::from_center_size(icon_center, icon_size);
+                                icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                let key_col = if is_active {
+                                    Color32::WHITE
+                                } else if light {
+                                    Color32::from_rgb(0x47, 0x55, 0x69)
+                                } else {
+                                    Color32::from_rgb(0xcb, 0xd5, 0xe1)
+                                };
+                                p.text(
+                                    Pos2::new(rect.max.x - 4.0, rect.center().y + 1.0),
+                                    Align2::RIGHT_CENTER,
+                                    k,
+                                    FontId::proportional(11.5),
+                                    key_col,
+                                );
+                            } else {
+                                let icon_rect = Rect::from_center_size(rect.center(), icon_size);
+                                icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                            }
+
+                            if resp.clicked() {
+                                if t == Tool::Circle {
+                                    match self.tool {
+                                        Tool::Circle => self.set_tool(Tool::Rect),
+                                        Tool::Rect => self.set_tool(Tool::Star),
+                                        _ => self.set_tool(Tool::Circle),
+                                    }
+                                } else {
+                                    self.set_tool(t);
+                                }
+                            }
                         }
                     });
 
                     ui.separator();
 
-                    // Right: 5 double-height (56 px) Database Category Buttons
+                    // Right: 5 Database Category Buttons
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = EguiVec2::new(5.0, 0.0);
                         for cat in CatalogCategory::ALL {
@@ -6000,7 +6522,7 @@ impl eframe::App for CadApp {
                             let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                             let is_open = self.show_catalog_modal && self.catalog_category == cat;
                             let (rect, resp) = ui.allocate_exact_size(
-                                EguiVec2::new(86.0, 56.0),
+                                EguiVec2::new(82.0, 44.0),
                                 egui::Sense::click(),
                             );
                             let hovered = resp.hovered();
@@ -6033,15 +6555,15 @@ impl eframe::App for CadApp {
                             p.rect_stroke(rect, 7.0, border, egui::StrokeKind::Inside);
 
                             let icon_rect = Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.min.y + 21.0),
-                                EguiVec2::new(36.0, 28.0),
+                                Pos2::new(rect.center().x, rect.min.y + 16.0),
+                                EguiVec2::new(30.0, 22.0),
                             );
                             icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
                             p.text(
-                                Pos2::new(rect.center().x, rect.max.y - 10.0),
+                                Pos2::new(rect.center().x, rect.max.y - 8.0),
                                 Align2::CENTER_CENTER,
                                 cat.label(),
-                                FontId::proportional(11.5),
+                                FontId::proportional(11.0),
                                 if is_open { Color32::WHITE } else { text_primary },
                             );
 
@@ -6292,41 +6814,79 @@ impl eframe::App for CadApp {
                         Tool::Dimension => {
                             if opt_mode_btn(
                                 ui,
-                                "Punto a punto (M×1)",
-                                self.dim_mode == DimMode::PointToPoint,
+                                "Punto a punto",
+                                self.dim_mode == DimMode::PointToPoint && self.dim_axis_lock == DimAxisLock::Free,
                                 Color32::from_rgb(0x16, 0xa3, 0x4a),
                             ) {
                                 self.dim_mode = DimMode::PointToPoint;
+                                self.dim_axis_lock = DimAxisLock::Free;
                                 self.draft = None;
                             }
-                            // X / Y orthogonal locks for Punto a punto (M×1)
-                            let mut lock_x = self.dim_axis_lock == DimAxisLock::X;
+                            // X / Y orthogonal locks (also cycled by M)
+                            let mut lock_x = self.dim_mode == DimMode::PointToPoint && self.dim_axis_lock == DimAxisLock::X;
                             if opt_check_btn(ui, &mut lock_x, "X", Color32::from_rgb(0xdc, 0x26, 0x26)) {
                                 self.dim_mode = DimMode::PointToPoint;
                                 self.dim_axis_lock = if lock_x { DimAxisLock::X } else { DimAxisLock::Free };
+                                self.draft = None;
                             }
-                            let mut lock_y = self.dim_axis_lock == DimAxisLock::Y;
+                            let mut lock_y = self.dim_mode == DimMode::PointToPoint && self.dim_axis_lock == DimAxisLock::Y;
                             if opt_check_btn(ui, &mut lock_y, "Y", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
                                 self.dim_mode = DimMode::PointToPoint;
                                 self.dim_axis_lock = if lock_y { DimAxisLock::Y } else { DimAxisLock::Free };
+                                self.draft = None;
                             }
                             if opt_mode_btn(
                                 ui,
-                                "Ortogonal vector-vector (M×2)",
+                                "Ortogonal vector-vector",
                                 self.dim_mode == DimMode::OrthoVectors,
                                 Color32::from_rgb(0x02, 0x84, 0xc7),
                             ) {
                                 self.dim_mode = DimMode::OrthoVectors;
+                                self.dim_axis_lock = DimAxisLock::Free;
                                 self.draft = None;
                             }
                             if opt_mode_btn(
                                 ui,
-                                "Línea paralelas (M×3)",
+                                "Línea paralelas",
                                 self.dim_mode == DimMode::ChainLine,
                                 Color32::from_rgb(0x93, 0x33, 0xea),
                             ) {
                                 self.dim_mode = DimMode::ChainLine;
+                                self.dim_axis_lock = DimAxisLock::Free;
                                 self.draft = None;
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Radio",
+                                self.dim_mode == DimMode::Radius,
+                                Color32::from_rgb(0xd9, 0x77, 0x06),
+                            ) {
+                                self.dim_mode = DimMode::Radius;
+                                self.dim_axis_lock = DimAxisLock::Free;
+                                self.draft = None;
+                                self.status = "Acotar: Radio — haz clic en un círculo o arco.".into();
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Diámetro",
+                                self.dim_mode == DimMode::Diameter,
+                                Color32::from_rgb(0xdb, 0x27, 0x77),
+                            ) {
+                                self.dim_mode = DimMode::Diameter;
+                                self.dim_axis_lock = DimAxisLock::Free;
+                                self.draft = None;
+                                self.status = "Acotar: Diámetro — haz clic en un círculo o arco.".into();
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Ángulo",
+                                self.dim_mode == DimMode::Angle,
+                                Color32::from_rgb(0x4f, 0x46, 0xe5),
+                            ) {
+                                self.dim_mode = DimMode::Angle;
+                                self.dim_axis_lock = DimAxisLock::Free;
+                                self.draft = None;
+                                self.status = "Acotar: Ángulo — haz clic en 1ª línea y luego en 2ª línea.".into();
                             }
                             if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x0d, 0x94, 0x88)) {
                                 self.selected.clear();
@@ -6378,6 +6938,11 @@ impl eframe::App for CadApp {
                             if node_count >= 2 && opt_action_btn(ui, "Finalizar curva (Enter)", Color32::from_rgb(0x93, 0x33, 0xea)) {
                                 if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
                                     self.commit_pen_bezier(&nodes, closed);
+                                    if self.tool == Tool::Pen {
+                                        self.last_tool = Some(Tool::Pen);
+                                        self.tool = Tool::Select;
+                                        self.status.push_str(" · Pluma soltada.");
+                                    }
                                 }
                             }
                             if node_count >= 3 && opt_action_btn(ui, "Cerrar curva", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
@@ -6402,7 +6967,7 @@ impl eframe::App for CadApp {
                             opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
                             opt_check_btn(ui, &mut self.ortho_mode, "Ortogonal", Color32::from_rgb(0x0e, 0xa5, 0xe9));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
-                            if opt_check_btn(ui, &mut self.line_bezier_mode, "Curvar (Ctrl+Shift+S)", Color32::from_rgb(0x93, 0x33, 0xea)) {
+                            if opt_check_btn(ui, &mut self.line_bezier_mode, "Curvar (L×2)", Color32::from_rgb(0x93, 0x33, 0xea)) {
                                 if self.line_bezier_mode && !matches!(self.draft, Some(Draft::PenBezier { .. })) {
                                     self.draft = None;
                                     self.xy_dim_input.clear();
@@ -6421,6 +6986,7 @@ impl eframe::App for CadApp {
                                 }
                                 if opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
                                     self.draft = None;
+                                    self.line_bezier_mode = false;
                                     self.doc.undo();
                                     self.status = "Conversión a curva cancelada.".into();
                                 }
@@ -6525,12 +7091,47 @@ impl eframe::App for CadApp {
                             if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", true, Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.set_tool(Tool::Star);
                             }
-                            wheel_usize(ui, "Puntas", &mut self.star_points, 3, 32);
-                            if let Some(Draft::StarInner { points, .. }) = &mut self.draft {
-                                *points = self.star_points;
+                            ui.label(
+                                RichText::new("Puntas:")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xcb, 0xd5, 0xe1) }),
+                            );
+                            let star_te = ui.add(
+                                egui::TextEdit::singleline(&mut self.star_points_input)
+                                    .desired_width(48.0)
+                                    .font(FontId::proportional(14.0))
+                                    .hint_text("3-128"),
+                            );
+                            if star_te.changed() {
+                                self.star_points_input.retain(|c| c.is_ascii_digit());
+                                if self.star_points_input.len() > 3 {
+                                    self.star_points_input.truncate(3);
+                                }
+                                if let Ok(n) = self.star_points_input.parse::<usize>() {
+                                    if n >= Self::STAR_POINTS_MIN {
+                                        self.set_star_points(n, false);
+                                    }
+                                }
+                            }
+                            if star_te.lost_focus() {
+                                if let Ok(n) = self.star_points_input.parse::<usize>() {
+                                    self.set_star_points(n, true);
+                                } else {
+                                    self.star_points_input = self.star_points.to_string();
+                                }
+                            } else if !star_te.has_focus() {
+                                let expected = self.star_points.to_string();
+                                if self.star_points_input != expected {
+                                    self.star_points_input = expected;
+                                }
+                            }
+                            if star_te.hovered() && !star_te.has_focus() {
+                                let raw_y = ui.input(|i| i.raw_scroll_delta.y);
+                                self.apply_star_wheel_delta(raw_y);
                             }
                             ui.label(
-                                RichText::new("Rueda: puntas (3=triángulo, 4, 5, 6…) · 2º clic: tamaño · mueve el hilo y 3º clic: puntas")
+                                RichText::new("Rueda o teclea nº (3–128) · 2º clic: tamaño · mueve el hilo y 3º clic: puntas")
                                     .size(13.0)
                                     .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xfd, 0xe6, 0x8a) }),
                             );
@@ -6608,11 +7209,25 @@ impl eframe::App for CadApp {
                             wheel_usize(ui, "Copias", &mut self.mirror_copies, 1, 50);
                         }
                         Tool::Array => {
+                            if opt_mode_btn(ui, "Rotar (R)", !self.array_mode, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                self.array_mode = false;
+                                self.array_copies = 0;
+                                self.status = "Rotar (R): rotación simple (sin copias).".into();
+                            }
+                            if opt_mode_btn(ui, "Array (R×2)", self.array_mode, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.array_mode = true;
+                                if self.array_copies == 0 {
+                                    self.array_copies = 3;
+                                }
+                                self.status = format!("Array (R×2): {} copia(s).", self.array_copies);
+                            }
                             if wheel_f64(ui, "Grados (°)", &mut self.array_angle_deg, 5.0, -360.0, 360.0) {
                                 self.array_use_angle = true;
                             }
                             opt_check_btn(ui, &mut self.array_use_angle, "Fijar °", Color32::from_rgb(0x16, 0xa3, 0x4a));
-                            wheel_usize(ui, "Copias", &mut self.array_copies, 0, 360);
+                            if wheel_usize(ui, "Copias", &mut self.array_copies, 0, 360) {
+                                self.array_mode = self.array_copies > 0;
+                            }
                         }
                         Tool::Tangent => {
                             if opt_mode_btn(ui, "Círculo (3 / 2+R)", self.tangent_mode == TangentMode::Circle, Color32::from_rgb(0xc0, 0x26, 0xd3)) {
@@ -6747,6 +7362,21 @@ impl eframe::App for CadApp {
                         }
                         Tool::Pencil => {
                             wheel_f64(ui, "Suavizado (mm)", &mut self.pencil_smooth_mm, 0.2, 0.0, 10.0);
+                            if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
+                                if nodes.len() >= 2 && opt_action_btn(ui, "Finalizar spline (Enter)", Color32::from_rgb(0x93, 0x33, 0xea)) {
+                                    self.commit_pen_bezier(&nodes, closed);
+                                }
+                                if !closed && nodes.len() >= 3 && opt_action_btn(ui, "Cerrar trazado (N)", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                    let anchors: Vec<Vec2> = nodes.iter().map(|n| n.anchor).collect();
+                                    let closed_nodes = geometry::polyline_to_smooth_bezier_nodes(&anchors, true, 0.0);
+                                    self.draft = Some(Draft::PenBezier {
+                                        nodes: closed_nodes,
+                                        drag: None,
+                                        closed: true,
+                                    });
+                                    self.status = "Lápiz (N×3): trazado cerrado en spline suave · Enter o clic der para confirmar.".into();
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -6754,7 +7384,7 @@ impl eframe::App for CadApp {
                     ui.separator();
                     let hint = match self.tool {
                         Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido.",
-                        Tool::Dimension => "M×1: punto a punto · M×2: ortogonal · M×3: línea paralelas · Clic izq: desplazar en paralelo · Clic der: dejar en su sitio · N: mover número.",
+                        Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic.",
@@ -6762,10 +7392,10 @@ impl eframe::App for CadApp {
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · Clic rueda o Shift: Ortogonal (0°/45°/90°) · Escribe cifra + Enter: longitud exacta.",
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
-                        Tool::Pencil => "Lápiz (mano alzada): mantén pulsado el botón izquierdo y dibuja libremente · Suelta para convertir en trazos suaves (ajusta Suavizado mm con la rueda).",
+                        Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
-                        Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
-                        Tool::Array => "1º clic: centro de giro (1º giro sin copia) · Rueda: ampliar copias (0 = solo rotar) · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
+                        Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
+                        Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
                         Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
@@ -7070,12 +7700,13 @@ impl eframe::App for CadApp {
                     });
                 }
 
-                let (ctrl, shift, alt, scroll_y, pointer_pos) = ctx.input(|i| {
+                let (ctrl, shift, alt, scroll_y, raw_scroll_y, pointer_pos) = ctx.input(|i| {
                     (
                         i.modifiers.ctrl,
                         i.modifiers.shift,
                         i.modifiers.alt,
                         i.smooth_scroll_delta.y,
+                        i.raw_scroll_delta.y,
                         i.pointer.hover_pos(),
                     )
                 });
@@ -7093,32 +7724,21 @@ impl eframe::App for CadApp {
                     self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
                 }
 
-                // Mouse Wheel over canvas: Star points (3..32) and Rotar/Array copies (wheel zoom disabled)
-                if response.hovered() && scroll_y.abs() > 0.5 {
+                // Mouse Wheel over canvas: Star points (3..128, reduced sensitivity) and Rotar/Array copies (wheel zoom disabled)
+                if response.hovered() {
                     if self.tool == Tool::Star {
-                        if scroll_y > 0.0 {
-                            self.star_points = (self.star_points + 1).min(32);
-                        } else {
-                            self.star_points = self.star_points.saturating_sub(1).max(3);
-                        }
-                        if let Some(Draft::StarInner { points, .. }) = &mut self.draft {
-                            *points = self.star_points;
-                        }
-                        self.status = if self.star_points == 3 {
-                            "Triángulo / Estrella: 3 puntas (triángulo). Rueda arriba para 4, 5, 6...".into()
-                        } else {
-                            format!("Estrella: {} puntas (rueda: +/- puntas).", self.star_points)
-                        };
-                    } else if self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
+                        self.apply_star_wheel_delta(raw_scroll_y);
+                    } else if scroll_y.abs() > 0.5 && self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
                         if scroll_y > 0.0 {
                             self.array_copies = (self.array_copies + 1).min(360);
                         } else {
                             self.array_copies = self.array_copies.saturating_sub(1);
                         }
+                        self.array_mode = self.array_copies > 0;
                         self.status = if self.array_copies == 0 {
-                            "Rotar/Array: solo rotar (sin copia).".into()
+                            "Rotar (R): solo rotar (sin copia).".into()
                         } else {
-                            format!("Rotar/Array: {} copia(s).", self.array_copies)
+                            format!("Array (R×2): {} copia(s).", self.array_copies)
                         };
                     }
                 }
@@ -7141,21 +7761,40 @@ impl eframe::App for CadApp {
                     } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
                         // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
                         self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
+                    } else if let Some(Draft::DimCirclePlace { center, radius, is_diameter }) = self.draft.take() {
+                        self.commit_circle_dimension(center, radius, is_diameter, self.last_world_mouse);
+                    } else if let Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) = self.draft.take() {
+                        self.commit_angle_dimension(vertex, dir1, dir2, self.last_world_mouse);
                     } else if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.take() {
                         if nodes.len() >= 2 {
                             self.commit_pen_bezier(&nodes, closed);
+                            if self.tool == Tool::Pen {
+                                self.last_tool = Some(Tool::Pen);
+                                self.tool = Tool::Select;
+                                self.typed_buf.clear();
+                                self.star_wheel_accum = 0.0;
+                                self.status.push_str(" · Pluma soltada.");
+                            }
                         } else {
+                            if self.tool == Tool::Pen {
+                                self.last_tool = Some(Tool::Pen);
+                                self.tool = Tool::Select;
+                                self.typed_buf.clear();
+                                self.star_wheel_accum = 0.0;
+                            }
                             self.status = "Pluma soltada.".into();
                         }
                     } else if self.draft.is_some() {
                         self.draft = None;
                         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
                         self.status = format!("Trazo soltado. Clic derecho otra vez para soltar {}.", self.tool.label());
                     } else if self.tool != Tool::Select {
                         let prev = self.tool;
                         self.last_tool = Some(prev);
                         self.tool = Tool::Select;
                         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
                         self.status = format!(
                             "{} soltada (clic derecho o Espacio para volver a cogerla).",
                             prev.label()
@@ -7164,6 +7803,7 @@ impl eframe::App for CadApp {
                         self.tool = prev;
                         self.draft = None;
                         self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
                         self.status = format!("Herramienta retomada: {}.", prev.label());
                     }
                 }
@@ -7175,6 +7815,7 @@ impl eframe::App for CadApp {
                     match &mut self.draft {
                         Some(Draft::Move { mode, ids, .. }) => {
                             self.typed_buf.clear();
+        self.star_wheel_accum = 0.0;
                             self.move_use_dist = false;
                             if *mode == MoveMode::Parallel {
                                 *mode = MoveMode::Whole;
@@ -7299,9 +7940,10 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Illustrator-style Bezier Pen tool (also active when editing a line converted to Bezier handles in Tool::Line)
+                // Illustrator-style Bezier Pen tool (also active when editing a line or smoothed pencil spline in Draft::PenBezier)
                 let is_pen_active = (self.tool == Tool::Pen
-                    || (self.tool == Tool::Line && matches!(self.draft, Some(Draft::PenBezier { .. }))))
+                    || (matches!(self.tool, Tool::Line | Tool::Pencil)
+                        && matches!(self.draft, Some(Draft::PenBezier { .. }))))
                     && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 if is_pen_active {
                     if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
@@ -7507,7 +8149,15 @@ impl eframe::App for CadApp {
                 // Left-drag marquee for Select / Transform (outside box) / Erase / ErasePartial / Stretch / Zoom
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
-                let is_dim_modal = matches!(self.draft, Some(Draft::DimMoveLabel(_) | Draft::DimPlace { .. }));
+                let is_dim_modal = matches!(
+                    self.draft,
+                    Some(
+                        Draft::DimMoveLabel(_)
+                            | Draft::DimPlace { .. }
+                            | Draft::DimCirclePlace { .. }
+                            | Draft::DimAnglePlace { .. }
+                    )
+                );
                 let marquee_tool = !self.picking_base
                     && !is_ruler_drag
                     && !is_parallel_repeat
@@ -7627,7 +8277,10 @@ impl eframe::App for CadApp {
                 }
 
                 // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
-                let pencil_active = !self.picking_base && self.tool == Tool::Pencil && !is_ruler_drag;
+                let pencil_active = !self.picking_base
+                    && self.tool == Tool::Pencil
+                    && !is_ruler_drag
+                    && !matches!(self.draft, Some(Draft::PenBezier { .. }));
                 if pencil_active {
                     if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
                         let start_pos = ctx

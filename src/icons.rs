@@ -191,28 +191,53 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_stroke(c, r * 0.44, thin);
         }
         Tool::Mirror => {
-            // Vertical axis + two mirrored triangles
-            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], dim);
+            // Crisp dashed vertical mirror axis + solid original triangle (left) + outlined mirrored triangle (right)
+            let axis_s = Stroke::new(1.5_f32, dim.color);
+            for k in 0..4 {
+                let y0 = c.y - r * 0.95 + (k as f32) * (r * 0.52);
+                let y1 = (y0 + r * 0.32).min(c.y + r * 0.95);
+                painter.line_segment([Pos2::new(c.x, y0), Pos2::new(c.x, y1)], axis_s);
+            }
             let left = vec![
-                Pos2::new(c.x - r * 0.25, c.y - r * 0.6),
-                Pos2::new(c.x - r * 0.9, c.y + r * 0.55),
-                Pos2::new(c.x - r * 0.25, c.y + r * 0.55),
+                Pos2::new(c.x - r * 0.24, c.y - r * 0.68),
+                Pos2::new(c.x - r * 0.96, c.y + r * 0.66),
+                Pos2::new(c.x - r * 0.24, c.y + r * 0.66),
             ];
             let right = vec![
-                Pos2::new(c.x + r * 0.25, c.y - r * 0.6),
-                Pos2::new(c.x + r * 0.9, c.y + r * 0.55),
-                Pos2::new(c.x + r * 0.25, c.y + r * 0.55),
+                Pos2::new(c.x + r * 0.24, c.y - r * 0.68),
+                Pos2::new(c.x + r * 0.96, c.y + r * 0.66),
+                Pos2::new(c.x + r * 0.24, c.y + r * 0.66),
             ];
-            painter.add(egui::Shape::closed_line(left, thin));
-            painter.add(egui::Shape::closed_line(right, thin));
+            painter.add(egui::Shape::convex_polygon(left, col, Stroke::NONE));
+            painter.add(egui::Shape::closed_line(right, Stroke::new(1.7_f32, col)));
         }
         Tool::Array => {
-            // Circular polar array around center dot
-            painter.circle_filled(c, 1.5, col);
-            for k in 0..5 {
-                let ang = (k as f32) * TAU / 5.0 - 1.57;
-                let p = Pos2::new(c.x + ang.cos() * r * 0.72, c.y + ang.sin() * r * 0.72);
-                painter.circle_stroke(p, 1.9, thin);
+            // Bold, clean circular rotate arrow
+            let rr = r * 0.88;
+            let thick = Stroke::new(1.9_f32, col);
+            let steps = 18usize;
+            let a0 = 0.35_f32;
+            let a1 = a0 + TAU * 0.78;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for k in 0..=steps {
+                let t = k as f32 / steps as f32;
+                let a = a0 + (a1 - a0) * t;
+                pts.push(Pos2::new(c.x + a.cos() * rr, c.y + a.sin() * rr));
+            }
+            if pts.len() >= 2 {
+                let tip = *pts.last().unwrap();
+                let prev = pts[pts.len() - 2];
+                let fwd = (tip - prev).normalized();
+                let perp = EguiVec2::new(-fwd.y, fwd.x);
+                let ah = (rr * 0.56).max(4.0);
+                let aw = (rr * 0.36).max(2.6);
+                let base = tip - fwd * ah;
+                painter.add(egui::Shape::line(pts, thick));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip + fwd * 1.0, base + perp * aw, base - perp * aw],
+                    col,
+                    Stroke::NONE,
+                ));
             }
         }
         Tool::Group => {

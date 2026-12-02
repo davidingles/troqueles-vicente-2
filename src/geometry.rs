@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{Document, GuideOrientation, Segment, StrokeKind, Vec2};
+use crate::model::{BezierNode, Document, GuideOrientation, Segment, StrokeKind, Vec2};
 
 pub const EPS: f64 = 1e-7;
 
@@ -2402,6 +2402,359 @@ pub fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
     } else {
         vec![first, last]
     }
+}
+
+/// Circumcircle through 3 non-collinear points -> `Some((center, radius))`.
+fn circumcircle_3pts(a: Vec2, b: Vec2, c: Vec2) -> Option<(Vec2, f64)> {
+    let ax = a.x;
+    let ay = a.y;
+    let bx = b.x;
+    let by = b.y;
+    let cx = c.x;
+    let cy = c.y;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-6 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let center = Vec2::new(ux, uy);
+    let r = center.dist(a);
+    if !r.is_finite() || r < 0.2 || r > 50_000.0 {
+        return None;
+    }
+    Some((center, r))
+}
+
+/// Finds the circle or circular arc (e.g. fillet / rounded corner) closest to `pt`.
+/// Returns `Some((center, radius))`.
+pub fn find_circle_or_arc_at(doc: &Document, pt: Vec2, hit_tol: f64) -> Option<(Vec2, f64)> {
+    let circles = detect_circles(doc);
+    let rim_tol = (hit_tol * 2.5).max(3.0);
+
+    // 1. Prefer a full detected circle whose circumference is near `pt`
+    let mut best_rim: Option<(Vec2, f64, f64)> = None;
+    for c in &circles {
+        let rim_d = (pt.dist(c.center) - c.radius).abs();
+        if rim_d <= rim_tol && best_rim.map_or(true, |(_, _, bd)| rim_d < bd) {
+            best_rim = Some((c.center, c.radius, rim_d));
+        }
+    }
+    if let Some((center, r, _)) = best_rim {
+        return Some((center, r));
+    }
+
+    // 2. Fallback: open arc (fillet / rounded corner) from connected segments around the clicked segment
+    let mut best_seg: Option<(usize, f64)> = None;
+    for (idx, s) in doc.segments.iter().enumerate() {
+        let d = dist_point_to_segment(pt, s.p1, s.p2);
+        if d <= rim_tol && best_seg.map_or(true, |(_, bd)| d < bd) {
+            best_seg = Some((idx, d));
+        }
+    }
+    if let Some((seed_idx, _)) = best_seg {
+        let seed = &doc.segments[seed_idx];
+        let seed_len = seed.length();
+        if seed_len >= 0.05 {
+            let join_tol = 0.25_f64;
+            let mut chain: Vec<Vec2> = vec![seed.p1, seed.p2];
+            let mut used = vec![false; doc.segments.len()];
+            used[seed_idx] = true;
+
+            // Walk forward from chain.last() and backward from chain.first() up to 8 steps each
+            for _ in 0..8 {
+                let tail = *chain.last().unwrap();
+                let mut found = None;
+                for (i, s) in doc.segments.iter().enumerate() {
+                    if used[i] {
+                        continue;
+                    }
+                    let l = s.length();
+                    if l < seed_len * 0.4 || l > seed_len * 2.5 {
+                        continue;
+                    }
+                    if s.p1.dist(tail) <= join_tol {
+                        found = Some((i, s.p2));
+                        break;
+                    } else if s.p2.dist(tail) <= join_tol {
+                        found = Some((i, s.p1));
+                        break;
+                    }
+                }
+                if let Some((i, next_pt)) = found {
+                    used[i] = true;
+                    chain.push(next_pt);
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..8 {
+                let head = chain[0];
+                let mut found = None;
+                for (i, s) in doc.segments.iter().enumerate() {
+                    if used[i] {
+                        continue;
+                    }
+                    let l = s.length();
+                    if l < seed_len * 0.4 || l > seed_len * 2.5 {
+                        continue;
+                    }
+                    if s.p1.dist(head) <= join_tol {
+                        found = Some((i, s.p2));
+                        break;
+                    } else if s.p2.dist(head) <= join_tol {
+                        found = Some((i, s.p1));
+                        break;
+                    }
+                }
+                if let Some((i, prev_pt)) = found {
+                    used[i] = true;
+                    chain.insert(0, prev_pt);
+                } else {
+                    break;
+                }
+            }
+
+            if chain.len() >= 4 {
+                let a = chain[0];
+                let b = chain[chain.len() / 2];
+                let c = *chain.last().unwrap();
+                if let Some((center, r)) = circumcircle_3pts(a, b, c) {
+                    let err_tol = (r * 0.025).max(0.25);
+                    if chain.iter().all(|p| (p.dist(center) - r).abs() <= err_tol) {
+                        return Some((center, r));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Last fallback: if user clicked inside a detected circle, pick the smallest containing circle
+    let mut best_inside: Option<(Vec2, f64)> = None;
+    for c in &circles {
+        if pt.dist(c.center) <= c.radius {
+            if best_inside.map_or(true, |(_, br)| c.radius < br) {
+                best_inside = Some((c.center, c.radius));
+            }
+        }
+    }
+    best_inside
+}
+
+/// Intersection of two infinite lines `(a1, a2)` and `(b1, b2)`. Returns `None` if parallel.
+pub fn line_line_intersection_infinite(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option<Vec2> {
+    let da = a2.sub(a1);
+    let db = b2.sub(b1);
+    let denom = da.cross(db);
+    if denom.abs() < 1e-7 {
+        return None;
+    }
+    let t = b1.sub(a1).cross(db) / denom;
+    Some(Vec2::new(a1.x + da.x * t, a1.y + da.y * t))
+}
+
+/// Computes `(start_angle, sweep_angle, arc_radius)` in radians (`sweep_angle > 0`) for the
+/// sector between two infinite lines through `vertex` (directions `dir1`, `dir2`) containing `cursor`.
+pub fn compute_angle_dimension_sector(
+    vertex: Vec2,
+    dir1: Vec2,
+    dir2: Vec2,
+    cursor: Vec2,
+) -> (f64, f64, f64) {
+    let tau = std::f64::consts::TAU;
+    let norm = |a: f64| -> f64 {
+        let mut r = a % tau;
+        if r < 0.0 {
+            r += tau;
+        }
+        r
+    };
+    let mut rays = [
+        norm(dir1.y.atan2(dir1.x)),
+        norm((-dir1.y).atan2(-dir1.x)),
+        norm(dir2.y.atan2(dir2.x)),
+        norm((-dir2.y).atan2(-dir2.x)),
+    ];
+    rays.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let ca = norm((cursor.y - vertex.y).atan2(cursor.x - vertex.x));
+    let (start, sweep) = if ca >= rays[0] && ca < rays[1] {
+        (rays[0], rays[1] - rays[0])
+    } else if ca >= rays[1] && ca < rays[2] {
+        (rays[1], rays[2] - rays[1])
+    } else if ca >= rays[2] && ca < rays[3] {
+        (rays[2], rays[3] - rays[2])
+    } else {
+        (rays[3], (rays[0] + tau) - rays[3])
+    };
+    let arc_radius = vertex.dist(cursor).max(6.0);
+    (start, sweep, arc_radius)
+}
+
+/// Walks connected segments starting at `seed_id` in both directions to reconstruct
+/// an ordered polyline `(seg_ids, ordered_vertices, is_closed)`.
+pub fn extract_ordered_chain_at(doc: &Document, seed_id: u64, tol: f64) -> (Vec<u64>, Vec<Vec2>, bool) {
+    let Some(seed_idx) = doc.find_segment_index(seed_id) else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    let seed = &doc.segments[seed_idx];
+    let mut used = vec![false; doc.segments.len()];
+    used[seed_idx] = true;
+    let mut seg_ids = vec![seed.id];
+    let mut pts = vec![seed.p1, seed.p2];
+
+    // Walk forward from tail
+    loop {
+        let tail = *pts.last().unwrap();
+        let mut best: Option<(usize, Vec2, f64)> = None;
+        for (i, s) in doc.segments.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let d1 = s.p1.dist(tail);
+            let d2 = s.p2.dist(tail);
+            if d1 <= tol && best.map_or(true, |(_, _, bd)| d1 < bd) {
+                best = Some((i, s.p2, d1));
+            }
+            if d2 <= tol && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                best = Some((i, s.p1, d2));
+            }
+        }
+        if let Some((i, next_pt, _)) = best {
+            used[i] = true;
+            seg_ids.push(doc.segments[i].id);
+            pts.push(next_pt);
+            if pts.len() >= 4 && next_pt.dist(pts[0]) <= tol {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Walk backward from head if not already closed
+    let mut closed = pts.len() >= 4 && pts.first().unwrap().dist(*pts.last().unwrap()) <= tol;
+    if !closed {
+        loop {
+            let head = pts[0];
+            let mut best: Option<(usize, Vec2, f64)> = None;
+            for (i, s) in doc.segments.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let d1 = s.p1.dist(head);
+                let d2 = s.p2.dist(head);
+                if d1 <= tol && best.map_or(true, |(_, _, bd)| d1 < bd) {
+                    best = Some((i, s.p2, d1));
+                }
+                if d2 <= tol && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                    best = Some((i, s.p1, d2));
+                }
+            }
+            if let Some((i, prev_pt, _)) = best {
+                used[i] = true;
+                seg_ids.push(doc.segments[i].id);
+                pts.insert(0, prev_pt);
+                if pts.len() >= 4 && prev_pt.dist(*pts.last().unwrap()) <= tol {
+                    closed = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    if closed && pts.len() >= 4 && pts.first().unwrap().dist(*pts.last().unwrap()) <= tol {
+        pts.pop();
+    }
+
+    (seg_ids, pts, closed)
+}
+
+/// Converts an ordered polyline into smooth Catmull-Rom-inspired cubic `BezierNode`s.
+pub fn polyline_to_smooth_bezier_nodes(raw_pts: &[Vec2], closed: bool, smooth_eps: f64) -> Vec<BezierNode> {
+    if raw_pts.len() < 2 {
+        return raw_pts
+            .iter()
+            .map(|&a| BezierNode {
+                anchor: a,
+                handle_in: None,
+                handle_out: None,
+            })
+            .collect();
+    }
+
+    // Simplify noisy polylines into clean control anchors
+    let total_len: f64 = raw_pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let eps = smooth_eps.max((total_len * 0.015).clamp(1.2, 8.0));
+    let mut anchors = if raw_pts.len() > 3 {
+        if closed {
+            let mut ring = raw_pts.to_vec();
+            ring.push(raw_pts[0]);
+            let mut s = rdp_simplify(&ring, eps);
+            if s.len() >= 4 && s.first().unwrap().dist(*s.last().unwrap()) <= 0.5 {
+                s.pop();
+            }
+            s
+        } else {
+            rdp_simplify(raw_pts, eps)
+        }
+    } else {
+        raw_pts.to_vec()
+    };
+
+    if anchors.len() < 2 {
+        anchors = vec![raw_pts[0], *raw_pts.last().unwrap()];
+    }
+
+    let n = anchors.len();
+    let mut nodes: Vec<BezierNode> = anchors
+        .iter()
+        .map(|&a| BezierNode {
+            anchor: a,
+            handle_in: None,
+            handle_out: None,
+        })
+        .collect();
+
+    if n == 2 {
+        let p0 = anchors[0];
+        let p1 = anchors[1];
+        let d = p1.sub(p0);
+        nodes[0].handle_out = Some(p0.add(d.scale(1.0 / 3.0)));
+        nodes[1].handle_in = Some(p1.sub(d.scale(1.0 / 3.0)));
+        return nodes;
+    }
+
+    let tension = 0.28_f64;
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            continue;
+        }
+        let prev = anchors[(i + n - 1) % n];
+        let curr = anchors[i];
+        let next = anchors[(i + 1) % n];
+        let d_in = curr.dist(prev);
+        let d_out = curr.dist(next);
+        if let Some(dir) = next.sub(prev).normalized() {
+            nodes[i].handle_in = Some(curr.sub(dir.scale(d_in * tension)));
+            nodes[i].handle_out = Some(curr.add(dir.scale(d_out * tension)));
+        }
+    }
+
+    if !closed {
+        // Smooth open endpoints toward the neighbor's inner handle
+        let h1 = nodes[1].handle_in.unwrap_or(anchors[1]);
+        nodes[0].handle_out = Some(anchors[0].add(h1.sub(anchors[0]).scale(0.45)));
+        let h_last = nodes[n - 2].handle_out.unwrap_or(anchors[n - 2]);
+        nodes[n - 1].handle_in = Some(anchors[n - 1].add(h_last.sub(anchors[n - 1]).scale(0.45)));
+    }
+
+    nodes
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 
-use crate::model::{Camera2D, Document, StrokeKind, Vec2};
+use crate::model::{Camera2D, DimensionKind, Document, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
 use crate::spatial::{SnapKind, SnapResult};
 
@@ -392,6 +392,196 @@ pub fn draw_dimension_item(
     }
 }
 
+/// Draws a typed CAD dimension (`Linear`, `Radius`, `Diameter`, or `Angle`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dimension_typed(
+    p: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    p1: Vec2,
+    p2: Vec2,
+    offset: Vec2,
+    text_pos: Option<Vec2>,
+    label: &str,
+    rgb: [u8; 3],
+    dim_scale: f32,
+    kind: &DimensionKind,
+) {
+    match kind {
+        DimensionKind::Linear => {
+            draw_dimension_item(p, canvas_rect, cam, p1, p2, offset, text_pos, label, rgb, dim_scale);
+        }
+        DimensionKind::Radius => {
+            let sa = cam.world_to_screen(canvas_rect, p1);
+            let sb = cam.world_to_screen(canvas_rect, p2);
+            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let ext_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 145);
+            let text_col = Color32::from_rgb(
+                rgb[0].saturating_add(45),
+                rgb[1].saturating_add(30),
+                rgb[2].saturating_add(45),
+            );
+            let stroke_w = (1.3 * dim_scale.sqrt()).clamp(1.0, 3.0);
+            let dim_stroke = Stroke::new(stroke_w, col);
+
+            // Center cross mark at p1
+            let cross = (4.5 * dim_scale.sqrt()).clamp(3.0, 8.0);
+            let cross_s = Stroke::new(1.0_f32, ext_col);
+            p.line_segment([sa - EguiVec2::new(cross, 0.0), sa + EguiVec2::new(cross, 0.0)], cross_s);
+            p.line_segment([sa - EguiVec2::new(0.0, cross), sa + EguiVec2::new(0.0, cross)], cross_s);
+            p.circle_filled(sa, (2.2 * dim_scale.sqrt()).clamp(1.8, 4.0), col);
+
+            // Radial line from center to circumference
+            p.line_segment([sa, sb], dim_stroke);
+
+            // Single arrowhead at circumference `sb`
+            let delta = sb - sa;
+            let len_px = delta.length();
+            let arrow_len = (9.0 * dim_scale).clamp(4.0, 32.0);
+            let arrow_w = (3.4 * dim_scale).clamp(1.6, 12.0);
+            if len_px > 2.0 {
+                let u = delta / len_px;
+                let perp = EguiVec2::new(-u.y, u.x);
+                let b_base = sb - u * arrow_len;
+                p.add(egui::Shape::convex_polygon(
+                    vec![sb, b_base + perp * arrow_w, b_base - perp * arrow_w],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+
+            let font_sz = (12.0 * dim_scale).clamp(7.5, 40.0);
+            if let Some(tp_w) = text_pos {
+                let tp_s = cam.world_to_screen(canvas_rect, tp_w);
+                let leader_s = Stroke::new((1.05 * dim_scale.sqrt()).clamp(0.9, 2.2), ext_col);
+                p.line_segment([sb, tp_s], leader_s);
+                p.text(
+                    tp_s + EguiVec2::new(0.0, -4.0),
+                    Align2::CENTER_BOTTOM,
+                    label,
+                    FontId::proportional(font_sz),
+                    text_col,
+                );
+            } else {
+                let mid_s = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
+                let off = (7.0 * dim_scale).clamp(5.0, 22.0);
+                let label_pos = if len_px > 2.0 {
+                    let u = delta / len_px;
+                    let mut n = EguiVec2::new(-u.y, u.x);
+                    if n.y > 0.0 || (n.y.abs() < 0.01 && n.x > 0.0) {
+                        n = -n;
+                    }
+                    mid_s + n * off
+                } else {
+                    Pos2::new(mid_s.x, mid_s.y - off)
+                };
+                p.text(label_pos, Align2::CENTER_CENTER, label, FontId::proportional(font_sz), text_col);
+            }
+        }
+        DimensionKind::Diameter => {
+            draw_dimension_item(p, canvas_rect, cam, p1, p2, Vec2::ZERO, text_pos, label, rgb, dim_scale);
+            // Subtle center cross at midpoint
+            let mid_w = p1.mid(p2);
+            let sm = cam.world_to_screen(canvas_rect, mid_w);
+            let ext_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 145);
+            let cross = (4.0 * dim_scale.sqrt()).clamp(2.5, 7.0);
+            let cross_s = Stroke::new(1.0_f32, ext_col);
+            p.line_segment([sm - EguiVec2::new(cross, 0.0), sm + EguiVec2::new(cross, 0.0)], cross_s);
+            p.line_segment([sm - EguiVec2::new(0.0, cross), sm + EguiVec2::new(0.0, cross)], cross_s);
+        }
+        DimensionKind::Angle {
+            vertex,
+            start_angle,
+            sweep_angle,
+            arc_radius,
+        } => {
+            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            let ext_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 130);
+            let text_col = Color32::from_rgb(
+                rgb[0].saturating_add(45),
+                rgb[1].saturating_add(30),
+                rgb[2].saturating_add(45),
+            );
+            let stroke_w = (1.3 * dim_scale.sqrt()).clamp(1.0, 3.0);
+            let dim_stroke = Stroke::new(stroke_w, col);
+            let ext_s = Stroke::new(0.95_f32, ext_col);
+
+            let end_angle = start_angle + sweep_angle;
+            let ext_r = *arc_radius + (4.0 / cam.zoom.max(0.05)).min(arc_radius * 0.25);
+            let sv = cam.world_to_screen(canvas_rect, *vertex);
+            let e1_w = Vec2::new(vertex.x + start_angle.cos() * ext_r, vertex.y + start_angle.sin() * ext_r);
+            let e2_w = Vec2::new(vertex.x + end_angle.cos() * ext_r, vertex.y + end_angle.sin() * ext_r);
+            p.line_segment([sv, cam.world_to_screen(canvas_rect, e1_w)], ext_s);
+            p.line_segment([sv, cam.world_to_screen(canvas_rect, e2_w)], ext_s);
+
+            // Sample arc points
+            let steps = ((sweep_angle.abs() * 24.0 / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(12, 64);
+            let mut arc_pts = Vec::with_capacity(steps + 1);
+            for k in 0..=steps {
+                let t = (k as f64) / (steps as f64);
+                let a = start_angle + sweep_angle * t;
+                let w = Vec2::new(vertex.x + a.cos() * arc_radius, vertex.y + a.sin() * arc_radius);
+                arc_pts.push(cam.world_to_screen(canvas_rect, w));
+            }
+            if arc_pts.len() >= 2 {
+                p.add(egui::Shape::line(arc_pts.clone(), dim_stroke));
+
+                // Arrowheads tangent to both arc ends
+                let arrow_len = (8.5 * dim_scale).clamp(4.0, 28.0);
+                let arrow_w = (3.2 * dim_scale).clamp(1.6, 11.0);
+                // Start arrowhead pointing toward arc_pts[0]
+                let d0 = arc_pts[1] - arc_pts[0];
+                if d0.length() > 0.5 {
+                    let u = d0.normalized();
+                    let perp = EguiVec2::new(-u.y, u.x);
+                    let base = arc_pts[0] + u * arrow_len;
+                    p.add(egui::Shape::convex_polygon(
+                        vec![arc_pts[0], base + perp * arrow_w, base - perp * arrow_w],
+                        col,
+                        Stroke::NONE,
+                    ));
+                }
+                // End arrowhead pointing toward last point
+                let last = arc_pts.len() - 1;
+                let d1 = arc_pts[last] - arc_pts[last - 1];
+                if d1.length() > 0.5 {
+                    let u = d1.normalized();
+                    let perp = EguiVec2::new(-u.y, u.x);
+                    let base = arc_pts[last] - u * arrow_len;
+                    p.add(egui::Shape::convex_polygon(
+                        vec![arc_pts[last], base + perp * arrow_w, base - perp * arrow_w],
+                        col,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+
+            let font_sz = (12.0 * dim_scale).clamp(7.5, 40.0);
+            let mid_a = start_angle + sweep_angle * 0.5;
+            let mid_w = Vec2::new(vertex.x + mid_a.cos() * arc_radius, vertex.y + mid_a.sin() * arc_radius);
+            let mid_s = cam.world_to_screen(canvas_rect, mid_w);
+            if let Some(tp_w) = text_pos {
+                let tp_s = cam.world_to_screen(canvas_rect, tp_w);
+                let leader_s = Stroke::new((1.05 * dim_scale.sqrt()).clamp(0.9, 2.2), ext_col);
+                p.line_segment([mid_s, tp_s], leader_s);
+                p.circle_filled(mid_s, (2.4 * dim_scale.sqrt()).clamp(1.8, 4.5), col);
+                p.text(
+                    tp_s + EguiVec2::new(0.0, -4.0),
+                    Align2::CENTER_BOTTOM,
+                    label,
+                    FontId::proportional(font_sz),
+                    text_col,
+                );
+            } else {
+                let dir_s = (mid_s - sv).normalized();
+                let off = (11.0 * dim_scale).clamp(7.0, 28.0);
+                let label_pos = mid_s + dir_s * off;
+                p.text(label_pos, Align2::CENTER_CENTER, label, FontId::proportional(font_sz), text_col);
+            }
+        }
+    }
+}
+
 pub fn draw_cad_scene(
     painter: &Painter,
     canvas_rect: Rect,
@@ -553,12 +743,39 @@ pub fn draw_cad_scene(
         let is_sel = selected_ids.contains(&dim.id);
         let col = if is_sel { [0x38, 0xbd, 0xf8] } else { dim.color };
         if is_sel {
-            let (d1, d2) = dim.line_endpoints();
-            let sa = cam.world_to_screen(canvas_rect, d1);
-            let sb = cam.world_to_screen(canvas_rect, d2);
-            p.line_segment([sa, sb], Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)));
+            match dim.kind {
+                DimensionKind::Angle {
+                    vertex,
+                    start_angle,
+                    sweep_angle,
+                    arc_radius,
+                } => {
+                    let steps = 28usize;
+                    let mut pts = Vec::with_capacity(steps + 1);
+                    for k in 0..=steps {
+                        let a = start_angle + sweep_angle * (k as f64) / (steps as f64);
+                        pts.push(cam.world_to_screen(
+                            canvas_rect,
+                            Vec2::new(vertex.x + a.cos() * arc_radius, vertex.y + a.sin() * arc_radius),
+                        ));
+                    }
+                    p.add(egui::Shape::line(
+                        pts,
+                        Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)),
+                    ));
+                }
+                _ => {
+                    let (d1, d2) = dim.line_endpoints();
+                    let sa = cam.world_to_screen(canvas_rect, d1);
+                    let sb = cam.world_to_screen(canvas_rect, d2);
+                    p.line_segment(
+                        [sa, sb],
+                        Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)),
+                    );
+                }
+            }
         }
-        draw_dimension_item(
+        draw_dimension_typed(
             &p,
             canvas_rect,
             cam,
@@ -569,6 +786,7 @@ pub fn draw_cad_scene(
             &dim.label,
             col,
             dim_scale,
+            &dim.kind,
         );
     }
 

@@ -192,6 +192,25 @@ pub fn default_dim_color() -> [u8; 3] {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DimensionKind {
+    Linear,
+    Radius,
+    Diameter,
+    Angle {
+        vertex: Vec2,
+        start_angle: f64,
+        sweep_angle: f64,
+        arc_radius: f64,
+    },
+}
+
+impl Default for DimensionKind {
+    fn default() -> Self {
+        Self::Linear
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dimension {
     pub id: u64,
     pub p1: Vec2,
@@ -203,6 +222,8 @@ pub struct Dimension {
     pub text_pos: Option<Vec2>,
     #[serde(default = "default_dim_color")]
     pub color: [u8; 3],
+    #[serde(default)]
+    pub kind: DimensionKind,
 }
 
 impl Default for Vec2 {
@@ -219,8 +240,24 @@ impl Dimension {
 
     #[inline]
     pub fn line_midpoint(&self) -> Vec2 {
-        let (a, b) = self.line_endpoints();
-        a.mid(b)
+        match self.kind {
+            DimensionKind::Angle {
+                vertex,
+                start_angle,
+                sweep_angle,
+                arc_radius,
+            } => {
+                let mid_a = start_angle + sweep_angle * 0.5;
+                Vec2::new(
+                    vertex.x + mid_a.cos() * arc_radius,
+                    vertex.y + mid_a.sin() * arc_radius,
+                )
+            }
+            _ => {
+                let (a, b) = self.line_endpoints();
+                a.mid(b)
+            }
+        }
     }
 }
 
