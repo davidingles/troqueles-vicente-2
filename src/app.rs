@@ -497,6 +497,7 @@ pub struct CadApp {
     pub light_mode: bool,
     pub light_canvas: bool,
     pub pencil_smooth_mm: f64,
+    pub active_spline_drag: Option<(u64, PenDragTarget)>,
 }
 
 impl Default for CadApp {
@@ -616,6 +617,7 @@ impl Default for CadApp {
             light_mode: false,
             light_canvas: false,
             pencil_smooth_mm: 0.8,
+            active_spline_drag: None,
         }
     }
 }
@@ -865,7 +867,8 @@ impl CadApp {
         }
     }
 
-    /// Commits an Illustrator-style cubic Bezier path (`nodes`, `closed`) into smooth CAD curve segments.
+    /// Commits an Illustrator-style cubic Bezier path (`nodes`, `closed`) as a persistent editable
+    /// `BezierPath` in `self.doc.bezier_paths` along with its sampled CAD curve segments.
     fn commit_pen_bezier(&mut self, nodes: &[crate::model::BezierNode], closed: bool) {
         if nodes.len() < 2 {
             self.draft = None;
@@ -873,53 +876,53 @@ impl CadApp {
         }
         self.doc.push_undo();
         let col = self.current_stroke_color();
-        let gid = Some(self.doc.alloc_id());
-        let span_count = if closed { nodes.len() } else { nodes.len() - 1 };
-        let mut segs_added = 0usize;
-        for i in 0..span_count {
-            let n0 = &nodes[i];
-            let n1 = &nodes[(i + 1) % nodes.len()];
-            if n0.handle_out.is_none() && n1.handle_in.is_none() {
-                if self.doc.add_segment(n0.anchor, n1.anchor, self.active_kind, col, gid).is_some() {
-                    segs_added += 1;
-                }
-            } else {
-                let c1 = n0.handle_out.unwrap_or(n0.anchor);
-                let c2 = n1.handle_in.unwrap_or(n1.anchor);
-                let pts = geometry::sample_cubic_bezier(n0.anchor, c1, c2, n1.anchor, 32);
-                for k in 0..pts.len().saturating_sub(1) {
-                    if self.doc.add_segment(pts[k], pts[k + 1], self.active_kind, col, gid).is_some() {
-                        segs_added += 1;
-                    }
-                }
-            }
-        }
+        let bp_id = self.doc.alloc_id();
+        self.doc.bezier_paths.push(crate::model::BezierPath {
+            id: bp_id,
+            kind: self.active_kind,
+            stroke_color: col,
+            nodes: nodes.to_vec(),
+            closed,
+        });
+        let segs_added = geometry::rebuild_bezier_segments(&mut self.doc, bp_id);
         self.draft = None;
         self.line_bezier_mode = false;
         if segs_added == 0 {
             self.doc.undo();
         } else {
             self.status = format!(
-                "Curva Pluma {} creada ({} nodos).",
+                "Spline {} creada ({} nodos) — sigue siendo editable con manejadores.",
                 if closed { "cerrada" } else { "abierta" },
                 nodes.len()
             );
         }
     }
 
-    /// Converts the segment nearest to `pt` into a 2-node editable Bezier spline with handles.
+    /// Converts the segment nearest to `pt` into a persistent 2-node editable Bezier spline with handles.
     fn convert_nearest_line_to_bezier(&mut self, pt: Vec2) -> bool {
+        geometry::prune_orphaned_bezier_paths(&mut self.doc);
         if let Some(id) = self.spatial.nearest_segment(&self.doc, pt, f64::INFINITY) {
             if let Some(idx) = self.doc.find_segment_index(id) {
                 let seg = self.doc.segments[idx].clone();
+                // If this segment already belongs to a persistent spline, keep it editable!
+                if let Some(gid) = seg.group_id {
+                    if self.doc.bezier_paths.iter().any(|b| b.id == gid) {
+                        self.line_bezier_mode = false;
+                        self.status = "Esta línea ya es una spline con manejadores: acerca el cursor a los manejadores y arrástralos.".into();
+                        return true;
+                    }
+                }
                 let d = seg.p2.sub(seg.p1);
                 let h1 = seg.p1.add(d.scale(1.0 / 3.0));
                 let h2 = seg.p1.add(d.scale(2.0 / 3.0));
                 self.doc.push_undo();
                 self.doc.segments.remove(idx);
-                self.doc.mark_changed();
                 self.selected.remove(&id);
-                self.draft = Some(Draft::PenBezier {
+                let bp_id = self.doc.alloc_id();
+                self.doc.bezier_paths.push(crate::model::BezierPath {
+                    id: bp_id,
+                    kind: seg.kind,
+                    stroke_color: seg.stroke_color,
                     nodes: vec![
                         crate::model::BezierNode {
                             anchor: seg.p1,
@@ -932,14 +935,114 @@ impl CadApp {
                             handle_out: None,
                         },
                     ],
-                    drag: None,
                     closed: false,
                 });
-                self.status = "Línea convertida a spline con manejadores: arrastra los manejadores azules (Enter / clic der para confirmar).".into();
+                geometry::rebuild_bezier_segments(&mut self.doc, bp_id);
+                self.draft = None;
+                self.line_bezier_mode = false;
+                self.status = "Spline con manejadores creada: acerca el puntero a los manejadores para moverlos.".into();
                 return true;
             }
         }
         false
+    }
+
+    /// Hit-tests all persistent `BezierPath` handles (`handle_out` / `handle_in`) and anchors.
+    fn hit_test_persistent_spline_handle(
+        &self,
+        canvas_rect: Rect,
+        sp: Pos2,
+    ) -> Option<(u64, PenDragTarget)> {
+        let hit_r = 12.0_f32;
+        // 1. Prioritize Bezier handles over anchors
+        for bp in &self.doc.bezier_paths {
+            if !self.doc.segments.iter().any(|s| s.group_id == Some(bp.id)) {
+                continue;
+            }
+            for (i, n) in bp.nodes.iter().enumerate() {
+                if let Some(ho) = n.handle_out {
+                    if sp.distance(self.cam.world_to_screen(canvas_rect, ho)) <= hit_r {
+                        return Some((bp.id, PenDragTarget::HandleOut(i)));
+                    }
+                }
+                if let Some(hi) = n.handle_in {
+                    if sp.distance(self.cam.world_to_screen(canvas_rect, hi)) <= hit_r {
+                        return Some((bp.id, PenDragTarget::HandleIn(i)));
+                    }
+                }
+            }
+        }
+        // 2. Then anchor points
+        for bp in &self.doc.bezier_paths {
+            if !self.doc.segments.iter().any(|s| s.group_id == Some(bp.id)) {
+                continue;
+            }
+            for (i, n) in bp.nodes.iter().enumerate() {
+                if sp.distance(self.cam.world_to_screen(canvas_rect, n.anchor)) <= hit_r {
+                    return Some((bp.id, PenDragTarget::Anchor(i)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Renders persistent Bezier spline handles & anchors when Tool::Line or Tool::Pen is active.
+    fn draw_persistent_spline_handles(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        hovered: Option<(u64, PenDragTarget)>,
+    ) {
+        let draw_clip = Rect::from_min_max(
+            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+            canvas_rect.max,
+        );
+        let p = painter.with_clip_rect(draw_clip);
+        let purple = Color32::from_rgb(0xc0, 0x84, 0xfc);
+        let handle_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+        let hover_col = Color32::from_rgb(0xfb, 0xbf, 0x24);
+
+        for bp in &self.doc.bezier_paths {
+            if !self.doc.segments.iter().any(|s| s.group_id == Some(bp.id)) {
+                continue;
+            }
+            for (i, n) in bp.nodes.iter().enumerate() {
+                let a_s = self.cam.world_to_screen(canvas_rect, n.anchor);
+                if let Some(hi) = n.handle_in {
+                    let hi_s = self.cam.world_to_screen(canvas_rect, hi);
+                    let is_hot = hovered == Some((bp.id, PenDragTarget::HandleIn(i)))
+                        || self.active_spline_drag == Some((bp.id, PenDragTarget::HandleIn(i)));
+                    p.line_segment([a_s, hi_s], Stroke::new(if is_hot { 1.8_f32 } else { 1.2_f32 }, if is_hot { hover_col } else { handle_col }));
+                    if is_hot {
+                        p.circle_stroke(hi_s, 8.0, Stroke::new(1.6_f32, hover_col));
+                    }
+                    p.circle_filled(hi_s, if is_hot { 5.2 } else { 4.2 }, Color32::WHITE);
+                    p.circle_stroke(hi_s, if is_hot { 5.2 } else { 4.2 }, Stroke::new(1.6_f32, if is_hot { hover_col } else { purple }));
+                }
+                if let Some(ho) = n.handle_out {
+                    let ho_s = self.cam.world_to_screen(canvas_rect, ho);
+                    let is_hot = hovered == Some((bp.id, PenDragTarget::HandleOut(i)))
+                        || self.active_spline_drag == Some((bp.id, PenDragTarget::HandleOut(i)));
+                    p.line_segment([a_s, ho_s], Stroke::new(if is_hot { 1.8_f32 } else { 1.2_f32 }, if is_hot { hover_col } else { handle_col }));
+                    if is_hot {
+                        p.circle_stroke(ho_s, 8.0, Stroke::new(1.6_f32, hover_col));
+                    }
+                    p.circle_filled(ho_s, if is_hot { 5.2 } else { 4.2 }, Color32::WHITE);
+                    p.circle_stroke(ho_s, if is_hot { 5.2 } else { 4.2 }, Stroke::new(1.6_f32, if is_hot { hover_col } else { purple }));
+                }
+                let is_anchor_hot = hovered == Some((bp.id, PenDragTarget::Anchor(i)))
+                    || self.active_spline_drag == Some((bp.id, PenDragTarget::Anchor(i)));
+                let sz = if is_anchor_hot { 8.5 } else { 6.5 };
+                let anchor_rect = Rect::from_center_size(a_s, EguiVec2::splat(sz));
+                p.rect_filled(anchor_rect, 1.5, if is_anchor_hot { hover_col } else { Color32::WHITE });
+                p.rect_stroke(
+                    anchor_rect,
+                    1.5,
+                    Stroke::new(1.5_f32, if is_anchor_hot { Color32::from_rgb(0x92, 0x40, 0x0e) } else { Color32::from_rgb(0x22, 0xc5, 0x5e) }),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
     }
 
     /// Computes strictly parallel (perpendicular) displacement for a set of dimensions being placed.
@@ -8302,10 +8405,101 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Illustrator-style Bezier Pen tool (also active when editing a line or smoothed pencil spline in Draft::PenBezier)
-                let is_pen_active = (self.tool == Tool::Pen
-                    || (matches!(self.tool, Tool::Line | Tool::Pencil)
-                        && matches!(self.draft, Some(Draft::PenBezier { .. }))))
+                // Persistent Bezier spline handle editing (active in Tool::Line and Tool::Pen)
+                let mut hovered_spline_handle: Option<(u64, PenDragTarget)> = None;
+                let mut spline_handle_active = self.active_spline_drag.is_some();
+                if matches!(self.tool, Tool::Line | Tool::Pen)
+                    && !self.doc.bezier_paths.is_empty()
+                    && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }))
+                    && !matches!(self.draft, Some(Draft::PenBezier { .. }))
+                {
+                    if let Some(sp) = self.last_screen_mouse {
+                        hovered_spline_handle = self.hit_test_persistent_spline_handle(canvas_rect, sp);
+                    }
+                    if self.active_spline_drag.is_some() {
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    } else if hovered_spline_handle.is_some() {
+                        ctx.set_cursor_icon(CursorIcon::Grab);
+                    }
+
+                    if self.active_spline_drag.is_none()
+                        && response.hovered()
+                        && ctx.input(|i| i.pointer.primary_pressed())
+                    {
+                        if let Some(sp) = ctx.input(|i| i.pointer.interact_pos()).or(self.last_screen_mouse) {
+                            if draw_area_rect.contains(sp) {
+                                if let Some((bp_id, target)) =
+                                    self.hit_test_persistent_spline_handle(canvas_rect, sp)
+                                {
+                                    self.doc.push_undo();
+                                    self.active_spline_drag = Some((bp_id, target));
+                                    self.draft = None;
+                                    spline_handle_active = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((bp_id, target)) = self.active_spline_drag {
+                        spline_handle_active = true;
+                        if ctx.input(|i| i.pointer.primary_down()) {
+                            if let Some(sp) = self.last_screen_mouse {
+                                let raw = self.cam.screen_to_world(canvas_rect, sp);
+                                let mut changed = false;
+                                if let Some(bp) =
+                                    self.doc.bezier_paths.iter_mut().find(|b| b.id == bp_id)
+                                {
+                                    match target {
+                                        PenDragTarget::HandleOut(i) if i < bp.nodes.len() => {
+                                            let a = bp.nodes[i].anchor;
+                                            let v = raw.sub(a);
+                                            bp.nodes[i].handle_out = Some(raw);
+                                            if !alt && bp.nodes[i].handle_in.is_some() {
+                                                bp.nodes[i].handle_in = Some(a.sub(v));
+                                            }
+                                            changed = true;
+                                        }
+                                        PenDragTarget::HandleIn(i) if i < bp.nodes.len() => {
+                                            let a = bp.nodes[i].anchor;
+                                            let v = raw.sub(a);
+                                            bp.nodes[i].handle_in = Some(raw);
+                                            if !alt && bp.nodes[i].handle_out.is_some() {
+                                                bp.nodes[i].handle_out = Some(a.sub(v));
+                                            }
+                                            changed = true;
+                                        }
+                                        PenDragTarget::Anchor(i) if i < bp.nodes.len() => {
+                                            let d = raw.sub(bp.nodes[i].anchor);
+                                            bp.nodes[i].anchor = raw;
+                                            if let Some(hi) = &mut bp.nodes[i].handle_in {
+                                                *hi = hi.add(d);
+                                            }
+                                            if let Some(ho) = &mut bp.nodes[i].handle_out {
+                                                *ho = ho.add(d);
+                                            }
+                                            changed = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if changed {
+                                    geometry::rebuild_bezier_segments(&mut self.doc, bp_id);
+                                }
+                            }
+                        }
+                        if ctx.input(|i| i.pointer.primary_released()) {
+                            self.active_spline_drag = None;
+                        }
+                    }
+                } else {
+                    self.active_spline_drag = None;
+                }
+
+                // Illustrator-style Bezier Pen tool (also active when editing a smoothed pencil spline in Draft::PenBezier)
+                let is_pen_active = !spline_handle_active
+                    && (self.tool == Tool::Pen
+                        || (matches!(self.tool, Tool::Line | Tool::Pencil)
+                            && matches!(self.draft, Some(Draft::PenBezier { .. }))))
                     && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 if is_pen_active {
                     if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
@@ -8708,9 +8902,16 @@ impl eframe::App for CadApp {
                 let primary_pressed = response.hovered()
                     && !is_ruler_drag
                     && !transform_handle_active
+                    && !spline_handle_active
+                    && !is_pen_active
                     && !pencil_active
                     && ctx.input(|i| i.pointer.primary_pressed());
-                let fire_primary = if is_ruler_drag || transform_handle_active || pencil_active {
+                let fire_primary = if is_ruler_drag
+                    || transform_handle_active
+                    || spline_handle_active
+                    || is_pen_active
+                    || pencil_active
+                {
                     false
                 } else if marquee_tool {
                     response.clicked_by(egui::PointerButton::Primary) || tiny_drag_as_click
@@ -8770,6 +8971,9 @@ impl eframe::App for CadApp {
                     self.dims_mode,
                     self.dims_font_size,
                 );
+                if matches!(self.tool, Tool::Line | Tool::Pen) && !self.doc.bezier_paths.is_empty() {
+                    self.draw_persistent_spline_handles(&painter, canvas_rect, hovered_spline_handle);
+                }
                 if self.mouse_over_canvas
                     || (self.tool == Tool::Transform && !self.selected.is_empty())
                     || (self.tool == Tool::Area && !self.measured_areas.is_empty())

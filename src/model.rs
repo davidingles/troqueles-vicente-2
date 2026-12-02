@@ -183,6 +183,8 @@ pub struct BezierNode {
 pub struct BezierPath {
     pub id: u64,
     pub kind: StrokeKind,
+    #[serde(default)]
+    pub stroke_color: Option<[u8; 3]>,
     pub nodes: Vec<BezierNode>,
     pub closed: bool,
 }

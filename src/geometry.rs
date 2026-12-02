@@ -1293,6 +1293,60 @@ pub fn sample_cubic_bezier(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, steps: usize)
     pts
 }
 
+/// Regenerates all sampled `Segment`s in `doc.segments` belonging to `BezierPath` `path_id`
+/// (`group_id == Some(path_id)`). Returns the number of generated segments.
+pub fn rebuild_bezier_segments(doc: &mut Document, path_id: u64) -> usize {
+    let Some(bp) = doc.bezier_paths.iter().find(|b| b.id == path_id).cloned() else {
+        return 0;
+    };
+    doc.segments.retain(|s| s.group_id != Some(path_id));
+    if bp.nodes.len() < 2 {
+        doc.mark_changed();
+        return 0;
+    }
+    let span_count = if bp.closed {
+        bp.nodes.len()
+    } else {
+        bp.nodes.len() - 1
+    };
+    let mut added = 0usize;
+    for i in 0..span_count {
+        let n0 = &bp.nodes[i];
+        let n1 = &bp.nodes[(i + 1) % bp.nodes.len()];
+        if n0.handle_out.is_none() && n1.handle_in.is_none() {
+            if doc
+                .add_segment(n0.anchor, n1.anchor, bp.kind, bp.stroke_color, Some(bp.id))
+                .is_some()
+            {
+                added += 1;
+            }
+        } else {
+            let c1 = n0.handle_out.unwrap_or(n0.anchor);
+            let c2 = n1.handle_in.unwrap_or(n1.anchor);
+            let pts = sample_cubic_bezier(n0.anchor, c1, c2, n1.anchor, 32);
+            for k in 0..pts.len().saturating_sub(1) {
+                if doc
+                    .add_segment(pts[k], pts[k + 1], bp.kind, bp.stroke_color, Some(bp.id))
+                    .is_some()
+                {
+                    added += 1;
+                }
+            }
+        }
+    }
+    doc.mark_changed();
+    added
+}
+
+/// Removes any `BezierPath` from `doc.bezier_paths` whose sampled segments have all been deleted.
+pub fn prune_orphaned_bezier_paths(doc: &mut Document) {
+    if doc.bezier_paths.is_empty() {
+        return;
+    }
+    doc.bezier_paths
+        .retain(|bp| doc.segments.iter().any(|s| s.group_id == Some(bp.id)));
+}
+
 /// Parallel offset for a guide.
 pub fn parallel_guide(ori: GuideOrientation, side_pt: Vec2, dist_override: Option<f64>) -> Option<GuideOrientation> {
     match ori {
