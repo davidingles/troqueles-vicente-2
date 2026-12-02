@@ -7123,7 +7123,7 @@ impl eframe::App for CadApp {
                             let is_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let resp = special_pill(
                                 ui,
-                                &format!("Doblaje 3D ({:.0}%) ▾", self.fold_progress * 100.0),
+                                &format!("Doblaje 3D ({:.0}%)", self.fold_progress * 100.0),
                                 is_open || self.fold_animating,
                                 "Controles de plegado 3D, material, grosor y exportación GLB/OBJ",
                             );
@@ -7190,7 +7190,7 @@ impl eframe::App for CadApp {
                             let is_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let resp = special_pill(
                                 ui,
-                                "Áreas ▾",
+                                "Áreas",
                                 is_open || self.show_area_names,
                                 "Mostrar nombres de áreas y ajustar tamaño de etiqueta",
                             );
@@ -7216,7 +7216,7 @@ impl eframe::App for CadApp {
                             let is_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let resp = special_pill(
                                 ui,
-                                "Piezas ▾",
+                                "Piezas",
                                 is_open,
                                 "Guardar selección como pieza reutilizable o insertar piezas guardadas",
                             );
@@ -7261,7 +7261,7 @@ impl eframe::App for CadApp {
                             let is_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let resp = special_pill(
                                 ui,
-                                "Imagen ▾",
+                                "Imagen",
                                 is_open,
                                 "Ajustar visibilidad, opacidad y ancho de la imagen de referencia",
                             );
@@ -7303,62 +7303,62 @@ impl eframe::App for CadApp {
             });
 
         // ====================================================================
-        // BOTTOM 3-ROW BAR:
-        //   Rows 1-2: Tool options (left, 2-row wrap) + Program/View tray (right, 2 rows: Theme + Mostrar caras/rejilla + Calc. área)
-        //   Row 3 (bottom-most): Dedicated full-width help, shortcuts & tips strip
+        // BOTTOM ROW 3 (bottom-most): Dedicated full-width help, shortcuts & tips strip
+        // ====================================================================
+        egui::TopBottomPanel::bottom("cad_bottom_help_row")
+            .resizable(false)
+            .exact_height(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(if light {
+                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                    } else {
+                        Color32::from_rgb(0x0b, 0x11, 0x20)
+                    })
+                    .stroke(Stroke::new(1.0_f32, panel_border))
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let hint = match self.tool {
+                        Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido · Q: encuadrar todo.",
+                        Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
+                        Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
+                        Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
+                        Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
+                        Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
+                        Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
+                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · Clic rueda o Shift: Ortogonal (0°/45°/90°) · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
+                        Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
+                        Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
+                        Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
+                        Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
+                        Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
+                        Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
+                        Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
+                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
+                        Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
+                        _ => &self.status,
+                    };
+                    ui.label(RichText::new(hint).size(12.5).color(text_primary));
+                });
+            });
+
+        // ====================================================================
+        // BOTTOM ROWS 1-2: Tool options (left, 2-row wrap) + Program/View tray (right, 2 rows)
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_bar")
-            .min_height(98.0)
+            .resizable(false)
+            .exact_height(74.0)
             .frame(
                 egui::Frame::NONE
                     .fill(bottom_bg)
                     .stroke(Stroke::new(1.5_f32, btn_border))
-                    .inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 5 }),
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }),
             )
             .show(ctx, |ui| {
-                // Row 3 (bottom-most): dedicated full-width tool help, shortcuts & tips strip
-                egui::TopBottomPanel::bottom("cad_bottom_help_row")
-                    .resizable(false)
-                    .exact_height(24.0)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(if light {
-                                Color32::from_rgb(0xe2, 0xe8, 0xf0)
-                            } else {
-                                Color32::from_rgb(0x0b, 0x11, 0x20)
-                            })
-                            .stroke(Stroke::new(1.0_f32, card_border))
-                            .corner_radius(5.0)
-                            .inner_margin(egui::Margin::symmetric(10, 3)),
-                    )
-                    .show_inside(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            let hint = match self.tool {
-                                Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido · Q: encuadrar todo.",
-                                Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
-                                Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
-                                Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
-                                Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
-                                Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
-                                Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
-                                Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · Clic rueda o Shift: Ortogonal (0°/45°/90°) · Escribe cifra + Enter: longitud exacta.",
-                                Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
-                                Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
-                                Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
-                                Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
-                                Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
-                                Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
-                                Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
-                                Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
-                                Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
-                                Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
-                                _ => &self.status,
-                            };
-                            ui.label(RichText::new(hint).size(12.5).color(text_primary));
-                        });
-                    });
-
-                // Rows 1-2 right: 2-row program & view controls tray (Theme + Mostrar caras/rejilla + Calc. área)
+                // Right: 2-row program & view controls tray (Theme + Calc. área / Mostrar caras + Mostrar rejilla)
                 egui::SidePanel::right("cad_bottom_program_icons")
                     .resizable(false)
                     .exact_width(276.0)
@@ -7371,141 +7371,145 @@ impl eframe::App for CadApp {
                     )
                     .show_inside(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             // Tray Row 1: Theme icons + Calc. área
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.allocate_ui(EguiVec2::new(ui.available_width(), 26.0), |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                                // 1. Canvas / Artboard White-Black toggle icon (rightmost)
-                                {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        EguiVec2::new(30.0, 26.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hovered = resp.hovered();
-                                    let c_bg = if hovered { btn_hover } else { btn_bg };
-                                    let c_col = if self.light_canvas {
-                                        brand_col
-                                    } else {
-                                        text_primary
-                                    };
-                                    let c_border = if hovered || self.light_canvas {
-                                        Stroke::new(1.2_f32, brand_col)
-                                    } else {
-                                        Stroke::new(1.0_f32, btn_border)
-                                    };
-                                    let p = ui.painter();
-                                    p.rect_filled(rect, 5.0, c_bg);
-                                    p.rect_stroke(rect, 5.0, c_border, egui::StrokeKind::Inside);
-                                    icons::draw_canvas_theme_icon(p, rect.shrink(5.0), self.light_canvas, c_col);
-                                    let tip = if self.light_canvas {
-                                        "Mesa de dibujo y reglas negras"
-                                    } else {
-                                        "Mesa de dibujo y reglas blancas"
-                                    };
-                                    if resp.on_hover_text(tip).clicked() {
-                                        self.light_canvas = !self.light_canvas;
-                                        self.status = if self.light_canvas {
-                                            "Mesa de trabajo y reglas en blanco activadas.".into()
+                                    // 1. Canvas / Artboard White-Black toggle icon (rightmost)
+                                    {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            EguiVec2::new(30.0, 26.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let c_bg = if hovered { btn_hover } else { btn_bg };
+                                        let c_col = if self.light_canvas {
+                                            brand_col
                                         } else {
-                                            "Mesa de trabajo y reglas en negro activadas.".into()
+                                            text_primary
                                         };
-                                    }
-                                }
-
-                                // 2. UI Theme Light / Dark toggle icon (Sun / Moon)
-                                {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        EguiVec2::new(30.0, 26.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hovered = resp.hovered();
-                                    let t_bg = if hovered { btn_hover } else { btn_bg };
-                                    let t_col = if light {
-                                        Color32::from_rgb(0x1e, 0x29, 0x3b)
-                                    } else {
-                                        Color32::from_rgb(0xfb, 0xbf, 0x24)
-                                    };
-                                    let t_border = if hovered {
-                                        Stroke::new(1.2_f32, t_col)
-                                    } else {
-                                        Stroke::new(1.0_f32, btn_border)
-                                    };
-                                    let p = ui.painter();
-                                    p.rect_filled(rect, 5.0, t_bg);
-                                    p.rect_stroke(rect, 5.0, t_border, egui::StrokeKind::Inside);
-                                    icons::draw_theme_icon(p, rect.shrink(4.0), light, t_col);
-                                    let tip = if light {
-                                        "Cambiar barras y menús a tema oscuro (Theme Dark)"
-                                    } else {
-                                        "Cambiar barras y menús a gris claro (Theme Light)"
-                                    };
-                                    if resp.on_hover_text(tip).clicked() {
-                                        self.light_mode = !self.light_mode;
-                                        apply_theme_visuals(ctx, self.light_mode);
-                                        self.status = if self.light_mode {
-                                            "Tema claro (Theme Light) activado.".into()
+                                        let c_border = if hovered || self.light_canvas {
+                                            Stroke::new(1.2_f32, brand_col)
                                         } else {
-                                            "Tema oscuro (Theme Dark) activado.".into()
+                                            Stroke::new(1.0_f32, btn_border)
                                         };
-                                    }
-                                }
-
-                                // 3. Calc. área button
-                                {
-                                    let is_active = self.tool == Tool::Area;
-                                    let accent = Tool::Area.accent();
-                                    let disp_accent = if light { darken_for_light(accent) } else { accent };
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        EguiVec2::new(92.0, 26.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hovered = resp.hovered();
-                                    let a_bg = if is_active {
-                                        if light {
-                                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, 5.0, c_bg);
+                                        p.rect_stroke(rect, 5.0, c_border, egui::StrokeKind::Inside);
+                                        icons::draw_canvas_theme_icon(p, rect.shrink(5.0), self.light_canvas, c_col);
+                                        let tip = if self.light_canvas {
+                                            "Mesa de dibujo y reglas negras"
                                         } else {
-                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+                                            "Mesa de dibujo y reglas blancas"
+                                        };
+                                        if resp.on_hover_text(tip).clicked() {
+                                            self.light_canvas = !self.light_canvas;
+                                            self.status = if self.light_canvas {
+                                                "Mesa de trabajo y reglas en blanco activadas.".into()
+                                            } else {
+                                                "Mesa de trabajo y reglas en negro activadas.".into()
+                                            };
                                         }
-                                    } else if hovered {
-                                        btn_hover
-                                    } else {
-                                        btn_bg
-                                    };
-                                    let a_border = if is_active {
-                                        Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                                    } else if hovered {
-                                        Stroke::new(1.0_f32, disp_accent)
-                                    } else {
-                                        Stroke::new(1.0_f32, btn_border)
-                                    };
-                                    let p = ui.painter();
-                                    p.rect_filled(rect, 5.0, a_bg);
-                                    p.rect_stroke(rect, 5.0, a_border, egui::StrokeKind::Inside);
-                                    let icon_rect = Rect::from_center_size(
-                                        Pos2::new(rect.min.x + 14.0, rect.center().y),
-                                        EguiVec2::splat(16.0),
-                                    );
-                                    let fg = if is_active { Color32::WHITE } else { disp_accent };
-                                    icons::draw_tool_icon(p, icon_rect, Tool::Area, fg);
-                                    p.text(
-                                        Pos2::new(rect.min.x + 26.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        "Calc. área",
-                                        FontId::proportional(11.5),
-                                        if is_active { Color32::WHITE } else { text_primary },
-                                    );
-                                    if resp.on_hover_text("Calc. área").clicked() {
-                                        self.set_tool(Tool::Area);
                                     }
-                                }
+
+                                    // 2. UI Theme Light / Dark toggle icon (Sun / Moon)
+                                    {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            EguiVec2::new(30.0, 26.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let t_bg = if hovered { btn_hover } else { btn_bg };
+                                        let t_col = if light {
+                                            Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                        } else {
+                                            Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                        };
+                                        let t_border = if hovered {
+                                            Stroke::new(1.2_f32, t_col)
+                                        } else {
+                                            Stroke::new(1.0_f32, btn_border)
+                                        };
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, 5.0, t_bg);
+                                        p.rect_stroke(rect, 5.0, t_border, egui::StrokeKind::Inside);
+                                        icons::draw_theme_icon(p, rect.shrink(4.0), light, t_col);
+                                        let tip = if light {
+                                            "Cambiar barras y menús a tema oscuro (Theme Dark)"
+                                        } else {
+                                            "Cambiar barras y menús a gris claro (Theme Light)"
+                                        };
+                                        if resp.on_hover_text(tip).clicked() {
+                                            self.light_mode = !self.light_mode;
+                                            apply_theme_visuals(ctx, self.light_mode);
+                                            self.status = if self.light_mode {
+                                                "Tema claro (Theme Light) activado.".into()
+                                            } else {
+                                                "Tema oscuro (Theme Dark) activado.".into()
+                                            };
+                                        }
+                                    }
+
+                                    // 3. Calc. área button
+                                    {
+                                        let is_active = self.tool == Tool::Area;
+                                        let accent = Tool::Area.accent();
+                                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            EguiVec2::new(92.0, 26.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let a_bg = if is_active {
+                                            if light {
+                                                Color32::from_rgb(0x02, 0x84, 0xc7)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+                                            }
+                                        } else if hovered {
+                                            btn_hover
+                                        } else {
+                                            btn_bg
+                                        };
+                                        let a_border = if is_active {
+                                            Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                                        } else if hovered {
+                                            Stroke::new(1.0_f32, disp_accent)
+                                        } else {
+                                            Stroke::new(1.0_f32, btn_border)
+                                        };
+                                        let p = ui.painter();
+                                        p.rect_filled(rect, 5.0, a_bg);
+                                        p.rect_stroke(rect, 5.0, a_border, egui::StrokeKind::Inside);
+                                        let icon_rect = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 14.0, rect.center().y),
+                                            EguiVec2::splat(16.0),
+                                        );
+                                        let fg = if is_active { Color32::WHITE } else { disp_accent };
+                                        icons::draw_tool_icon(p, icon_rect, Tool::Area, fg);
+                                        p.text(
+                                            Pos2::new(rect.min.x + 26.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            "Calc. área",
+                                            FontId::proportional(11.5),
+                                            if is_active { Color32::WHITE } else { text_primary },
+                                        );
+                                        if resp.on_hover_text("Calc. área").clicked() {
+                                            self.set_tool(Tool::Area);
+                                        }
+                                    }
+                                });
                             });
 
                             // Tray Row 2: Mostrar caras + Mostrar rejilla (next to Theme)
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.checkbox(&mut self.show_grid, "Mostrar rejilla");
-                                ui.checkbox(&mut self.show_faces, "Mostrar caras");
+                            ui.allocate_ui(EguiVec2::new(ui.available_width(), 22.0), |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.checkbox(&mut self.show_grid, "Mostrar rejilla");
+                                    ui.checkbox(&mut self.show_faces, "Mostrar caras");
+                                });
                             });
                         });
                     });
