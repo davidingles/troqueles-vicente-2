@@ -141,21 +141,15 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.rect_stroke(rr, 0.0, s, egui::StrokeKind::Middle);
         }
         Tool::Circle => {
-            // Combined Circle + Square + Triangle icon (C = Circle, C×2 = Rect, C×3 = Triangle/Star)
-            let cr = r * 0.44;
-            let cc = Pos2::new(c.x - r * 0.40, c.y - r * 0.30);
+            // Combined Circle + Square icon (C = Circle, C×2 = Rect, C×3 = Star)
+            let cr = r * 0.48;
+            let cc = Pos2::new(c.x - r * 0.42, c.y);
             painter.circle_stroke(cc, cr, thin);
-            let sq = Rect::from_min_max(
-                Pos2::new(c.x + r * 0.02, c.y - r * 0.72),
-                Pos2::new(c.x + r * 0.84, c.y + r * 0.10),
+            let sq = Rect::from_center_size(
+                Pos2::new(c.x + r * 0.44, c.y),
+                EguiVec2::splat(r * 0.90),
             );
             painter.rect_stroke(sq, 0.0, thin, egui::StrokeKind::Middle);
-            let tri = vec![
-                Pos2::new(c.x - r * 0.02, c.y + r * 0.06),
-                Pos2::new(c.x - r * 0.54, c.y + r * 0.86),
-                Pos2::new(c.x + r * 0.50, c.y + r * 0.86),
-            ];
-            painter.add(egui::Shape::closed_line(tri, thin));
         }
         Tool::Star => {
             // 5-point star icon
