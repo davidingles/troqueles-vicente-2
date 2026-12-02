@@ -6784,8 +6784,9 @@ impl eframe::App for CadApp {
                     Tool::ErasePartial, Tool::Zoom,
                 ];
 
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
+                ui.allocate_ui(EguiVec2::new(ui.available_width(), 62.0), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
 
                     // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
                     for &t in &all_tools {
@@ -6963,6 +6964,7 @@ impl eframe::App for CadApp {
                             self.show_catalog_modal = true;
                         }
                     }
+                    });
                 });
 
                 // --- HERRAMIENTAS ESPECIALES (estética diferenciada) ---
