@@ -149,6 +149,67 @@ pub fn add_circle(
     Ok(ids)
 }
 
+/// Computes the vertices of a triangle / regular polygon / star with `points >= 3` tips.
+/// When `inner_r` matches the regular polygon apothem (`outer_r * cos(PI / points)`),
+/// returns `points` clean polygon vertices; otherwise returns `2 * points` alternating
+/// outer/inner star vertices.
+pub fn star_polygon_vertices(
+    center: Vec2,
+    outer_r: f64,
+    inner_r: f64,
+    base_angle: f64,
+    points: usize,
+) -> Vec<Vec2> {
+    let n = points.max(3);
+    let regular_inner = outer_r * (std::f64::consts::PI / (n as f64)).cos();
+    let is_regular = (inner_r - regular_inner).abs() <= (outer_r * 0.025).max(0.2);
+    if is_regular {
+        let mut verts = Vec::with_capacity(n);
+        for k in 0..n {
+            let a = base_angle + (k as f64) * std::f64::consts::TAU / (n as f64);
+            verts.push(Vec2::new(center.x + outer_r * a.cos(), center.y + outer_r * a.sin()));
+        }
+        verts
+    } else {
+        let mut verts = Vec::with_capacity(n * 2);
+        let half_step = std::f64::consts::PI / (n as f64);
+        for k in 0..n {
+            let a_out = base_angle + (k as f64) * std::f64::consts::TAU / (n as f64);
+            let a_in = a_out + half_step;
+            verts.push(Vec2::new(center.x + outer_r * a_out.cos(), center.y + outer_r * a_out.sin()));
+            verts.push(Vec2::new(center.x + inner_r * a_in.cos(), center.y + inner_r * a_in.sin()));
+        }
+        verts
+    }
+}
+
+/// Adds a triangle / polygon / star with `points >= 3` tips.
+pub fn add_star_polygon(
+    doc: &mut Document,
+    center: Vec2,
+    outer_r: f64,
+    inner_r: f64,
+    base_angle: f64,
+    points: usize,
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+) -> Result<Vec<u64>, String> {
+    if !outer_r.is_finite() || outer_r < 0.2 {
+        return Err("El radio debe ser mayor o igual a 0,2 mm.".into());
+    }
+    let inner_clamped = inner_r.clamp(outer_r * 0.04, outer_r * 0.99);
+    let verts = star_polygon_vertices(center, outer_r, inner_clamped, base_angle, points);
+    let mut ids = Vec::with_capacity(verts.len());
+    for i in 0..verts.len() {
+        let a = verts[i];
+        let b = verts[(i + 1) % verts.len()];
+        if let Some(id) = doc.add_segment(a, b, kind, stroke_color, None) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 /// Adds a rounded handle (stadium / slot) between p1 and p2.
 pub fn add_handle(
     doc: &mut Document,

@@ -104,17 +104,25 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_filled(b, 1.8, col);
         }
         Tool::Pen => {
-            // Smooth S-curve + control handle
-            let pts: Vec<Pos2> = (0..=8)
-                .map(|i| {
-                    let t = i as f32 / 8.0;
-                    let x = c.x - r * 0.8 + t * r * 1.6;
-                    let y = c.y + (t * std::f32::consts::PI * 2.0 - 1.57).sin() * r * 0.55;
-                    Pos2::new(x, y)
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, s));
-            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.55), 1.8, col);
+            // Classic Illustrator-style fountain pen nib (angled top-left to bottom-right)
+            let tip = Pos2::new(c.x - r * 0.80, c.y - r * 0.80);
+            let wing_l = Pos2::new(c.x - r * 0.42, c.y + r * 0.28);
+            let wing_r = Pos2::new(c.x + r * 0.28, c.y - r * 0.42);
+            let base_l = Pos2::new(c.x + r * 0.14, c.y + r * 0.54);
+            let base_r = Pos2::new(c.x + r * 0.54, c.y + r * 0.14);
+            let collar_l = Pos2::new(c.x + r * 0.36, c.y + r * 0.78);
+            let collar_r = Pos2::new(c.x + r * 0.78, c.y + r * 0.36);
+
+            // Nib body
+            let nib = vec![tip, wing_l, base_l, base_r, wing_r];
+            painter.add(egui::Shape::closed_line(nib, s));
+            // Base collar
+            let collar = vec![base_l, collar_l, collar_r, base_r];
+            painter.add(egui::Shape::closed_line(collar, thin));
+            // Center slit from tip to breather hole
+            let hole = Pos2::new(c.x - r * 0.08, c.y - r * 0.08);
+            painter.line_segment([tip, hole], thin);
+            painter.circle_filled(hole, 1.8, col);
         }
         Tool::Pencil => {
             // Crisp diagonal freehand pencil
@@ -133,15 +141,31 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.rect_stroke(rr, 0.0, s, egui::StrokeKind::Middle);
         }
         Tool::Circle => {
-            // Combined Circle + Square icon (C = Circle, C×2 = Rectangle)
-            let cr = r * 0.56;
-            let cc = Pos2::new(c.x - r * 0.24, c.y - r * 0.16);
-            painter.circle_stroke(cc, cr, s);
+            // Combined Circle + Square + Triangle icon (C = Circle, C×2 = Rect, C×3 = Triangle/Star)
+            let cr = r * 0.44;
+            let cc = Pos2::new(c.x - r * 0.40, c.y - r * 0.30);
+            painter.circle_stroke(cc, cr, thin);
             let sq = Rect::from_min_max(
-                Pos2::new(c.x - r * 0.08, c.y - r * 0.05),
-                Pos2::new(c.x + r * 0.88, c.y + r * 0.85),
+                Pos2::new(c.x + r * 0.02, c.y - r * 0.72),
+                Pos2::new(c.x + r * 0.84, c.y + r * 0.10),
             );
-            painter.rect_stroke(sq, 0.0, s, egui::StrokeKind::Middle);
+            painter.rect_stroke(sq, 0.0, thin, egui::StrokeKind::Middle);
+            let tri = vec![
+                Pos2::new(c.x - r * 0.02, c.y + r * 0.06),
+                Pos2::new(c.x - r * 0.54, c.y + r * 0.86),
+                Pos2::new(c.x + r * 0.50, c.y + r * 0.86),
+            ];
+            painter.add(egui::Shape::closed_line(tri, thin));
+        }
+        Tool::Star => {
+            // 5-point star icon
+            let mut pts = Vec::with_capacity(10);
+            for k in 0..10 {
+                let a = (k as f32) * TAU / 10.0 - std::f32::consts::FRAC_PI_2;
+                let rad = if k % 2 == 0 { r * 0.90 } else { r * 0.40 };
+                pts.push(Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, s));
         }
         Tool::Handle => {
             // Die-cut pill slot (Asa)

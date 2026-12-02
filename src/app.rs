@@ -36,6 +36,7 @@ pub enum Tool {
     Pencil,
     Rect,
     Circle,
+    Star,
     Handle,
     StrokeColor,
     Guide,
@@ -69,6 +70,7 @@ impl Tool {
             Tool::Pencil => "Lápiz",
             Tool::Rect => "Rectángulo",
             Tool::Circle => "Círculo",
+            Tool::Star => "Triángulo / Estrella",
             Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
@@ -97,10 +99,13 @@ impl Tool {
             Tool::Dimension
                 | Tool::Move
                 | Tool::Line
+                | Tool::Pen
                 | Tool::Pencil
                 | Tool::Rect
                 | Tool::Circle
+                | Tool::Star
                 | Tool::Handle
+                | Tool::Parallel
                 | Tool::Tangent
                 | Tool::Group
                 | Tool::SmartTrim
@@ -125,6 +130,7 @@ impl Tool {
             Tool::Pencil => Color32::from_rgb(0xfa, 0xcc, 0x15),
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
             Tool::Circle => Color32::from_rgb(0xfb, 0x92, 0x3c),
+            Tool::Star => Color32::from_rgb(0xfb, 0xbf, 0x24),
             Tool::Handle => Color32::from_rgb(0xf4, 0x72, 0xb6),
             Tool::StrokeColor => Color32::from_rgb(0xa7, 0x8b, 0xfa),
             Tool::Guide => Color32::from_rgb(0x2d, 0xd4, 0xbf),
@@ -154,14 +160,15 @@ impl Tool {
             Tool::Stretch => "Desplazar (Shift+M)",
             Tool::Dimension => "Acotar (M)",
             Tool::Line => "Línea (L)",
-            Tool::Pen => "Pluma",
+            Tool::Pen => "Pluma (P)",
             Tool::Pencil => "Lápiz",
             Tool::Rect => "Rectángulo (C×2)",
-            Tool::Circle => "Círculo (C) / Rectángulo (C×2)",
+            Tool::Circle => "Círculo (C) / Rectángulo (C×2) / Triángulo-Estrella (C×3)",
+            Tool::Star => "Triángulo / Estrella (C×3)",
             Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo/Color (R)",
             Tool::Guide => "Guía",
-            Tool::Parallel => "Contorno (P)",
+            Tool::Parallel => "Contorno",
             Tool::Mirror => "Espejo",
             Tool::Array => "Rotar/Array",
             Tool::Group => "Grupo (Ctrl+G)",
@@ -262,6 +269,13 @@ pub enum Draft {
     LineStart(Vec2),
     RectStart(Vec2),
     CircleCenter(Vec2),
+    StarCenter(Vec2),
+    StarInner {
+        center: Vec2,
+        outer_r: f64,
+        base_angle: f64,
+        points: usize,
+    },
     HandleStart(Vec2),
     DimStart(Vec2),
     DimFirstVec(u64),
@@ -362,8 +376,10 @@ pub struct CadApp {
     pub last_parallel_repeat: Option<ParallelRepeatState>,
     pub line_len_mm: f64,
     pub line_use_len: bool,
+    pub line_bezier_mode: bool,
     pub circle_radius_mm: f64,
     pub circle_use_radius: bool,
+    pub star_points: usize,
     pub tangent_mode: TangentMode,
     pub tangent_radius_mm: f64,
     pub tangent_use_radius: bool,
@@ -477,8 +493,10 @@ impl Default for CadApp {
             last_parallel_repeat: None,
             line_len_mm: 100.0,
             line_use_len: false,
+            line_bezier_mode: false,
             circle_radius_mm: 25.0,
             circle_use_radius: false,
+            star_points: 3,
             tangent_mode: TangentMode::Circle,
             tangent_radius_mm: 20.0,
             tangent_use_radius: false,
@@ -1449,9 +1467,26 @@ impl CadApp {
             return;
         }
 
-        // Ctrl + Shift + S: activates Copiar in Move (single or multi-select) & Step-and-Repeat parallel copies
+        // Ctrl + Shift + S: in Line tool toggles Bezier-handle conversion mode; in Move toggles Copiar / Repeat
         if ctrl && shift && !alt && ctx.input(|i| i.key_pressed(Key::S)) {
-            if self.tool == Tool::Move || matches!(self.draft, Some(Draft::Move { .. })) {
+            if self.tool == Tool::Line {
+                self.line_bezier_mode = !self.line_bezier_mode;
+                if self.line_bezier_mode {
+                    if !matches!(self.draft, Some(Draft::PenBezier { .. })) {
+                        self.draft = None;
+                        self.xy_dim_input.clear();
+                        self.xy_dim_focus = false;
+                    }
+                    self.status = "Línea · Curvar con manejadores (Ctrl+Shift+S) ACTIVADO: haz clic para convertir la línea más próxima al cursor.".into();
+                } else {
+                    if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.take() {
+                        if nodes.len() >= 2 {
+                            self.commit_pen_bezier(&nodes, closed);
+                        }
+                    }
+                    self.status = "Línea · Curvar con manejadores (Ctrl+Shift+S) desactivado.".into();
+                }
+            } else if self.tool == Tool::Move || matches!(self.draft, Some(Draft::Move { .. })) {
                 self.move_copy = !self.move_copy;
                 self.move_repeat_armed = self.move_copy;
                 self.status = if self.move_copy {
@@ -1812,14 +1847,24 @@ impl CadApp {
             }
             return;
         }
-        // C: 1ª pulsación = Círculo, 2ª pulsación (C×2) = Rectángulo (alterna)
+        // C: C×1 = Círculo, C×2 = Rectángulo, C×3 = Triángulo/Estrella (cicla)
         if ctx.input(|i| i.key_pressed(Key::C)) {
-            if self.tool == Tool::Circle {
-                self.set_tool(Tool::Rect);
-                self.status = "Rectángulo (C×2): 1º clic en una esquina; después escribe X Y (ej: 120 80) + Enter o haz 2º clic.".into();
-            } else {
-                self.set_tool(Tool::Circle);
-                self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic). Pulsa C otra vez para Rectángulo.".into();
+            match self.tool {
+                Tool::Circle => {
+                    self.set_tool(Tool::Rect);
+                    self.status = "Rectángulo (C×2): 1º clic en una esquina; después escribe X Y (ej: 120 80) + Enter o haz 2º clic.".into();
+                }
+                Tool::Rect => {
+                    self.set_tool(Tool::Star);
+                    self.status = format!(
+                        "Triángulo / Estrella (C×3 · {} puntas): 1º clic centro, rueda = puntas, 2º clic tamaño, mueve el hilo y 3º clic para fijar.",
+                        self.star_points
+                    );
+                }
+                _ => {
+                    self.set_tool(Tool::Circle);
+                    self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic). Pulsa C para Rectángulo / Triángulo.".into();
+                }
             }
             return;
         }
@@ -1843,8 +1888,8 @@ impl CadApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::P)) {
-            self.set_tool(Tool::Parallel);
-            self.status = "Paralelo (P) activo.".into();
+            self.set_tool(Tool::Pen);
+            self.status = "Pluma (P) activa: clic = esquina · clic + arrastrar = manejadores Bézier.".into();
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::I)) {
@@ -1941,6 +1986,30 @@ impl CadApp {
         match self.draft.clone() {
             Some(Draft::RectStart(_) | Draft::HandleStart(_)) => {
                 self.apply_xy_dim_from_input();
+            }
+            Some(Draft::StarInner { center, outer_r, base_angle, points }) => {
+                let inner_r = center.dist(self.last_world_mouse).clamp(outer_r * 0.04, outer_r * 0.99);
+                let col = self.current_stroke_color();
+                self.doc.push_undo();
+                match geometry::add_star_polygon(
+                    &mut self.doc,
+                    center,
+                    outer_r,
+                    inner_r,
+                    base_angle,
+                    points,
+                    self.active_kind,
+                    col,
+                ) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.status = format!("Estrella / polígono de {points} puntas (R = {outer_r:.1} mm) creado.");
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
             }
             Some(Draft::ArrayCenter { center, ids }) => {
                 let deg = if self.array_use_angle {
@@ -2395,6 +2464,40 @@ impl CadApp {
                 }
             }
             Tool::Line => {
+                if self.line_bezier_mode && self.draft.is_none() {
+                    if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            let seg = self.doc.segments[idx].clone();
+                            let d = seg.p2.sub(seg.p1);
+                            let h1 = seg.p1.add(d.scale(1.0 / 3.0));
+                            let h2 = seg.p1.add(d.scale(2.0 / 3.0));
+                            self.doc.push_undo();
+                            self.doc.segments.remove(idx);
+                            self.doc.mark_changed();
+                            self.selected.remove(&id);
+                            self.draft = Some(Draft::PenBezier {
+                                nodes: vec![
+                                    crate::model::BezierNode {
+                                        anchor: seg.p1,
+                                        handle_in: None,
+                                        handle_out: Some(h1),
+                                    },
+                                    crate::model::BezierNode {
+                                        anchor: seg.p2,
+                                        handle_in: Some(h2),
+                                        handle_out: None,
+                                    },
+                                ],
+                                drag: None,
+                                closed: false,
+                            });
+                            self.status = "Línea convertida a curva con manejadores: arrastra los manejadores azules (Enter / clic der para confirmar).".into();
+                        }
+                    } else {
+                        self.status = "No hay ninguna línea para convertir en curva con manejadores.".into();
+                    }
+                    return;
+                }
                 if let Some(Draft::LineStart(mut start)) = self.draft {
                     let mut end = world_snap;
                     let mut snapped_tangent = false;
@@ -2510,6 +2613,60 @@ impl CadApp {
                 } else {
                     self.draft = Some(Draft::CircleCenter(world_snap));
                     self.status = "Centro del círculo fijado. Estira y escribe el radio + Enter (o 2º clic).".into();
+                }
+            }
+            Tool::Star => {
+                match self.draft.clone() {
+                    Some(Draft::StarInner { center, outer_r, base_angle, points }) => {
+                        let inner_r = center.dist(world_raw).clamp(outer_r * 0.04, outer_r * 0.99);
+                        let col = self.current_stroke_color();
+                        self.doc.push_undo();
+                        match geometry::add_star_polygon(
+                            &mut self.doc,
+                            center,
+                            outer_r,
+                            inner_r,
+                            base_angle,
+                            points,
+                            self.active_kind,
+                            col,
+                        ) {
+                            Ok(_) => {
+                                self.draft = None;
+                                self.status = format!(
+                                    "{} de {points} puntas (R = {outer_r:.1} mm) creado.",
+                                    if points == 3 { "Triángulo / estrella" } else { "Estrella" }
+                                );
+                            }
+                            Err(e) => {
+                                self.doc.undo();
+                                self.status = e;
+                            }
+                        }
+                    }
+                    Some(Draft::StarCenter(center)) => {
+                        let outer_r = geometry::quantize_positive_half_mm(center.dist(world_snap));
+                        if outer_r >= 0.5 {
+                            let base_angle = (world_snap.y - center.y).atan2(world_snap.x - center.x);
+                            let points = self.star_points.max(3);
+                            self.draft = Some(Draft::StarInner {
+                                center,
+                                outer_r,
+                                base_angle,
+                                points,
+                            });
+                            self.status = format!(
+                                "Radio {outer_r:.1} mm ({points} puntas). Mueve el hilo hacia dentro/fuera para las puntas y haz clic para fijar."
+                            );
+                        }
+                    }
+                    _ => {
+                        self.draft = Some(Draft::StarCenter(world_snap));
+                        self.status = format!(
+                            "Centro fijado ({} puntas). Usa la rueda para sumar/restar puntas y haz 2º clic para el tamaño.",
+                            self.star_points
+                        );
+                    }
                 }
             }
             Tool::Handle => {
@@ -3359,7 +3516,36 @@ impl CadApp {
         let cyan = Color32::from_rgb(0x22, 0xd3, 0xee);
         let yellow = Color32::from_rgb(0xfa, 0xcc, 0x15);
 
-        // Previews that show even before 1st click (Guide, Mirror, Array center target)
+        // Previews that show even before 1st click (Guide, Mirror, Array center target, Line Bezier target)
+        if self.tool == Tool::Line && self.line_bezier_mode && self.draft.is_none() {
+            let mut best: Option<(f64, &crate::model::Segment)> = None;
+            for seg in &self.doc.segments {
+                let ab = seg.p2.sub(seg.p1);
+                let l2 = ab.x * ab.x + ab.y * ab.y;
+                let t = if l2 > 1e-12 {
+                    ((world_cur.x - seg.p1.x) * ab.x + (world_cur.y - seg.p1.y) * ab.y) / l2
+                } else {
+                    0.0
+                }
+                .clamp(0.0, 1.0);
+                let proj = Vec2::new(seg.p1.x + ab.x * t, seg.p1.y + ab.y * t);
+                let d = world_cur.dist(proj);
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, seg));
+                }
+            }
+            if let Some((_, seg)) = best {
+                let a = self.cam.world_to_screen(canvas_rect, seg.p1);
+                let b = self.cam.world_to_screen(canvas_rect, seg.p2);
+                let violet = Color32::from_rgb(0xc0, 0x84, 0xfc);
+                p.line_segment([a, b], Stroke::new(5.5_f32, Color32::from_rgba_unmultiplied(0xc0, 0x84, 0xfc, 95)));
+                p.line_segment([a, b], Stroke::new(2.2_f32, violet));
+                let h1 = self.cam.world_to_screen(canvas_rect, seg.p1.add(seg.p2.sub(seg.p1).scale(1.0 / 3.0)));
+                let h2 = self.cam.world_to_screen(canvas_rect, seg.p1.add(seg.p2.sub(seg.p1).scale(2.0 / 3.0)));
+                p.circle_filled(h1, 3.8, Color32::from_rgb(0x38, 0xbd, 0xf8));
+                p.circle_filled(h2, 3.8, Color32::from_rgb(0x38, 0xbd, 0xf8));
+            }
+        }
         match self.tool {
             Tool::Guide => {
                 let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
@@ -3601,7 +3787,63 @@ impl CadApp {
                     Align2::LEFT_BOTTOM,
                     format!("R {rad_mm:.1} mm{tag}"),
                     FontId::proportional(12.0),
-                    Color32::WHITE,
+                    if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE },
+                );
+            }
+            Draft::StarCenter(center) => {
+                let outer_r = center.dist(world_cur).max(0.5);
+                let base_angle = (world_cur.y - center.y).atan2(world_cur.x - center.x);
+                let n = self.star_points.max(3);
+                let inner_r = if n == 3 {
+                    outer_r * (std::f64::consts::PI / 3.0).cos()
+                } else {
+                    outer_r * 0.45
+                };
+                let verts: Vec<Pos2> = geometry::star_polygon_vertices(*center, outer_r, inner_r, base_angle, n)
+                    .into_iter()
+                    .map(|v| self.cam.world_to_screen(canvas_rect, v))
+                    .collect();
+                if verts.len() >= 3 {
+                    p.add(egui::Shape::closed_line(verts, Stroke::new(1.8_f32, active_col)));
+                }
+                let c = self.cam.world_to_screen(canvas_rect, *center);
+                let cur_s = self.cam.world_to_screen(canvas_rect, world_cur);
+                draw_dashed_line(&p, c, cur_s, Stroke::new(1.1_f32, cyan), 5.0, 4.0);
+                let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
+                p.text(
+                    cur_s + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{n} puntas · R = {outer_r:.1} mm (rueda: +/- puntas)"),
+                    FontId::proportional(12.0),
+                    label_col,
+                );
+            }
+            Draft::StarInner { center, outer_r, base_angle, points } => {
+                let n = (*points).max(3);
+                let inner_r = center.dist(world_cur).clamp(*outer_r * 0.04, *outer_r * 0.99);
+                let verts: Vec<Pos2> = geometry::star_polygon_vertices(*center, *outer_r, inner_r, *base_angle, n)
+                    .into_iter()
+                    .map(|v| self.cam.world_to_screen(canvas_rect, v))
+                    .collect();
+                if verts.len() >= 3 {
+                    p.add(egui::Shape::closed_line(verts, Stroke::new(1.9_f32, active_col)));
+                }
+                // Interactive thread ("hilo") from center to cursor controlling valley depth
+                let c = self.cam.world_to_screen(canvas_rect, *center);
+                let cur_s = self.cam.world_to_screen(canvas_rect, world_cur);
+                let outer_px = (*outer_r * self.cam.zoom) as f32;
+                p.circle_stroke(c, outer_px, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 70)));
+                draw_dashed_line(&p, c, cur_s, Stroke::new(1.7_f32, yellow), 6.0, 4.0);
+                p.circle_filled(c, 3.2, cyan);
+                p.circle_filled(cur_s, 4.5, yellow);
+                let pct = (inner_r / *outer_r) * 100.0;
+                let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
+                p.text(
+                    cur_s + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{n} puntas · interior {pct:.0}% ({inner_r:.1} mm) · clic para fijar"),
+                    FontId::proportional(12.0),
+                    label_col,
                 );
             }
             Draft::DimStart(start) => {
@@ -3743,8 +3985,8 @@ impl CadApp {
                         p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, active_col)));
                     }
                 }
-                // 2. Live rubber-band curve from last node to cursor (when not currently dragging a handle)
-                if drag.is_none() && !*closed {
+                // 2. Live rubber-band curve from last node to cursor (only in Pen tool, when not dragging a handle)
+                if self.tool == Tool::Pen && drag.is_none() && !*closed {
                     if let Some(last) = nodes.last() {
                         let cur = if self.ortho_mode || shift {
                             geometry::snap_ortho_45(last.anchor, world_cur)
@@ -5659,7 +5901,8 @@ impl eframe::App for CadApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
                                 for &t in row {
-                                    let is_active = self.tool == t || (t == Tool::Circle && self.tool == Tool::Rect);
+                                    let is_active = self.tool == t
+                                        || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
                                     let accent = t.accent();
                                     let icon_only = t.is_icon_only();
                                     let w = if icon_only {
@@ -5733,10 +5976,10 @@ impl eframe::App for CadApp {
 
                                     if resp.clicked() {
                                         if t == Tool::Circle {
-                                            if self.tool == Tool::Circle {
-                                                self.set_tool(Tool::Rect);
-                                            } else {
-                                                self.set_tool(Tool::Circle);
+                                            match self.tool {
+                                                Tool::Circle => self.set_tool(Tool::Rect),
+                                                Tool::Rect => self.set_tool(Tool::Star),
+                                                _ => self.set_tool(Tool::Circle),
                                             }
                                         } else {
                                             self.set_tool(t);
@@ -6159,7 +6402,29 @@ impl eframe::App for CadApp {
                             opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
                             opt_check_btn(ui, &mut self.ortho_mode, "Ortogonal", Color32::from_rgb(0x0e, 0xa5, 0xe9));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
-                            if matches!(self.draft, Some(Draft::LineStart(_))) {
+                            if opt_check_btn(ui, &mut self.line_bezier_mode, "Curvar (Ctrl+Shift+S)", Color32::from_rgb(0x93, 0x33, 0xea)) {
+                                if self.line_bezier_mode && !matches!(self.draft, Some(Draft::PenBezier { .. })) {
+                                    self.draft = None;
+                                    self.xy_dim_input.clear();
+                                    self.xy_dim_focus = false;
+                                } else if !self.line_bezier_mode {
+                                    if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.take() {
+                                        if nodes.len() >= 2 {
+                                            self.commit_pen_bezier(&nodes, closed);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
+                                if opt_action_btn(ui, "Aplicar curva (Enter)", Color32::from_rgb(0x93, 0x33, 0xea)) {
+                                    self.commit_pen_bezier(&nodes, closed);
+                                }
+                                if opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
+                                    self.draft = None;
+                                    self.doc.undo();
+                                    self.status = "Conversión a curva cancelada.".into();
+                                }
+                            } else if matches!(self.draft, Some(Draft::LineStart(_))) {
                                 ui.label(
                                     RichText::new("X Y (mm):")
                                         .size(13.5)
@@ -6196,6 +6461,9 @@ impl eframe::App for CadApp {
                             if opt_mode_btn(ui, "Rectángulo (C×2)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
                                 self.set_tool(Tool::Rect);
                             }
+                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.set_tool(Tool::Star);
+                            }
                             if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.5, 5000.0) {
                                 self.circle_use_radius = true;
                             }
@@ -6207,6 +6475,9 @@ impl eframe::App for CadApp {
                             }
                             if opt_mode_btn(ui, "Rectángulo (C×2)", true, Color32::from_rgb(0x05, 0x96, 0x69)) {
                                 self.set_tool(Tool::Rect);
+                            }
+                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.set_tool(Tool::Star);
                             }
                             if matches!(self.draft, Some(Draft::RectStart(_))) {
                                 ui.label(
@@ -6243,6 +6514,26 @@ impl eframe::App for CadApp {
                                         .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0x6e, 0xe7, 0xb7) }),
                                 );
                             }
+                        }
+                        Tool::Star => {
+                            if opt_mode_btn(ui, "Círculo (C×1)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Rectángulo (C×2)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                self.set_tool(Tool::Rect);
+                            }
+                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", true, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.set_tool(Tool::Star);
+                            }
+                            wheel_usize(ui, "Puntas", &mut self.star_points, 3, 32);
+                            if let Some(Draft::StarInner { points, .. }) = &mut self.draft {
+                                *points = self.star_points;
+                            }
+                            ui.label(
+                                RichText::new("Rueda: puntas (3=triángulo, 4, 5, 6…) · 2º clic: tamaño · mueve el hilo y 3º clic: puntas")
+                                    .size(13.0)
+                                    .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xfd, 0xe6, 0x8a) }),
+                            );
                         }
                         Tool::Handle => {
                             if matches!(self.draft, Some(Draft::HandleStart(_))) {
@@ -6802,9 +7093,23 @@ impl eframe::App for CadApp {
                     self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
                 }
 
-                // Mouse Wheel over canvas: Rotar/Array copies (wheel zoom disabled)
+                // Mouse Wheel over canvas: Star points (3..32) and Rotar/Array copies (wheel zoom disabled)
                 if response.hovered() && scroll_y.abs() > 0.5 {
-                    if self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
+                    if self.tool == Tool::Star {
+                        if scroll_y > 0.0 {
+                            self.star_points = (self.star_points + 1).min(32);
+                        } else {
+                            self.star_points = self.star_points.saturating_sub(1).max(3);
+                        }
+                        if let Some(Draft::StarInner { points, .. }) = &mut self.draft {
+                            *points = self.star_points;
+                        }
+                        self.status = if self.star_points == 3 {
+                            "Triángulo / Estrella: 3 puntas (triángulo). Rueda arriba para 4, 5, 6...".into()
+                        } else {
+                            format!("Estrella: {} puntas (rueda: +/- puntas).", self.star_points)
+                        };
+                    } else if self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
                         if scroll_y > 0.0 {
                             self.array_copies = (self.array_copies + 1).min(360);
                         } else {
@@ -6994,9 +7299,10 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Illustrator-style Bezier Pen tool: click for corner, click+drag for smooth handles, Alt breaks symmetry,
-                // drag existing anchors/handles anytime, click node 0 to close!
-                let is_pen_active = self.tool == Tool::Pen && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
+                // Illustrator-style Bezier Pen tool (also active when editing a line converted to Bezier handles in Tool::Line)
+                let is_pen_active = (self.tool == Tool::Pen
+                    || (self.tool == Tool::Line && matches!(self.draft, Some(Draft::PenBezier { .. }))))
+                    && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 if is_pen_active {
                     if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
                         if let Some(sp) = ctx.input(|i| i.pointer.interact_pos()).or(self.last_screen_mouse) {
@@ -7023,7 +7329,7 @@ impl eframe::App for CadApp {
                                         }
                                     }
                                     // 2. Hit-test node 0 to close the loop (when >= 3 nodes)
-                                    if !handled && nodes.len() >= 3 && !*closed {
+                                    if !handled && self.tool == Tool::Pen && nodes.len() >= 3 && !*closed {
                                         let s0 = self.cam.world_to_screen(canvas_rect, nodes[0].anchor);
                                         if sp.distance(s0) <= 12.0 {
                                             *closed = true;
@@ -7043,8 +7349,8 @@ impl eframe::App for CadApp {
                                             }
                                         }
                                     }
-                                    // 4. Add a new Bezier node and start pulling its handles
-                                    if !handled {
+                                    // 4. Add a new Bezier node and start pulling its handles (only in Tool::Pen)
+                                    if !handled && self.tool == Tool::Pen {
                                         let pt = if (self.ortho_mode || shift) && !nodes.is_empty() {
                                             geometry::snap_ortho_45(nodes.last().unwrap().anchor, snapped)
                                         } else {
