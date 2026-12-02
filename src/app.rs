@@ -5450,18 +5450,6 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    ui.separator();
-                    let ortho_col = if self.ortho_mode {
-                        brand_col
-                    } else {
-                        text_primary
-                    };
-                    ui.checkbox(
-                        &mut self.ortho_mode,
-                        RichText::new("Ortogonal").size(12.0).strong().color(ortho_col),
-                    )
-                    .on_hover_text("Fuerza líneas ortogonales y a 45° sin necesidad de pulsar Shift");
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -5991,6 +5979,7 @@ impl eframe::App for CadApp {
                                 self.line_use_len = true;
                             }
                             opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
+                            opt_check_btn(ui, &mut self.ortho_mode, "Ortogonal", Color32::from_rgb(0x0e, 0xa5, 0xe9));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
                         }
                         Tool::Circle => {
@@ -6187,7 +6176,7 @@ impl eframe::App for CadApp {
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
-                        Tool::Line => "L: clic inicio y fin encadenados · Shift u Ortogonal: 0°/45°/90° · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Line => "L: clic inicio y fin encadenados · Clic rueda o Shift: Ortogonal (0°/45°/90°) · Escribe cifra + Enter: longitud exacta.",
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Pencil => "Lápiz (mano alzada): mantén pulsado el botón izquierdo y dibuja libremente · Suelta para convertir en trazos suaves (ajusta Suavizado mm con la rueda).",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
@@ -6520,7 +6509,7 @@ impl eframe::App for CadApp {
                     self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
                 }
 
-                // Mouse Wheel over canvas: Rotar/Array copies (0 = rotate only, 1+ = copies) OR smooth cursor-centered zoom
+                // Mouse Wheel over canvas: Rotar/Array copies (wheel zoom disabled)
                 if response.hovered() && scroll_y.abs() > 0.5 {
                     if self.tool == Tool::Array && matches!(self.draft, Some(Draft::ArrayCenter { .. })) {
                         if scroll_y > 0.0 {
@@ -6533,9 +6522,6 @@ impl eframe::App for CadApp {
                         } else {
                             format!("Rotar/Array: {} copia(s).", self.array_copies)
                         };
-                    } else if let Some(sp) = self.last_screen_mouse {
-                        let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                        self.cam.zoom_at(canvas_rect, sp, factor);
                     }
                 }
 
@@ -6618,7 +6604,16 @@ impl eframe::App for CadApp {
                                 "Desplazar manual libre: mueve el ratón y haz clic para soltar.".into()
                             };
                         }
-                        _ => {}
+                        _ => {
+                            if self.tool == Tool::Line {
+                                self.ortho_mode = !self.ortho_mode;
+                                self.status = if self.ortho_mode {
+                                    "Línea: modo Ortogonal activado (clic rueda).".into()
+                                } else {
+                                    "Línea: modo libre (clic rueda).".into()
+                                };
+                            }
+                        }
                     }
                 }
 
