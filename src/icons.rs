@@ -61,10 +61,12 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.add(egui::Shape::closed_line(pts, thin));
         }
         Tool::Move => {
-            // Enlarged, bold 4-way move arrows + parallel lines badge
-            let bold = Stroke::new(1.65_f32, col);
-            let mc = Pos2::new(c.x - r * 0.24, c.y);
-            let mr = r * 0.88;
+            // Larger, well-separated 4-way move cross (left) + bold parallel lines (right)
+            let bold = Stroke::new(1.75_f32, col);
+            let hw = rect.width() * 0.48;
+            let hh = rect.height() * 0.46;
+            let mc = Pos2::new(c.x - hw * 0.42, c.y);
+            let mr = hh * 0.92;
             painter.line_segment([Pos2::new(mc.x - mr, mc.y), Pos2::new(mc.x + mr, mc.y)], bold);
             painter.line_segment([Pos2::new(mc.x, mc.y - mr), Pos2::new(mc.x, mc.y + mr)], bold);
             let a = mr * 0.42;
@@ -75,14 +77,15 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
                 painter.line_segment([tip, p1], s);
                 painter.line_segment([tip, p2], s);
             }
-            // Bold parallel lines on the right
+            // Clearly separated, larger parallel lines on the right
+            let px = c.x + hw * 0.42;
             painter.line_segment(
-                [Pos2::new(c.x + r * 0.42, c.y + r * 0.62), Pos2::new(c.x + r * 0.80, c.y - r * 0.78)],
-                s,
+                [Pos2::new(px - 2.5, c.y + hh * 0.78), Pos2::new(px + 2.5, c.y - hh * 0.78)],
+                bold,
             );
             painter.line_segment(
-                [Pos2::new(c.x + r * 0.74, c.y + r * 0.78), Pos2::new(c.x + r * 1.12, c.y - r * 0.62)],
-                s,
+                [Pos2::new(px + 3.5, c.y + hh * 0.78), Pos2::new(px + 8.5, c.y - hh * 0.78)],
+                bold,
             );
         }
         Tool::Dimension => {
@@ -112,6 +115,18 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, s));
             painter.circle_filled(Pos2::new(c.x, c.y - r * 0.55), 1.8, col);
+        }
+        Tool::Pencil => {
+            // Crisp diagonal freehand pencil
+            let tip = Pos2::new(c.x - r * 0.82, c.y + r * 0.82);
+            let p_l = Pos2::new(c.x - r * 0.52, c.y + r * 0.15);
+            let p_r = Pos2::new(c.x - r * 0.15, c.y + r * 0.52);
+            let top_l = Pos2::new(c.x + r * 0.42, c.y - r * 0.78);
+            let top_r = Pos2::new(c.x + r * 0.78, c.y - r * 0.42);
+            let body = vec![tip, p_l, top_l, top_r, p_r];
+            painter.add(egui::Shape::closed_line(body, thin));
+            painter.line_segment([p_l, p_r], dim);
+            painter.circle_filled(tip, 1.2, col);
         }
         Tool::Rect => {
             let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.7, r * 1.3));
@@ -406,4 +421,131 @@ pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: CatalogCategory, c
             painter.line_segment([Pos2::new(c.x, c.y - h * 0.42), Pos2::new(c.x, c.y + h * 0.42)], fold);
         }
     }
+}
+
+/// Draws a crisp Sun icon (when in dark mode, click for light) or Crescent Moon icon (when in light mode, click for dark).
+pub fn draw_theme_icon(painter: &Painter, rect: Rect, light_mode: bool, col: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.44).max(4.0);
+    let s = Stroke::new(1.4_f32, col);
+    if !light_mode {
+        // Sun icon (center circle + 8 rays)
+        painter.circle_stroke(c, r * 0.46, s);
+        for k in 0..8 {
+            let a = (k as f32) * TAU / 8.0;
+            let p0 = Pos2::new(c.x + a.cos() * r * 0.68, c.y + a.sin() * r * 0.68);
+            let p1 = Pos2::new(c.x + a.cos() * r * 0.98, c.y + a.sin() * r * 0.98);
+            painter.line_segment([p0, p1], s);
+        }
+    } else {
+        // Crescent Moon icon (arc + inner arc)
+        let mut pts = Vec::with_capacity(14);
+        let steps = 10;
+        let a_start = 0.55_f32;
+        let a_end = 4.65_f32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = a_start + (a_end - a_start) * t;
+            pts.push(Pos2::new(c.x + a.cos() * r * 0.82, c.y + a.sin() * r * 0.82));
+        }
+        let inner_c = Pos2::new(c.x + r * 0.34, c.y - r * 0.20);
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            let a = a_start + 0.35 + (a_end - a_start - 0.70) * t;
+            pts.push(Pos2::new(
+                inner_c.x + a.cos() * r * 0.64,
+                inner_c.y + a.sin() * r * 0.64,
+            ));
+        }
+        painter.add(egui::Shape::closed_line(pts, s));
+    }
+}
+
+/// Draws a crisp Artboard + Rulers icon to toggle black/white drawing canvas & rulers.
+pub fn draw_canvas_theme_icon(painter: &Painter, rect: Rect, light_canvas: bool, col: Color32) {
+    let r = rect.shrink(1.0);
+    let board_fill = if light_canvas {
+        Color32::from_rgb(0x11, 0x18, 0x27)
+    } else {
+        Color32::WHITE
+    };
+    let border = Stroke::new(1.3_f32, col);
+    let ruler_line = Stroke::new(1.0_f32, Color32::from_rgb(0x02, 0x84, 0xc7));
+    painter.rect_filled(r, 2.0, board_fill);
+    painter.rect_stroke(r, 2.0, border, egui::StrokeKind::Inside);
+    // Mini top & left ruler bars inside the icon
+    let rx = r.min.x + 4.0;
+    let ry = r.min.y + 4.0;
+    painter.line_segment([Pos2::new(r.min.x + 1.0, ry), Pos2::new(r.max.x - 1.0, ry)], ruler_line);
+    painter.line_segment([Pos2::new(rx, r.min.y + 1.0), Pos2::new(rx, r.max.y - 1.0)], ruler_line);
+}
+
+/// Draws a crisp Printer icon (Imprimir).
+pub fn draw_printer_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let s = Stroke::new(1.3_f32, col);
+    // Top paper tray
+    let top = Rect::from_min_max(Pos2::new(c.x - w * 0.58, c.y - h * 0.92), Pos2::new(c.x + w * 0.58, c.y - h * 0.28));
+    painter.rect_stroke(top, 0.5, s, egui::StrokeKind::Middle);
+    // Main printer body
+    let body = Rect::from_min_max(Pos2::new(c.x - w * 0.95, c.y - h * 0.28), Pos2::new(c.x + w * 0.95, c.y + h * 0.48));
+    painter.rect_filled(body, 1.5, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 35));
+    painter.rect_stroke(body, 1.5, s, egui::StrokeKind::Middle);
+    // Bottom output sheet
+    let sheet = Rect::from_min_max(Pos2::new(c.x - w * 0.55, c.y + h * 0.15), Pos2::new(c.x + w * 0.55, c.y + h * 0.92));
+    painter.rect_filled(sheet, 0.5, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20));
+    painter.rect_stroke(sheet, 0.5, s, egui::StrokeKind::Middle);
+}
+
+/// Draws a crisp Folder icon (yellow = Open project, green = Import SVG/DXF).
+pub fn draw_folder_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.46;
+    let h = rect.height() * 0.42;
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 65);
+    let s = Stroke::new(1.35_f32, col);
+    let pts = vec![
+        Pos2::new(c.x - w, c.y - h * 0.85),
+        Pos2::new(c.x - w * 0.18, c.y - h * 0.85),
+        Pos2::new(c.x + w * 0.05, c.y - h * 0.42),
+        Pos2::new(c.x + w, c.y - h * 0.42),
+        Pos2::new(c.x + w, c.y + h * 0.88),
+        Pos2::new(c.x - w, c.y + h * 0.88),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+    painter.add(egui::Shape::closed_line(pts, s));
+}
+
+/// Draws a crisp Floppy Disk icon (yellow = Save project, green = Export SVG/DXF).
+pub fn draw_floppy_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 50);
+    let s = Stroke::new(1.35_f32, col);
+    let thin = Stroke::new(1.0_f32, col);
+    // Outer disk with chamfered top-right corner
+    let pts = vec![
+        Pos2::new(c.x - w, c.y - h),
+        Pos2::new(c.x + w * 0.62, c.y - h),
+        Pos2::new(c.x + w, c.y - h * 0.62),
+        Pos2::new(c.x + w, c.y + h),
+        Pos2::new(c.x - w, c.y + h),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+    painter.add(egui::Shape::closed_line(pts, s));
+    // Top metal shutter
+    let shutter = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.55, c.y - h),
+        Pos2::new(c.x + w * 0.35, c.y - h * 0.25),
+    );
+    painter.rect_stroke(shutter, 0.5, thin, egui::StrokeKind::Middle);
+    // Bottom label area
+    let lbl = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.62, c.y + h * 0.15),
+        Pos2::new(c.x + w * 0.62, c.y + h),
+    );
+    painter.rect_stroke(lbl, 0.5, thin, egui::StrokeKind::Middle);
 }

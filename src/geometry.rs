@@ -2316,9 +2316,52 @@ pub fn chain_parallel_dimensions(doc: &Document, a: Vec2, b: Vec2) -> (bool, Vec
     (is_horiz, dims)
 }
 
+/// Ramer-Douglas-Peucker simplification for freehand pencil strokes (tolerance `eps` in mm).
+pub fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
+    if pts.len() <= 2 || eps <= 1e-6 {
+        return pts.to_vec();
+    }
+    let first = pts[0];
+    let last = *pts.last().unwrap();
+    let mut max_d = -1.0_f64;
+    let mut max_i = 0usize;
+    for (i, &p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
+        let d = dist_point_to_segment(p, first, last);
+        if d > max_d {
+            max_d = d;
+            max_i = i;
+        }
+    }
+    if max_d > eps {
+        let mut left = rdp_simplify(&pts[..=max_i], eps);
+        let right = rdp_simplify(&pts[max_i..], eps);
+        left.pop();
+        left.extend(right);
+        left
+    } else {
+        vec![first, last]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_simplifies_collinear_freehand_points() {
+        let pts = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.1),
+            Vec2::new(20.0, -0.05),
+            Vec2::new(30.0, 0.0),
+            Vec2::new(30.0, 20.0),
+        ];
+        let out = rdp_simplify(&pts, 0.5);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], Vec2::new(0.0, 0.0));
+        assert_eq!(out[1], Vec2::new(30.0, 0.0));
+        assert_eq!(out[2], Vec2::new(30.0, 20.0));
+    }
 
     #[test]
     fn rectangle_sides_are_independent_and_chain_selectable() {

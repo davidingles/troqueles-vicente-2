@@ -33,6 +33,7 @@ pub enum Tool {
     Dimension,
     Line,
     Pen,
+    Pencil,
     Rect,
     Circle,
     Handle,
@@ -65,6 +66,7 @@ impl Tool {
             Tool::Dimension => "Acotar",
             Tool::Line => "Línea",
             Tool::Pen => "Pluma",
+            Tool::Pencil => "Lápiz",
             Tool::Rect => "Rectángulo",
             Tool::Circle => "Círculo",
             Tool::Handle => "Asa",
@@ -85,8 +87,30 @@ impl Tool {
             Tool::Zoom => "Zoom",
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
-            Tool::Area => "Área",
+            Tool::Area => "Calc. área",
         }
+    }
+
+    pub fn is_icon_only(self) -> bool {
+        matches!(
+            self,
+            Tool::Dimension
+                | Tool::Move
+                | Tool::Line
+                | Tool::Pencil
+                | Tool::Rect
+                | Tool::Circle
+                | Tool::Handle
+                | Tool::Tangent
+                | Tool::Group
+                | Tool::SmartTrim
+                | Tool::Intersect
+                | Tool::Extend
+                | Tool::Fillet
+                | Tool::Chamfer
+                | Tool::Erase
+                | Tool::Scale
+        )
     }
 
     pub fn accent(self) -> Color32 {
@@ -97,6 +121,7 @@ impl Tool {
             Tool::Dimension => Color32::from_rgb(0x22, 0xc5, 0x5e),
             Tool::Line => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Pen => Color32::from_rgb(0xc0, 0x84, 0xfc),
+            Tool::Pencil => Color32::from_rgb(0xfa, 0xcc, 0x15),
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
             Tool::Circle => Color32::from_rgb(0xfb, 0x92, 0x3c),
             Tool::Handle => Color32::from_rgb(0xf4, 0x72, 0xb6),
@@ -123,33 +148,34 @@ impl Tool {
 
     pub fn shortcut_hint(self) -> &'static str {
         match self {
-            Tool::Select => "Seleccionar — Tecla: S",
-            Tool::Move => "Mover — Tecla: G (G×2: extremo · G×3: prolongar)",
-            Tool::Stretch => "Desplazar — Teclas: Shift + M",
-            Tool::Dimension => "Acotar — Tecla: M (M×1 / M×2 / M×3 · N: mover número)",
-            Tool::Line => "Línea — Tecla: L",
-            Tool::Pen => "Pluma Bézier — Sin tecla rápida (clic en botón)",
-            Tool::Rect => "Rectángulo — Sin tecla rápida (clic en botón)",
-            Tool::Circle => "Círculo — Tecla: C",
-            Tool::Handle => "Asa — Sin tecla rápida (clic en botón)",
-            Tool::StrokeColor => "Trazo / Color — Tecla: R (convertir a hendido)",
-            Tool::Guide => "Guía — Sin tecla rápida (clic en botón)",
-            Tool::Parallel => "Contorno / Paralelo — Tecla: P",
-            Tool::Mirror => "Espejo — Sin tecla rápida (Espacio: alterna V/H)",
-            Tool::Array => "Rotar / Array — Sin tecla rápida (Rueda: ± copias)",
-            Tool::Group => "Grupo — Teclas: Ctrl + G (Ctrl + Shift + G: desagrupar)",
-            Tool::SmartTrim => "Trim (recortar tramo) — Tecla: T",
-            Tool::Intersect => "Intersección — Tecla: I",
-            Tool::Extend => "Extender / Contraer — Tecla: F",
-            Tool::Chamfer => "Chaflán — Sin tecla rápida (clic en botón)",
-            Tool::Fillet => "Radio — Sin tecla rápida (clic en botón)",
-            Tool::Scale => "Escalar — Sin tecla rápida (clic en botón)",
-            Tool::Erase => "Delete (borrar completo) — Tecla: D o B (Supr en selección)",
-            Tool::ErasePartial => "Borrado parcial — Sin tecla rápida (clic en botón)",
-            Tool::Zoom => "Zoom — Tecla: Z (Shift + Z: alejar · Q: encuadrar todo)",
-            Tool::Tangent => "Tangente — Sin tecla rápida (clic en botón)",
-            Tool::Transform => "Transformar — Sin tecla rápida (clic en botón)",
-            Tool::Area => "Área — Sin tecla rápida (clic en botón)",
+            Tool::Select => "Seleccionar (S)",
+            Tool::Move => "Mover (G)",
+            Tool::Stretch => "Desplazar (Shift+M)",
+            Tool::Dimension => "Acotar (M)",
+            Tool::Line => "Línea (L)",
+            Tool::Pen => "Pluma",
+            Tool::Pencil => "Lápiz",
+            Tool::Rect => "Rectángulo",
+            Tool::Circle => "Círculo (C)",
+            Tool::Handle => "Asa",
+            Tool::StrokeColor => "Trazo/Color (R)",
+            Tool::Guide => "Guía",
+            Tool::Parallel => "Contorno (P)",
+            Tool::Mirror => "Espejo",
+            Tool::Array => "Rotar/Array",
+            Tool::Group => "Grupo (Ctrl+G)",
+            Tool::SmartTrim => "Trim (T)",
+            Tool::Intersect => "Intersección (I)",
+            Tool::Extend => "Ext./Contraer (F)",
+            Tool::Chamfer => "Chaflán",
+            Tool::Fillet => "Radio",
+            Tool::Scale => "Escalar",
+            Tool::Erase => "Delete (D / B)",
+            Tool::ErasePartial => "Borrado parcial",
+            Tool::Zoom => "Zoom (Z)",
+            Tool::Tangent => "Tangente",
+            Tool::Transform => "Transformar",
+            Tool::Area => "Calc. área",
         }
     }
 }
@@ -249,6 +275,7 @@ pub enum Draft {
         drag: Option<PenDragTarget>,
         closed: bool,
     },
+    PencilStroke(Vec<Vec2>),
     FirstSeg { id: u64, click: Vec2 },
     ParallelSeg(u64),
     ParallelGuide(u64),
@@ -277,7 +304,7 @@ pub enum Draft {
         ortho_lock: bool,
     },
     TangentTraces(Vec<(u64, Vec2)>),
-    RulerGuideDrag { horizontal: bool },
+    RulerGuideDrag { horizontal: bool, vertical: bool },
     ParallelRepeat(ParallelRepeatState),
 }
 
@@ -398,6 +425,9 @@ pub struct CadApp {
     pub piece_name_input: String,
     pub saved_pieces: Vec<(String, PathBuf)>,
     pub artwork: Option<ArtworkOverlay>,
+    pub light_mode: bool,
+    pub light_canvas: bool,
+    pub pencil_smooth_mm: f64,
 }
 
 impl Default for CadApp {
@@ -501,20 +531,59 @@ impl Default for CadApp {
             piece_name_input: String::new(),
             saved_pieces: templates::list_pieces(),
             artwork: None,
+            light_mode: false,
+            light_canvas: false,
+            pencil_smooth_mm: 0.8,
         }
     }
 }
 
+fn apply_theme_visuals(ctx: &egui::Context, light: bool) {
+    let mut visuals = if light {
+        let mut v = egui::Visuals::light();
+        v.panel_fill = Color32::from_rgb(0xe2, 0xe5, 0xea);
+        v.window_fill = Color32::from_rgb(0xec, 0xee, 0xf2);
+        v.faint_bg_color = Color32::from_rgb(0xdc, 0xe0, 0xe6);
+        v.extreme_bg_color = Color32::from_rgb(0xf8, 0xfa, 0xfc);
+        v.widgets.noninteractive.bg_fill = Color32::from_rgb(0xe2, 0xe5, 0xea);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(0xd4, 0xd8, 0xdf);
+        v.widgets.hovered.bg_fill = Color32::from_rgb(0xc4, 0xca, 0xd4);
+        v.widgets.active.bg_fill = Color32::from_rgb(0x02, 0x84, 0xc7);
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x02, 0x84, 0xc7, 170);
+        v.override_text_color = Some(Color32::from_rgb(0x1e, 0x29, 0x3b));
+        v
+    } else {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = Color32::from_rgb(0x0f, 0x17, 0x24);
+        v.window_fill = Color32::from_rgb(0x14, 0x1b, 0x26);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(0x18, 0x22, 0x33);
+        v.widgets.hovered.bg_fill = Color32::from_rgb(0x1f, 0x2e, 0x45);
+        v.widgets.active.bg_fill = Color32::from_rgb(0x02, 0x84, 0xc7);
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x02, 0x84, 0xc7, 180);
+        v
+    };
+    visuals.window_stroke = Stroke::new(
+        1.0_f32,
+        if light {
+            Color32::from_rgb(0xb8, 0xc0, 0xcc)
+        } else {
+            Color32::from_rgb(0x28, 0x35, 0x48)
+        },
+    );
+    ctx.set_visuals(visuals);
+}
+
+fn darken_for_light(c: Color32) -> Color32 {
+    Color32::from_rgb(
+        ((c.r() as f32) * 0.62) as u8,
+        ((c.g() as f32) * 0.62) as u8,
+        ((c.b() as f32) * 0.62) as u8,
+    )
+}
+
 impl CadApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(0x0f, 0x17, 0x24);
-        visuals.window_fill = Color32::from_rgb(0x14, 0x1b, 0x26);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x18, 0x22, 0x33);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x1f, 0x2e, 0x45);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(0x02, 0x84, 0xc7);
-        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x02, 0x84, 0xc7, 180);
-        cc.egui_ctx.set_visuals(visuals);
+        apply_theme_visuals(&cc.egui_ctx, false);
 
         let mut app = Self::default();
         if let Some(rs) = &cc.wgpu_render_state {
@@ -3230,7 +3299,7 @@ impl CadApp {
                     self.status = "Haz clic dentro de una isla o figura cerrada para calcular su área.".into();
                 }
             }
-            Tool::Group | Tool::ErasePartial | Tool::Zoom => {}
+            Tool::Group | Tool::ErasePartial | Tool::Zoom | Tool::Pencil => {}
         }
     }
 
@@ -3451,6 +3520,15 @@ impl CadApp {
                 let r = Rect::from_two_pos(a, b);
                 p.rect_stroke(r, 0.0, Stroke::new(1.6, active_col), egui::StrokeKind::Middle);
                 p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), Color32::WHITE);
+            }
+            Draft::PencilStroke(pts) => {
+                if pts.len() >= 2 {
+                    let screen_pts: Vec<Pos2> = pts
+                        .iter()
+                        .map(|&pt| self.cam.world_to_screen(canvas_rect, pt))
+                        .collect();
+                    p.add(egui::Shape::line(screen_pts, Stroke::new(1.8_f32, active_col)));
+                }
             }
             Draft::CircleCenter(center) => {
                 let c = self.cam.world_to_screen(canvas_rect, *center);
@@ -4121,20 +4199,32 @@ impl CadApp {
                     );
                 }
             }
-            Draft::RulerGuideDrag { horizontal } => {
+            Draft::RulerGuideDrag { horizontal, vertical } => {
                 let pt = if self.last_snap.kind.is_some() {
                     world_cur
                 } else {
                     geometry::quantize_vec2_half_mm(self.last_world_mouse)
                 };
                 let s0 = self.cam.world_to_screen(canvas_rect, pt);
-                let (dir, label) = if *horizontal {
-                    (EguiVec2::new(1.0, 0.0), format!("Guía Y = {:.1} mm", pt.y))
+                let col = if *horizontal && *vertical {
+                    Color32::from_rgb(0x22, 0xc5, 0x5e)
                 } else {
-                    (EguiVec2::new(0.0, 1.0), format!("Guía X = {:.1} mm", pt.x))
+                    Color32::from_rgb(0x38, 0xbd, 0xf8)
                 };
-                let col = Color32::from_rgb(0x38, 0xbd, 0xf8);
-                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.5_f32, col), 7.0, 5.0);
+                if *horizontal {
+                    let hdir = EguiVec2::new(1.0, 0.0);
+                    draw_dashed_line(&p, s0 - hdir * diag, s0 + hdir * diag, Stroke::new(1.5_f32, col), 7.0, 5.0);
+                }
+                if *vertical {
+                    let vdir = EguiVec2::new(0.0, 1.0);
+                    draw_dashed_line(&p, s0 - vdir * diag, s0 + vdir * diag, Stroke::new(1.5_f32, col), 7.0, 5.0);
+                }
+                let label = match (*horizontal, *vertical) {
+                    (true, true) => format!("Guías X = {:.1} · Y = {:.1} mm", pt.x, pt.y),
+                    (true, false) => format!("Guía Y = {:.1} mm", pt.y),
+                    (false, true) => format!("Guía X = {:.1} mm", pt.x),
+                    (false, false) => String::new(),
+                };
                 p.text(
                     s0 + EguiVec2::new(12.0, -10.0),
                     Align2::LEFT_BOTTOM,
@@ -5139,15 +5229,31 @@ impl eframe::App for CadApp {
         self.handle_shortcuts(ctx);
 
         // ====================================================================
-        // TOP INTEGRATED CAD TOOLBAR (2 rows of 12 colorful tools + Undo/Redo + FPS)
+        // Theme palette (Dark Slate vs Light Gray)
+        let light = self.light_mode;
+        let bar_bg = if light { Color32::from_rgb(0xe2, 0xe5, 0xea) } else { Color32::from_rgb(0x0f, 0x17, 0x24) };
+        let bottom_bg = if light { Color32::from_rgb(0xdc, 0xe0, 0xe6) } else { Color32::from_rgb(0x12, 0x1a, 0x26) };
+        let card_bg = if light { Color32::from_rgb(0xec, 0xee, 0xf2) } else { Color32::from_rgb(0x14, 0x1d, 0x2e) };
+        let card_border = if light { Color32::from_rgb(0xc2, 0xc9, 0xd4) } else { Color32::from_rgb(0x23, 0x32, 0x4a) };
+        let panel_border = if light { Color32::from_rgb(0xb8, 0xc0, 0xcc) } else { Color32::from_rgb(0x1e, 0x29, 0x3b) };
+        let btn_bg = if light { Color32::from_rgb(0xd5, 0xda, 0xe2) } else { Color32::from_rgb(0x16, 0x20, 0x32) };
+        let btn_hover = if light { Color32::from_rgb(0xc6, 0xcd, 0xd8) } else { Color32::from_rgb(0x1e, 0x2c, 0x42) };
+        let btn_border = if light { Color32::from_rgb(0xb2, 0xba, 0xc7) } else { Color32::from_rgb(0x28, 0x35, 0x48) };
+        let text_primary = if light { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::from_rgb(0xe2, 0xe8, 0xf0) };
+        let text_muted = if light { Color32::from_rgb(0x47, 0x55, 0x69) } else { Color32::from_rgb(0x94, 0xa3, 0xb8) };
+        let brand_col = if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) };
+
+        // TOP INTEGRATED CAD TOOLBAR (2 rows of 13 colorful tools + Undo/Redo + Theme + FPS)
         // ====================================================================
         egui::TopBottomPanel::top("cad_toolbar")
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x0f, 0x17, 0x24)).inner_margin(egui::Margin::symmetric(10, 6)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(bar_bg)
+                    .stroke(Stroke::new(1.0_f32, panel_border))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("TROQUELES VICENTE 2.0").strong().size(14.0).color(Color32::from_rgb(0x38, 0xbd, 0xf8)));
-                    ui.separator();
-
                     // Undo / Redo (icon-only back/forward arrows) / Reset
                     for is_redo in [false, true] {
                         let enabled = if is_redo {
@@ -5160,22 +5266,18 @@ impl eframe::App for CadApp {
                             if enabled { egui::Sense::click() } else { egui::Sense::hover() },
                         );
                         let hovered = enabled && resp.hovered();
-                        let bg = if hovered {
-                            Color32::from_rgb(0x1e, 0x2c, 0x42)
-                        } else {
-                            Color32::from_rgb(0x16, 0x20, 0x32)
-                        };
+                        let bg = if hovered { btn_hover } else { btn_bg };
                         let border = if hovered {
-                            Stroke::new(1.0_f32, Color32::from_rgb(0x38, 0xbd, 0xf8))
+                            Stroke::new(1.0_f32, brand_col)
                         } else {
-                            Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x35, 0x48))
+                            Stroke::new(1.0_f32, btn_border)
                         };
                         let fg = if !enabled {
-                            Color32::from_rgb(0x47, 0x55, 0x69)
+                            if light { Color32::from_rgb(0x94, 0xa3, 0xb8) } else { Color32::from_rgb(0x47, 0x55, 0x69) }
                         } else if hovered {
-                            Color32::WHITE
+                            text_primary
                         } else {
-                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                            brand_col
                         };
                         let p = ui.painter();
                         p.rect_filled(rect, 5.0, bg);
@@ -5200,7 +5302,8 @@ impl eframe::App for CadApp {
                             }
                         }
                     }
-                    if ui.button(RichText::new("Reset").color(Color32::from_rgb(0x4a, 0xde, 0x80))).clicked() {
+                    let reset_col = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x4a, 0xde, 0x80) };
+                    if ui.button(RichText::new("Reset").color(reset_col)).clicked() {
                         self.doc = Document::new();
                         self.selected.clear();
                         self.draft = None;
@@ -5208,12 +5311,97 @@ impl eframe::App for CadApp {
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
                     }
-                    if ui
-                        .button(RichText::new("Imprimir").strong().color(Color32::from_rgb(0x38, 0xbd, 0xf8)))
-                        .on_hover_text("Imprimir o guardar en PDF a escala vectorial 1:1 mm (Ctrl+P)")
-                        .clicked()
+                    // Print (icon-only)
                     {
-                        self.print_document();
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { brand_col } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_printer_icon(p, rect.shrink(3.0), if hovered { text_primary } else { brand_col });
+                        if resp.on_hover_text("Imprimir (Ctrl+P)").clicked() {
+                            self.print_document();
+                        }
+                    }
+
+                    // File icons: Abrir (yellow folder), Importar (green folder), Guardar (yellow floppy), Exportar (green floppy)
+                    let yellow_ico = if light { Color32::from_rgb(0xb4, 0x7b, 0x04) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) };
+                    let green_ico = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
+
+                    // Abrir (carpeta amarilla)
+                    {
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_folder_icon(p, rect.shrink(3.0), yellow_ico);
+                        if resp.on_hover_text("Abrir").clicked() {
+                            self.action_open_project();
+                        }
+                    }
+
+                    // Importar (carpeta verde)
+                    {
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_folder_icon(p, rect.shrink(3.0), green_ico);
+                        if resp.on_hover_text("Importar SVG / DXF").clicked() {
+                            self.action_import_cad();
+                        }
+                    }
+
+                    // Guardar (disquete amarillo)
+                    {
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_floppy_icon(p, rect.shrink(3.0), yellow_ico);
+                        if resp.on_hover_text("Guardar").clicked() {
+                            self.action_save_project();
+                        }
+                    }
+
+                    // Exportar (disquete verde -> popup SVG / DXF / Imagen)
+                    {
+                        let export_popup_id = ui.make_persistent_id("top_export_popup");
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
+                        let resp = resp.on_hover_text("Exportar");
+                        if resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(export_popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            export_popup_id,
+                            &resp,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(155.0);
+                                if ui.button("Exportar SVG (1:1 mm)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.action_export_svg();
+                                }
+                                if ui.button("Exportar DXF (1:1 mm)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.action_export_dxf();
+                                }
+                                ui.separator();
+                                if ui.button("Colocar imagen (PNG/JPG)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.action_load_artwork(ctx);
+                                }
+                            },
+                        );
                     }
                     ui.separator();
 
@@ -5224,7 +5412,11 @@ impl eframe::App for CadApp {
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::splat(20.0), egui::Sense::click());
                         ui.painter().circle_filled(rect.center(), 8.0, col);
                         if active {
-                            ui.painter().circle_stroke(rect.center(), 9.5, Stroke::new(2.0, Color32::WHITE));
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                9.5,
+                                Stroke::new(2.0_f32, if light { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE }),
+                            );
                         }
                         if resp.on_hover_text(tip).clicked() {
                             self.set_active_color(rgb, true);
@@ -5243,12 +5435,12 @@ impl eframe::App for CadApp {
                             RichText::new(lbl)
                                 .size(11.5)
                                 .strong()
-                                .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                                .color(if active { Color32::WHITE } else { text_muted }),
                         )
                         .fill(if active {
                             Color32::from_rgb(0x02, 0x84, 0xc7)
                         } else {
-                            Color32::from_rgb(0x18, 0x22, 0x33)
+                            btn_bg
                         });
                         if ui.add(btn).clicked() {
                             self.view_mode = mode;
@@ -5260,9 +5452,9 @@ impl eframe::App for CadApp {
 
                     ui.separator();
                     let ortho_col = if self.ortho_mode {
-                        Color32::from_rgb(0x38, 0xbd, 0xf8)
+                        brand_col
                     } else {
-                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                        text_primary
                     };
                     ui.checkbox(
                         &mut self.ortho_mode,
@@ -5282,7 +5474,7 @@ impl eframe::App for CadApp {
                                 self.doc.total_fold_length_mm()
                             ))
                             .size(11.5)
-                            .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                            .color(text_muted),
                         );
                     });
                 });
@@ -5290,11 +5482,11 @@ impl eframe::App for CadApp {
                 ui.add_space(4.0);
                 let row1 = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
-                    Tool::Pen, Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
+                    Tool::Pen, Tool::Pencil, Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mirror,
                 ];
                 let row2 = [
-                    Tool::Array, Tool::Tangent, Tool::Area, Tool::Group, Tool::SmartTrim, Tool::Intersect,
+                    Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
                 ];
@@ -5311,10 +5503,15 @@ impl eframe::App for CadApp {
                                 for &t in row {
                                     let is_active = self.tool == t;
                                     let accent = t.accent();
-                                    let w = match t {
-                                        Tool::ErasePartial => 112.0,
-                                        Tool::Array | Tool::Transform | Tool::StrokeColor | Tool::Extend => 104.0,
-                                        _ => 92.0,
+                                    let icon_only = t.is_icon_only();
+                                    let w = if icon_only {
+                                        if t == Tool::Move { 40.0 } else { 32.0 }
+                                    } else {
+                                        match t {
+                                            Tool::ErasePartial => 112.0,
+                                            Tool::Array | Tool::Transform | Tool::StrokeColor => 104.0,
+                                            _ => 92.0,
+                                        }
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
                                         EguiVec2::new(w, 26.0),
@@ -5322,37 +5519,59 @@ impl eframe::App for CadApp {
                                     );
                                     let resp = resp.on_hover_text(t.shortcut_hint());
                                     let hovered = resp.hovered();
+                                    let disp_accent = if light { darken_for_light(accent) } else { accent };
                                     let bg = if is_active {
-                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+                                        if light {
+                                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+                                        }
                                     } else if hovered {
-                                        Color32::from_rgb(0x1e, 0x2c, 0x42)
+                                        btn_hover
                                     } else {
-                                        Color32::from_rgb(0x16, 0x20, 0x32)
+                                        btn_bg
                                     };
                                     let border = if is_active {
-                                        Stroke::new(1.5_f32, accent)
+                                        Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
                                     } else if hovered {
-                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
+                                        Stroke::new(1.0_f32, disp_accent)
                                     } else {
-                                        Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x35, 0x48))
+                                        Stroke::new(1.0_f32, btn_border)
                                     };
                                     let p = ui.painter();
                                     p.rect_filled(rect, 6.0, bg);
                                     p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
 
-                                    let icon_rect = Rect::from_center_size(
-                                        Pos2::new(rect.min.x + 14.0, rect.center().y),
-                                        EguiVec2::splat(16.0),
-                                    );
-                                    let fg = if is_active { Color32::WHITE } else { accent };
-                                    icons::draw_tool_icon(p, icon_rect, t, fg);
-                                    p.text(
-                                        Pos2::new(rect.min.x + 26.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        t.label(),
-                                        FontId::proportional(11.8),
-                                        fg,
-                                    );
+                                    let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
+                                    if icon_only {
+                                        let icon_size = if t == Tool::Move {
+                                            EguiVec2::new(30.0, 21.0)
+                                        } else {
+                                            EguiVec2::splat(20.0)
+                                        };
+                                        let icon_rect = Rect::from_center_size(rect.center(), icon_size);
+                                        icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                    } else {
+                                        let icon_rect = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 14.0, rect.center().y),
+                                            EguiVec2::splat(16.0),
+                                        );
+                                        let lbl_fg = if is_active {
+                                            Color32::WHITE
+                                        } else if light {
+                                            text_primary
+                                        } else {
+                                            accent
+                                        };
+                                        icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                        p.text(
+                                            Pos2::new(rect.min.x + 26.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            t.label(),
+                                            FontId::proportional(11.8),
+                                            lbl_fg,
+                                        );
+                                    }
 
                                     if resp.clicked() {
                                         self.set_tool(t);
@@ -5376,17 +5595,29 @@ impl eframe::App for CadApp {
                                 egui::Sense::click(),
                             );
                             let hovered = resp.hovered();
+                            let disp_accent = if light { darken_for_light(accent) } else { accent };
                             let bg = if is_open {
-                                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
+                                if light {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
+                                }
                             } else if hovered {
-                                Color32::from_rgb(0x1f, 0x2e, 0x45)
+                                btn_hover
                             } else {
-                                Color32::from_rgb(0x14, 0x1d, 0x2e)
+                                card_bg
                             };
                             let border = if is_open || hovered {
-                                Stroke::new(1.5_f32, accent)
+                                Stroke::new(1.5_f32, disp_accent)
                             } else {
-                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110))
+                                Stroke::new(
+                                    1.0_f32,
+                                    if light {
+                                        btn_border
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110)
+                                    },
+                                )
                             };
                             let p = ui.painter();
                             p.rect_filled(rect, 7.0, bg);
@@ -5396,13 +5627,13 @@ impl eframe::App for CadApp {
                                 Pos2::new(rect.center().x, rect.min.y + 21.0),
                                 EguiVec2::new(36.0, 28.0),
                             );
-                            icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { accent });
+                            icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
                             p.text(
                                 Pos2::new(rect.center().x, rect.max.y - 10.0),
                                 Align2::CENTER_CENTER,
                                 cat.label(),
                                 FontId::proportional(11.5),
-                                if is_open { Color32::WHITE } else { Color32::from_rgb(0xe2, 0xe8, 0xf0) },
+                                if is_open { Color32::WHITE } else { text_primary },
                             );
 
                             if resp
@@ -5419,20 +5650,165 @@ impl eframe::App for CadApp {
             });
 
         // ====================================================================
-        // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR (Expanded)
+        // BOTTOM HORIZONTAL TOOL OPTIONS & HIGH-CONTRAST HELP BAR + PROGRAM ICONS TRAY
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_bar")
             .min_height(62.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x12, 0x1a, 0x26))
-                    .stroke(Stroke::new(1.5_f32, Color32::from_rgb(0x28, 0x35, 0x48)))
-                    .inner_margin(egui::Margin::symmetric(16, 13)),
+                    .fill(bottom_bg)
+                    .stroke(Stroke::new(1.5_f32, btn_border))
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = EguiVec2::new(10.0, 6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(self.tool.label()).strong().size(15.5).color(self.tool.accent()));
+                // Reserved bottom-right program-icons tray (room for future app-level icons)
+                egui::SidePanel::right("cad_bottom_program_icons")
+                    .resizable(false)
+                    .exact_width(248.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(card_bg)
+                            .stroke(Stroke::new(1.0_f32, card_border))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 5)),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            // 1. Canvas / Artboard White-Black toggle icon (rightmost)
+                            {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(30.0, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let c_bg = if hovered { btn_hover } else { btn_bg };
+                                let c_col = if self.light_canvas {
+                                    brand_col
+                                } else {
+                                    text_primary
+                                };
+                                let c_border = if hovered || self.light_canvas {
+                                    Stroke::new(1.2_f32, brand_col)
+                                } else {
+                                    Stroke::new(1.0_f32, btn_border)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 5.0, c_bg);
+                                p.rect_stroke(rect, 5.0, c_border, egui::StrokeKind::Inside);
+                                icons::draw_canvas_theme_icon(p, rect.shrink(5.0), self.light_canvas, c_col);
+                                let tip = if self.light_canvas {
+                                    "Mesa de dibujo y reglas negras"
+                                } else {
+                                    "Mesa de dibujo y reglas blancas"
+                                };
+                                if resp.on_hover_text(tip).clicked() {
+                                    self.light_canvas = !self.light_canvas;
+                                    self.status = if self.light_canvas {
+                                        "Mesa de trabajo y reglas en blanco activadas.".into()
+                                    } else {
+                                        "Mesa de trabajo y reglas en negro activadas.".into()
+                                    };
+                                }
+                            }
+
+                            // 2. UI Theme Light / Dark toggle icon (Sun / Moon)
+                            {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(30.0, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let t_bg = if hovered { btn_hover } else { btn_bg };
+                                let t_col = if light {
+                                    Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                } else {
+                                    Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                };
+                                let t_border = if hovered {
+                                    Stroke::new(1.2_f32, t_col)
+                                } else {
+                                    Stroke::new(1.0_f32, btn_border)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 5.0, t_bg);
+                                p.rect_stroke(rect, 5.0, t_border, egui::StrokeKind::Inside);
+                                icons::draw_theme_icon(p, rect.shrink(4.0), light, t_col);
+                                let tip = if light {
+                                    "Cambiar barras y menús a tema oscuro (Theme Dark)"
+                                } else {
+                                    "Cambiar barras y menús a gris claro (Theme Light)"
+                                };
+                                if resp.on_hover_text(tip).clicked() {
+                                    self.light_mode = !self.light_mode;
+                                    apply_theme_visuals(ctx, self.light_mode);
+                                    self.status = if self.light_mode {
+                                        "Tema claro (Theme Light) activado.".into()
+                                    } else {
+                                        "Tema oscuro (Theme Dark) activado.".into()
+                                    };
+                                }
+                            }
+
+                            // 3. Calc. área button (moved from top toolbar)
+                            {
+                                let is_active = self.tool == Tool::Area;
+                                let accent = Tool::Area.accent();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(92.0, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let a_bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x02, 0x84, 0xc7)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    btn_bg
+                                };
+                                let a_border = if is_active {
+                                    Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                                } else if hovered {
+                                    Stroke::new(1.0_f32, disp_accent)
+                                } else {
+                                    Stroke::new(1.0_f32, btn_border)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 5.0, a_bg);
+                                p.rect_stroke(rect, 5.0, a_border, egui::StrokeKind::Inside);
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.min.x + 14.0, rect.center().y),
+                                    EguiVec2::splat(16.0),
+                                );
+                                let fg = if is_active { Color32::WHITE } else { disp_accent };
+                                icons::draw_tool_icon(p, icon_rect, Tool::Area, fg);
+                                p.text(
+                                    Pos2::new(rect.min.x + 26.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Calc. área",
+                                    FontId::proportional(11.5),
+                                    if is_active { Color32::WHITE } else { text_primary },
+                                );
+                                if resp.on_hover_text("Calc. área").clicked() {
+                                    self.set_tool(Tool::Area);
+                                }
+                            }
+                        });
+                    });
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 12, top: 3, bottom: 3 }))
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(10.0, 6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let tool_title_col = if light { darken_for_light(self.tool.accent()) } else { self.tool.accent() };
+                            ui.label(RichText::new(self.tool.label()).strong().size(15.5).color(tool_title_col));
                     ui.separator();
 
                     match self.tool {
@@ -5796,6 +6172,9 @@ impl eframe::App for CadApp {
                                 );
                             }
                         }
+                        Tool::Pencil => {
+                            wheel_f64(ui, "Suavizado (mm)", &mut self.pencil_smooth_mm, 0.2, 0.0, 10.0);
+                        }
                         _ => {}
                     }
 
@@ -5810,6 +6189,7 @@ impl eframe::App for CadApp {
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · Shift u Ortogonal: 0°/45°/90° · Escribe cifra + Enter: longitud exacta.",
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
+                        Tool::Pencil => "Lápiz (mano alzada): mantén pulsado el botón izquierdo y dibuja libremente · Suelta para convertir en trazos suaves (ajusta Suavizado mm con la rueda).",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mirror => "Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "1º clic: centro de giro (1º giro sin copia) · Rueda: ampliar copias (0 = solo rotar) · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
@@ -5820,59 +6200,35 @@ impl eframe::App for CadApp {
                         Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
                         _ => &self.status,
                     };
-                    ui.label(RichText::new(hint).size(14.0).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
-                });
+                    ui.label(RichText::new(hint).size(14.0).color(text_primary));
+                        });
+                    });
             });
 
         // ====================================================================
-        // LEFT SIDE PANEL: ARCHIVO · TROQUEL Y BASE · COTAS
+        // LEFT SIDE PANEL: ARCHIVO · TROQUEL Y BASE · DOBLAJE 3D · COTAS · PIEZAS
         // ====================================================================
         egui::SidePanel::left("cad_left_panel")
             .resizable(false)
             .exact_width(196.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x0f, 0x17, 0x24))
+                    .fill(bar_bg)
                     .inner_margin(egui::Margin::symmetric(8, 8))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x1e, 0x29, 0x3b))),
+                    .stroke(Stroke::new(1.0_f32, panel_border)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let card_frame = egui::Frame::NONE
-                        .fill(Color32::from_rgb(0x14, 0x1d, 0x2e))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x23, 0x32, 0x4a)))
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0_f32, card_border))
                         .corner_radius(8.0)
                         .inner_margin(egui::Margin::same(8));
 
-                    // --- ARCHIVO ---
-                    card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("ARCHIVO (1:1 mm)").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
-                        ui.add_space(4.0);
-                        if ui.add_sized([164.0, 25.0], egui::Button::new("Importar SVG / DXF")).clicked() {
-                            self.action_import_cad();
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. SVG")).on_hover_text("Exportar SVG 1:1 en milímetros").clicked() {
-                                self.action_export_svg();
-                            }
-                            if ui.add_sized([79.0, 23.0], egui::Button::new("Exp. DXF")).on_hover_text("Exportar DXF R12 1:1 en milímetros").clicked() {
-                                self.action_export_dxf();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.add_sized([79.0, 23.0], egui::Button::new("Guardar")).on_hover_text("Guardar proyecto .tv2.json").clicked() {
-                                self.action_save_project();
-                            }
-                            if ui.add_sized([79.0, 23.0], egui::Button::new("Abrir")).on_hover_text("Abrir proyecto .tv2.json").clicked() {
-                                self.action_open_project();
-                            }
-                        });
-                        if ui.add_sized([164.0, 23.0], egui::Button::new("Colocar imagen (PNG/JPG)")).clicked() {
-                            self.action_load_artwork(ctx);
-                        }
-                        let mut remove_art = false;
-                        if let Some(art) = &mut self.artwork {
-                            ui.add_space(2.0);
+                    // Active artwork controls (shown only when an image overlay is loaded)
+                    let mut remove_art = false;
+                    if let Some(art) = &mut self.artwork {
+                        card_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut art.visible, "Imagen");
                                 if ui.small_button("Quitar").clicked() {
@@ -5887,17 +6243,16 @@ impl eframe::App for CadApp {
                                 art.width_mm = new_w;
                                 art.height_mm *= ratio;
                             }
-                        }
-                        if remove_art {
-                            self.artwork = None;
-                        }
-                    });
-
-                    ui.add_space(8.0);
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if remove_art {
+                        self.artwork = None;
+                    }
 
                     // --- NUEVOS TROQUELES (CAJA B1 + CATÁLOGO) ---
                     card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("TROQUEL Y BASE").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.label(RichText::new("TROQUEL Y BASE").size(10.5).strong().color(text_muted));
                         ui.add_space(4.0);
                         let b1_btn = egui::Button::new(
                             RichText::new("+ NUEVA CAJA B1").strong().size(12.0).color(Color32::WHITE),
@@ -5923,19 +6278,19 @@ impl eframe::App for CadApp {
                                 self.planar.hinges.len()
                             ))
                             .size(11.5)
-                            .color(Color32::from_rgb(0xe2, 0xe8, 0xf0)),
+                            .color(text_primary),
                         );
                         ui.label(
                             RichText::new(format!("Pliego: {:.1} × {:.1} mm", w_mm, h_mm))
                                 .size(11.0)
-                                .color(Color32::from_rgb(0x7d, 0xd3, 0xfc)),
+                                .color(brand_col),
                         );
                         ui.add_space(4.0);
 
                         let base_btn_bg = if self.picking_base {
                             Color32::from_rgb(0x02, 0x84, 0xc7)
                         } else {
-                            Color32::from_rgb(0x1b, 0x28, 0x3d)
+                            btn_bg
                         };
                         let base_btn = egui::Button::new(
                             RichText::new(if self.picking_base {
@@ -5943,7 +6298,7 @@ impl eframe::App for CadApp {
                             } else {
                                 "Elegir Base / Apoyo"
                             })
-                            .color(Color32::WHITE),
+                            .color(if self.picking_base { Color32::WHITE } else { text_primary }),
                         )
                         .fill(base_btn_bg);
                         if ui.add_sized([164.0, 25.0], base_btn).clicked() {
@@ -5967,7 +6322,7 @@ impl eframe::App for CadApp {
 
                     // --- DOBLAJE 3D (above COTAS!) ---
                     card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("DOBLAJE 3D").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.label(RichText::new("DOBLAJE 3D").size(10.5).strong().color(text_muted));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).size(11.5));
@@ -5994,12 +6349,12 @@ impl eframe::App for CadApp {
                                 let btn = egui::Button::new(
                                     RichText::new(mat.label())
                                         .size(11.0)
-                                        .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                                        .color(if active { Color32::WHITE } else { text_muted }),
                                 )
                                 .fill(if active {
                                     Color32::from_rgb(0x02, 0x84, 0xc7)
                                 } else {
-                                    Color32::from_rgb(0x18, 0x22, 0x33)
+                                    btn_bg
                                 });
                                 if ui.add_sized([53.0, 22.0], btn).clicked() {
                                     self.board_material = mat;
@@ -6023,7 +6378,7 @@ impl eframe::App for CadApp {
 
                     // --- COTAS ---
                     card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("COTAS").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.label(RichText::new("COTAS").size(10.5).strong().color(text_muted));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -6036,12 +6391,12 @@ impl eframe::App for CadApp {
                                 let btn = egui::Button::new(
                                     RichText::new(label)
                                         .size(11.0)
-                                        .color(if active { Color32::WHITE } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
+                                        .color(if active { Color32::WHITE } else { text_muted }),
                                 )
                                 .fill(if active {
                                     Color32::from_rgb(0x02, 0x84, 0xc7)
                                 } else {
-                                    Color32::from_rgb(0x18, 0x22, 0x33)
+                                    btn_bg
                                 });
                                 if ui.add_sized([53.0, 24.0], btn).clicked() {
                                     self.dims_mode = mode;
@@ -6058,7 +6413,7 @@ impl eframe::App for CadApp {
 
                     // --- PIEZAS REUTILIZABLES ---
                     card_frame.show(ui, |ui| {
-                        ui.label(RichText::new("PIEZAS").size(10.5).strong().color(Color32::from_rgb(0x94, 0xa3, 0xb8)));
+                        ui.label(RichText::new("PIEZAS").size(10.5).strong().color(text_muted));
                         ui.add_space(4.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.piece_name_input)
@@ -6103,6 +6458,7 @@ impl eframe::App for CadApp {
                         &mut self.cam_3d,
                         &self.cached_mesh_3d,
                         self.fold_progress,
+                        self.light_canvas,
                     );
                 });
         }
@@ -6119,6 +6475,7 @@ impl eframe::App for CadApp {
                         &mut self.cam_3d,
                         &self.cached_mesh_3d,
                         self.fold_progress,
+                        self.light_canvas,
                     );
                     return;
                 }
@@ -6274,12 +6631,18 @@ impl eframe::App for CadApp {
                     Pos2::new(canvas_rect.min.x, canvas_rect.min.y + RULER_SIZE),
                     Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.max.y),
                 );
+                let corner_ruler_rect = Rect::from_min_max(
+                    canvas_rect.min,
+                    Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+                );
                 let draw_area_rect = Rect::from_min_max(
                     Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
                     canvas_rect.max,
                 );
                 if let Some(sp) = self.last_screen_mouse {
-                    if top_ruler_rect.contains(sp) && self.draft.is_none() {
+                    if corner_ruler_rect.contains(sp) && self.draft.is_none() {
+                        ctx.set_cursor_icon(CursorIcon::AllScroll);
+                    } else if top_ruler_rect.contains(sp) && self.draft.is_none() {
                         ctx.set_cursor_icon(CursorIcon::ResizeVertical);
                     } else if left_ruler_rect.contains(sp) && self.draft.is_none() {
                         ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -6287,20 +6650,32 @@ impl eframe::App for CadApp {
                 }
                 if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
                     if let Some(sp) = ctx.input(|i| i.pointer.interact_pos()).or(self.last_screen_mouse) {
-                        if top_ruler_rect.contains(sp) {
-                            self.draft = Some(Draft::RulerGuideDrag { horizontal: true });
+                        if corner_ruler_rect.contains(sp) {
+                            self.draft = Some(Draft::RulerGuideDrag {
+                                horizontal: true,
+                                vertical: true,
+                            });
+                            self.status = "Arrastrando doble guía (H + V) desde la esquina de reglas... suelta en el lienzo.".into();
+                        } else if top_ruler_rect.contains(sp) {
+                            self.draft = Some(Draft::RulerGuideDrag {
+                                horizontal: true,
+                                vertical: false,
+                            });
                             self.status = "Arrastrando guía horizontal desde la regla superior... suelta en el lienzo.".into();
                         } else if left_ruler_rect.contains(sp) {
-                            self.draft = Some(Draft::RulerGuideDrag { horizontal: false });
+                            self.draft = Some(Draft::RulerGuideDrag {
+                                horizontal: false,
+                                vertical: true,
+                            });
                             self.status = "Arrastrando guía vertical desde la regla izquierda... suelta en el lienzo.".into();
                         }
                     }
                 }
-                if let Some(Draft::RulerGuideDrag { horizontal }) = self.draft {
-                    ctx.set_cursor_icon(if horizontal {
-                        CursorIcon::ResizeVertical
-                    } else {
-                        CursorIcon::ResizeHorizontal
+                if let Some(Draft::RulerGuideDrag { horizontal, vertical }) = self.draft {
+                    ctx.set_cursor_icon(match (horizontal, vertical) {
+                        (true, true) => CursorIcon::AllScroll,
+                        (true, false) => CursorIcon::ResizeVertical,
+                        _ => CursorIcon::ResizeHorizontal,
                     });
                     if ctx.input(|i| i.pointer.primary_released()) {
                         self.draft = None;
@@ -6311,17 +6686,18 @@ impl eframe::App for CadApp {
                                 } else {
                                     geometry::quantize_vec2_half_mm(self.last_world_mouse)
                                 };
-                                let ori = if horizontal {
-                                    GuideOrientation::Horizontal(pt.y)
-                                } else {
-                                    GuideOrientation::Vertical(pt.x)
-                                };
                                 self.doc.push_undo();
-                                self.doc.add_guide(ori);
-                                self.status = if horizontal {
-                                    format!("Guía horizontal creada en Y = {:.1} mm.", pt.y)
-                                } else {
-                                    format!("Guía vertical creada en X = {:.1} mm.", pt.x)
+                                if horizontal {
+                                    self.doc.add_guide(GuideOrientation::Horizontal(pt.y));
+                                }
+                                if vertical {
+                                    self.doc.add_guide(GuideOrientation::Vertical(pt.x));
+                                }
+                                self.status = match (horizontal, vertical) {
+                                    (true, true) => format!("Doble guía creada en X = {:.1} mm · Y = {:.1} mm.", pt.x, pt.y),
+                                    (true, false) => format!("Guía horizontal creada en Y = {:.1} mm.", pt.y),
+                                    (false, true) => format!("Guía vertical creada en X = {:.1} mm.", pt.x),
+                                    (false, false) => "Guía cancelada.".into(),
                                 };
                             } else {
                                 self.status = "Guía cancelada.".into();
@@ -6656,6 +7032,66 @@ impl eframe::App for CadApp {
                     }
                 }
 
+                // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
+                let pencil_active = !self.picking_base && self.tool == Tool::Pencil && !is_ruler_drag;
+                if pencil_active {
+                    if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                        let start_pos = ctx
+                            .input(|i| i.pointer.interact_pos())
+                            .or(self.last_screen_mouse)
+                            .filter(|p| canvas_rect.contains(*p));
+                        if let Some(sp) = start_pos {
+                            let w = self.cam.screen_to_world(canvas_rect, sp);
+                            self.draft = Some(Draft::PencilStroke(vec![w]));
+                        }
+                    }
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        if let Some(Draft::PencilStroke(pts)) = &mut self.draft {
+                            if let Some(sp) = self.last_screen_mouse {
+                                let w = self.cam.screen_to_world(canvas_rect, sp);
+                                let min_step = 1.8 / self.cam.zoom.max(0.05);
+                                if pts.last().map_or(true, |&prev| prev.dist(w) >= min_step) {
+                                    pts.push(w);
+                                }
+                            }
+                        }
+                    }
+                    if ctx.input(|i| i.pointer.primary_released()) {
+                        if let Some(Draft::PencilStroke(raw_pts)) = self.draft.take() {
+                            if raw_pts.len() >= 2 {
+                                let close_tol = 9.0 / self.cam.zoom.max(0.05);
+                                let closed = raw_pts.len() >= 8
+                                    && raw_pts[0].dist(*raw_pts.last().unwrap()) <= close_tol;
+                                let mut simp = geometry::rdp_simplify(&raw_pts, self.pencil_smooth_mm);
+                                if closed && simp.len() >= 3 {
+                                    let first = simp[0];
+                                    if let Some(last) = simp.last_mut() {
+                                        *last = first;
+                                    }
+                                }
+                                let col = self.current_stroke_color();
+                                self.doc.push_undo();
+                                let mut added = 0usize;
+                                for w in simp.windows(2) {
+                                    if w[0].dist(w[1]) >= 0.15 {
+                                        if self.doc.add_segment(w[0], w[1], self.active_kind, col, None).is_some() {
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                if added == 0 {
+                                    self.doc.undo();
+                                } else {
+                                    self.status = format!(
+                                        "Lápiz: trazo libre creado ({added} segmentos{}).",
+                                        if closed { ", cerrado" } else { "" }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Instant Primary Click:
                 // - Non-marquee tools (Line, Rect, Circle, Parallel, Mirror, Array, etc.) fire on mouse-down
                 //   so tiny 2px mouse movements NEVER swallow a click!
@@ -6663,8 +7099,9 @@ impl eframe::App for CadApp {
                 let primary_pressed = response.hovered()
                     && !is_ruler_drag
                     && !transform_handle_active
+                    && !pencil_active
                     && ctx.input(|i| i.pointer.primary_pressed());
-                let fire_primary = if is_ruler_drag || transform_handle_active {
+                let fire_primary = if is_ruler_drag || transform_handle_active || pencil_active {
                     false
                 } else if marquee_tool {
                     response.clicked_by(egui::PointerButton::Primary) || tiny_drag_as_click
@@ -6708,6 +7145,7 @@ impl eframe::App for CadApp {
                     &self.selected,
                     self.show_grid,
                     self.dim_scale,
+                    self.light_canvas,
                 );
                 if let Some(art) = &self.artwork {
                     renderer_2d::draw_artwork_overlay(&painter, canvas_rect, &self.cam, art);
@@ -6747,7 +7185,14 @@ impl eframe::App for CadApp {
                 } else {
                     self.last_screen_mouse
                 };
-                renderer_2d::draw_rulers(&painter, canvas_rect, &self.cam, ruler_cur, &mut self.ruler_cache);
+                renderer_2d::draw_rulers(
+                    &painter,
+                    canvas_rect,
+                    &self.cam,
+                    ruler_cur,
+                    &mut self.ruler_cache,
+                    self.light_canvas,
+                );
             });
 
         self.show_fase4_modals(ctx);

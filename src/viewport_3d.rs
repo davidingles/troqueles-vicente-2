@@ -133,12 +133,21 @@ pub fn show_3d_viewport(
     cam: &mut Camera3D,
     mesh_3d: &FoldedMesh3D,
     fold_progress: f64,
+    light_canvas: bool,
 ) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
-    // Pure deep black studio background matching 2D canvas
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x05, 0x06, 0x08));
+    // Studio background matching 2D canvas (black or white)
+    painter.rect_filled(
+        rect,
+        0.0,
+        if light_canvas {
+            Color32::from_rgb(0xf8, 0xfa, 0xfc)
+        } else {
+            Color32::from_rgb(0x05, 0x06, 0x08)
+        },
+    );
 
     if !cam.auto_fitted && !mesh_3d.tris.is_empty() {
         cam.fit(mesh_3d);

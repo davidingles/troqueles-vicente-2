@@ -110,6 +110,7 @@ pub const RULER_SIZE: f32 = 22.0;
 pub struct RulerCache {
     rect_key: [u32; 4],
     cam_key: [u64; 3],
+    light_key: bool,
     top_ticks: Vec<([Pos2; 2], Stroke)>,
     top_labels: Vec<(Pos2, Arc<Galley>)>,
     left_ticks: Vec<([Pos2; 2], Stroke)>,
@@ -118,7 +119,7 @@ pub struct RulerCache {
 }
 
 impl RulerCache {
-    fn key_matches(&self, canvas_rect: Rect, cam: &Camera2D) -> bool {
+    fn key_matches(&self, canvas_rect: Rect, cam: &Camera2D, light_canvas: bool) -> bool {
         let rk = [
             canvas_rect.min.x.to_bits(),
             canvas_rect.min.y.to_bits(),
@@ -130,10 +131,13 @@ impl RulerCache {
             cam.center.y.to_bits(),
             cam.zoom.to_bits(),
         ];
-        self.rect_key == rk && self.cam_key == ck && self.corner_label.is_some()
+        self.rect_key == rk
+            && self.cam_key == ck
+            && self.light_key == light_canvas
+            && self.corner_label.is_some()
     }
 
-    fn rebuild(&mut self, painter: &Painter, canvas_rect: Rect, cam: &Camera2D) {
+    fn rebuild(&mut self, painter: &Painter, canvas_rect: Rect, cam: &Camera2D, light_canvas: bool) {
         let r = RULER_SIZE;
         let min_x = canvas_rect.min.x;
         let min_y = canvas_rect.min.y;
@@ -151,15 +155,29 @@ impl RulerCache {
             cam.center.y.to_bits(),
             cam.zoom.to_bits(),
         ];
+        self.light_key = light_canvas;
         self.top_ticks.clear();
         self.top_labels.clear();
         self.left_ticks.clear();
         self.left_labels.clear();
 
-        let minor_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 110));
-        let mid_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 185));
-        let major_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 225));
-        let text_col = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+        let (minor_s, mid_s, major_s, text_col, corner_text_col) = if light_canvas {
+            (
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 110)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(71, 85, 105, 175)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(30, 41, 59, 220)),
+                Color32::from_rgb(0x1e, 0x29, 0x3b),
+                Color32::from_rgb(0x47, 0x55, 0x69),
+            )
+        } else {
+            (
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 110)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 185)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 225)),
+                Color32::from_rgb(0xcb, 0xd5, 0xe1),
+                Color32::from_rgb(0x94, 0xa3, 0xb8),
+            )
+        };
 
         let nice = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0];
         let mut major = *nice.last().unwrap();
@@ -234,13 +252,11 @@ impl RulerCache {
             }
         }
 
-        if self.corner_label.is_none() {
-            self.corner_label = Some(painter.layout_no_wrap(
-                "mm".to_string(),
-                FontId::proportional(8.5),
-                Color32::from_rgb(0x94, 0xa3, 0xb8),
-            ));
-        }
+        self.corner_label = Some(painter.layout_no_wrap(
+            "mm".to_string(),
+            FontId::proportional(8.5),
+            corner_text_col,
+        ));
     }
 }
 
@@ -384,9 +400,15 @@ pub fn draw_cad_scene(
     selected_ids: &HashSet<u64>,
     show_grid: bool,
     dim_scale: f32,
+    light_canvas: bool,
 ) {
-    // 1. Pure deep black CAD background
-    painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(0x05, 0x06, 0x08));
+    // 1. CAD background: pure deep black OR crisp white paper artboard
+    let bg_col = if light_canvas {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x05, 0x06, 0x08)
+    };
+    painter.rect_filled(canvas_rect, 0.0, bg_col);
 
     let draw_rect = Rect::from_min_max(
         Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
@@ -413,8 +435,17 @@ pub fn draw_cad_scene(
         }
         let major = minor * 5.0;
 
-        let minor_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 8));
-        let major_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 18));
+        let (minor_stroke, major_stroke) = if light_canvas {
+            (
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 14)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 30)),
+            )
+        } else {
+            (
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 8)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 180, 205, 18)),
+            )
+        };
 
         let sx_start = (min_wx / minor).floor() as i64;
         let sx_end = (max_wx / minor).ceil() as i64;
@@ -570,7 +601,11 @@ pub fn draw_cad_scene(
         let a = cam.world_to_screen(canvas_rect, seg.p1);
         let b = cam.world_to_screen(canvas_rect, seg.p2);
         let rgb = seg.effective_rgb();
-        let base_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let base_col = if light_canvas && rgb[0] > 235 && rgb[1] > 235 && rgb[2] > 235 {
+            Color32::from_rgb(0x11, 0x18, 0x27)
+        } else {
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        };
 
         if selected_ids.contains(&seg.id) {
             // Fast 2-pass GPU halo glow (no CPU blur!)
@@ -650,6 +685,7 @@ pub fn draw_rulers(
     cam: &Camera2D,
     cursor_screen: Option<Pos2>,
     cache: &mut RulerCache,
+    light_canvas: bool,
 ) {
     let r = RULER_SIZE;
     let min_x = canvas_rect.min.x;
@@ -660,14 +696,29 @@ pub fn draw_rulers(
         return;
     }
 
-    if !cache.key_matches(canvas_rect, cam) {
-        cache.rebuild(painter, canvas_rect, cam);
+    if !cache.key_matches(canvas_rect, cam, light_canvas) {
+        cache.rebuild(painter, canvas_rect, cam, light_canvas);
     }
 
-    let bg = Color32::from_rgb(0x1a, 0x20, 0x29);
-    let corner_bg = Color32::from_rgb(0x14, 0x19, 0x20);
-    let border = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 150));
-    let text_col = Color32::from_rgb(0xcb, 0xd5, 0xe1);
+    let (bg, corner_bg, border, text_col, corner_text_col, needle_col) = if light_canvas {
+        (
+            Color32::from_rgb(0xf8, 0xfa, 0xfc),
+            Color32::from_rgb(0xe8, 0xed, 0xf3),
+            Stroke::new(1.0_f32, Color32::from_rgb(0xcb, 0xd5, 0xe1)),
+            Color32::from_rgb(0x1e, 0x29, 0x3b),
+            Color32::from_rgb(0x47, 0x55, 0x69),
+            Color32::from_rgb(0x02, 0x84, 0xc7),
+        )
+    } else {
+        (
+            Color32::from_rgb(0x1a, 0x20, 0x29),
+            Color32::from_rgb(0x14, 0x19, 0x20),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 116, 139, 150)),
+            Color32::from_rgb(0xcb, 0xd5, 0xe1),
+            Color32::from_rgb(0x94, 0xa3, 0xb8),
+            Color32::from_rgb(0x38, 0xbd, 0xf8),
+        )
+    };
 
     // 1. Top Ruler
     let top_rect = Rect::from_min_max(Pos2::new(min_x + r, min_y), Pos2::new(max_x, min_y + r));
@@ -699,9 +750,9 @@ pub fn draw_rulers(
         border,
     );
 
-    // 3. Live cyan cursor indicator needles (only 2 lines per frame!)
+    // 3. Live cursor indicator needles (only 2 lines per frame!)
     if let Some(cur) = cursor_screen {
-        let needle = Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+        let needle = Stroke::new(1.5_f32, needle_col);
         if cur.x >= min_x + r && cur.x <= max_x {
             let sx = cur.x.round() + 0.5;
             pt_top.line_segment([Pos2::new(sx, min_y), Pos2::new(sx, min_y + r)], needle);
@@ -712,20 +763,18 @@ pub fn draw_rulers(
         }
     }
 
-    // 4. Corner box ("mm")
+    // 4. Corner box ("mm") with prominent green square border (Illustrator dual-guide pull handle)
     let corner_rect = Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(min_x + r, min_y + r));
     painter.rect_filled(corner_rect, 0.0, corner_bg);
-    painter.line_segment(
-        [Pos2::new(min_x + r - 0.5, min_y), Pos2::new(min_x + r - 0.5, min_y + r - 0.5)],
-        border,
-    );
-    painter.line_segment(
-        [Pos2::new(min_x, min_y + r - 0.5), Pos2::new(min_x + r - 0.5, min_y + r - 0.5)],
-        border,
+    painter.rect_stroke(
+        corner_rect,
+        0.0,
+        Stroke::new(1.8_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)),
+        egui::StrokeKind::Inside,
     );
     if let Some(galley) = &cache.corner_label {
         let pos = corner_rect.center() - galley.size() * 0.5;
-        painter.galley(pos, Arc::clone(galley), Color32::from_rgb(0x94, 0xa3, 0xb8));
+        painter.galley(pos, Arc::clone(galley), corner_text_col);
     }
 }
 
