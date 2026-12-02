@@ -110,6 +110,7 @@ impl Tool {
                 | Tool::Chamfer
                 | Tool::Erase
                 | Tool::Scale
+                | Tool::Zoom
         )
     }
 
@@ -155,8 +156,8 @@ impl Tool {
             Tool::Line => "Línea (L)",
             Tool::Pen => "Pluma",
             Tool::Pencil => "Lápiz",
-            Tool::Rect => "Rectángulo",
-            Tool::Circle => "Círculo (C)",
+            Tool::Rect => "Rectángulo (C×2)",
+            Tool::Circle => "Círculo (C) / Rectángulo (C×2)",
             Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo/Color (R)",
             Tool::Guide => "Guía",
@@ -332,6 +333,8 @@ pub struct CadApp {
     pub ortho_mode: bool,
     pub stretch_xy_input: String,
     pub stretch_focus_input: bool,
+    pub xy_dim_input: String,
+    pub xy_dim_focus: bool,
     pub last_f_seg: Option<u64>,
     pub status: String,
 
@@ -447,6 +450,8 @@ impl Default for CadApp {
             ortho_mode: false,
             stretch_xy_input: String::new(),
             stretch_focus_input: false,
+            xy_dim_input: String::new(),
+            xy_dim_focus: false,
             last_f_seg: None,
             status: "Troqueles Vicente 2.0 (Rust + wgpu nativo) listo para dibujar.".into(),
             corner_val_mm: 5.0,
@@ -602,6 +607,8 @@ impl CadApp {
         self.typed_buf.clear();
         self.stretch_xy_input.clear();
         self.stretch_focus_input = false;
+        self.xy_dim_input.clear();
+        self.xy_dim_focus = false;
         self.move_use_dist = false;
         self.move_repeat_armed = false;
         self.transform_drag = None;
@@ -1476,6 +1483,8 @@ impl CadApp {
             self.typed_buf.clear();
             self.stretch_xy_input.clear();
             self.stretch_focus_input = false;
+            self.xy_dim_input.clear();
+            self.xy_dim_focus = false;
             self.move_use_dist = false;
             self.move_repeat_armed = false;
             self.transform_drag = None;
@@ -1610,6 +1619,15 @@ impl CadApp {
             for ev in events {
                 if let egui::Event::Text(txt) = ev {
                     if txt.len() == 1 && txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-') {
+                        if matches!(
+                            self.draft,
+                            Some(Draft::RectStart(_) | Draft::HandleStart(_) | Draft::LineStart(_))
+                        ) {
+                            let ch = if txt == "," { "." } else { txt.as_str() };
+                            self.xy_dim_input.push_str(ch);
+                            self.xy_dim_focus = true;
+                            continue;
+                        }
                         let ch = if txt == "," { "." } else { txt.as_str() };
                         self.typed_buf.push_str(ch);
                         if let Ok(val) = self.typed_buf.parse::<f64>() {
@@ -1794,10 +1812,15 @@ impl CadApp {
             }
             return;
         }
-        // C: Herramienta Círculo (clic centro, estirar y teclear radio directamente)
+        // C: 1ª pulsación = Círculo, 2ª pulsación (C×2) = Rectángulo (alterna)
         if ctx.input(|i| i.key_pressed(Key::C)) {
-            self.set_tool(Tool::Circle);
-            self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic).".into();
+            if self.tool == Tool::Circle {
+                self.set_tool(Tool::Rect);
+                self.status = "Rectángulo (C×2): 1º clic en una esquina; después escribe X Y (ej: 120 80) + Enter o haz 2º clic.".into();
+            } else {
+                self.set_tool(Tool::Circle);
+                self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic). Pulsa C otra vez para Rectángulo.".into();
+            }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::G)) {
@@ -1916,6 +1939,9 @@ impl CadApp {
 
     fn confirm_active_draft_with_enter(&mut self) {
         match self.draft.clone() {
+            Some(Draft::RectStart(_) | Draft::HandleStart(_)) => {
+                self.apply_xy_dim_from_input();
+            }
             Some(Draft::ArrayCenter { center, ids }) => {
                 let deg = if self.array_use_angle {
                     self.array_angle_deg
@@ -2397,15 +2423,19 @@ impl CadApp {
                     self.doc.push_undo();
                     if self.doc.add_segment(start, end, self.active_kind, self.current_stroke_color(), None).is_some() {
                         self.draft = Some(Draft::LineStart(end));
+                        self.xy_dim_input.clear();
+                        self.xy_dim_focus = true;
                         self.status = if snapped_tangent {
                             format!("Línea tangente {:.1} mm creada. Siguiente clic o Esc para terminar.", start.dist(end))
                         } else {
-                            format!("Línea {:.1} mm. Siguiente clic o Esc para terminar.", start.dist(end))
+                            format!("Línea {:.1} mm. Siguiente clic, escribe X Y + Enter o Esc para terminar.", start.dist(end))
                         };
                     }
                 } else {
                     self.draft = Some(Draft::LineStart(world_snap));
-                    self.status = "Inicio de línea fijado. Haz clic en el extremo final (Shift u Ortogonal: 0°/45°/90°).".into();
+                    self.xy_dim_input.clear();
+                    self.xy_dim_focus = true;
+                    self.status = "Inicio de línea fijado. Escribe X Y (o longitud) + Enter, o haz 2º clic.".into();
                 }
             }
             Tool::Rect => {
@@ -2424,6 +2454,8 @@ impl CadApp {
                     match geometry::add_rectangle(&mut self.doc, start, end, self.active_kind, col) {
                         Ok(_) => {
                             self.draft = None;
+                            self.xy_dim_input.clear();
+                            self.xy_dim_focus = false;
                             self.status = format!(
                                 "Rectángulo {:.1} × {:.1} mm creado.",
                                 (end.x - start.x).abs(),
@@ -2437,7 +2469,9 @@ impl CadApp {
                     }
                 } else {
                     self.draft = Some(Draft::RectStart(world_snap));
-                    self.status = "Primera esquina del rectángulo fijada. Clic en la esquina opuesta (Shift: cuadrado).".into();
+                    self.xy_dim_input.clear();
+                    self.xy_dim_focus = true;
+                    self.status = "1ª esquina fijada. Escribe dimensiones X Y (ej: 120 80) + Enter o haz 2º clic.".into();
                 }
             }
             Tool::Circle => {
@@ -2485,6 +2519,8 @@ impl CadApp {
                     match geometry::add_handle(&mut self.doc, start, world_snap, None, self.active_kind, col) {
                         Ok(_) => {
                             self.draft = None;
+                            self.xy_dim_input.clear();
+                            self.xy_dim_focus = false;
                             self.status = "Asa creada.".into();
                         }
                         Err(e) => {
@@ -2494,7 +2530,9 @@ impl CadApp {
                     }
                 } else {
                     self.draft = Some(Draft::HandleStart(world_snap));
-                    self.status = "Primera esquina del asa fijada. Clic en la esquina opuesta.".into();
+                    self.xy_dim_input.clear();
+                    self.xy_dim_focus = true;
+                    self.status = "1ª esquina del asa fijada. Escribe dimensiones X Y (ej: 90 25) + Enter o haz 2º clic.".into();
                 }
             }
             Tool::Dimension => match self.dim_mode {
@@ -3470,12 +3508,25 @@ impl CadApp {
                     }
                 }
                 if tangent_hit.is_none() {
-                    if self.ortho_mode || shift {
+                    if self.tool == Tool::Line {
+                        if let Some((dx, dy)) = geometry::parse_xy_pair(&self.xy_dim_input) {
+                            end = Vec2::new(a_w.x + dx, a_w.y + dy);
+                        } else {
+                            if self.ortho_mode || shift {
+                                end = geometry::snap_ortho_45(a_w, end);
+                            }
+                            if let Ok(val) = self.xy_dim_input.trim().replace(',', ".").parse::<f64>() {
+                                if val.is_finite() && val > 0.0 {
+                                    let dir = end.sub(a_w).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                                    end = a_w.add(dir.scale(val));
+                                }
+                            } else if self.line_use_len {
+                                let dir = end.sub(a_w).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                                end = a_w.add(dir.scale(self.line_len_mm));
+                            }
+                        }
+                    } else if self.ortho_mode || shift {
                         end = geometry::snap_ortho_45(a_w, end);
-                    }
-                    if self.line_use_len && self.tool == Tool::Line {
-                        let dir = end.sub(a_w).normalized().unwrap_or(Vec2::new(1.0, 0.0));
-                        end = a_w.add(dir.scale(self.line_len_mm));
                     }
                 }
                 let a = self.cam.world_to_screen(canvas_rect, a_w);
@@ -3506,8 +3557,12 @@ impl CadApp {
                 );
             }
             Draft::RectStart(start) | Draft::HandleStart(start) => {
-                let mut end = world_cur;
-                if shift && matches!(draft, Draft::RectStart(_)) {
+                let mut end = if let Some((x, y)) = geometry::parse_xy_pair(&self.xy_dim_input) {
+                    self.compute_xy_rect_end(*start, x, y)
+                } else {
+                    world_cur
+                };
+                if shift && matches!(draft, Draft::RectStart(_)) && geometry::parse_xy_pair(&self.xy_dim_input).is_none() {
                     let d = end.sub(*start);
                     let side = d.x.abs().max(d.y.abs());
                     end = Vec2::new(
@@ -3519,7 +3574,8 @@ impl CadApp {
                 let b = self.cam.world_to_screen(canvas_rect, end);
                 let r = Rect::from_two_pos(a, b);
                 p.rect_stroke(r, 0.0, Stroke::new(1.6, active_col), egui::StrokeKind::Middle);
-                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), Color32::WHITE);
+                let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
+                p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), label_col);
             }
             Draft::PencilStroke(pts) => {
                 if pts.len() >= 2 {
@@ -4520,6 +4576,120 @@ impl CadApp {
         self.status = format!("Desplazar aplicado sobre {moved} trazo(s): ΔX {dx:+.1} mm, ΔY {dy:+.1} mm.");
     }
 
+    fn compute_xy_rect_end(&self, start: Vec2, x: f64, y: f64) -> Vec2 {
+        let dx = if x < 0.0 {
+            x
+        } else if self.last_world_mouse.x < start.x - 1.0 {
+            -x
+        } else {
+            x
+        };
+        let dy = if y < 0.0 {
+            y
+        } else if self.last_world_mouse.y < start.y - 1.0 {
+            -y
+        } else {
+            y
+        };
+        Vec2::new(start.x + dx, start.y + dy)
+    }
+
+    fn apply_xy_dim_from_input(&mut self) {
+        match self.draft.clone() {
+            Some(Draft::RectStart(start)) => {
+                let Some((raw_x, raw_y)) = geometry::parse_xy_pair(&self.xy_dim_input) else {
+                    self.status = "Introduce dimensiones X Y separadas por un espacio (ej: 120 80).".into();
+                    return;
+                };
+                if raw_x.abs() < 0.1 || raw_y.abs() < 0.1 {
+                    self.status = "Las dimensiones X e Y deben ser distintas de 0 (ej: 120 80).".into();
+                    return;
+                }
+                let end = self.compute_xy_rect_end(start, raw_x, raw_y);
+                let col = self.current_stroke_color();
+                self.doc.push_undo();
+                match geometry::add_rectangle(&mut self.doc, start, end, self.active_kind, col) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.xy_dim_input.clear();
+                        self.xy_dim_focus = false;
+                        self.status = format!(
+                            "Rectángulo {:.1} × {:.1} mm creado.",
+                            (end.x - start.x).abs(),
+                            (end.y - start.y).abs()
+                        );
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Some(Draft::HandleStart(start)) => {
+                let Some((raw_x, raw_y)) = geometry::parse_xy_pair(&self.xy_dim_input) else {
+                    self.status = "Introduce dimensiones X Y separadas por un espacio (ej: 90 25).".into();
+                    return;
+                };
+                if raw_x.abs() < 0.1 || raw_y.abs() < 0.1 {
+                    self.status = "Las dimensiones X e Y deben ser distintas de 0 (ej: 90 25).".into();
+                    return;
+                }
+                let end = self.compute_xy_rect_end(start, raw_x, raw_y);
+                let col = self.current_stroke_color();
+                self.doc.push_undo();
+                match geometry::add_handle(&mut self.doc, start, end, None, self.active_kind, col) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.xy_dim_input.clear();
+                        self.xy_dim_focus = false;
+                        self.status = format!(
+                            "Asa {:.1} × {:.1} mm creada.",
+                            (end.x - start.x).abs(),
+                            (end.y - start.y).abs()
+                        );
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Some(Draft::LineStart(start)) => {
+                let end = if let Some((dx, dy)) = geometry::parse_xy_pair(&self.xy_dim_input) {
+                    if dx.abs() < 0.05 && dy.abs() < 0.05 {
+                        self.status = "Introduce desplazamiento X Y distinto de 0 (ej: 100 0).".into();
+                        return;
+                    }
+                    Vec2::new(start.x + dx, start.y + dy)
+                } else if let Ok(val) = self.xy_dim_input.trim().replace(',', ".").parse::<f64>() {
+                    if !val.is_finite() || val <= 0.0 {
+                        self.status = "Introduce X Y (ej: 100 50) o una longitud positiva (ej: 100).".into();
+                        return;
+                    }
+                    let mut target = self.last_world_mouse;
+                    if self.ortho_mode {
+                        target = geometry::snap_ortho_45(start, target);
+                    }
+                    let dir = target.sub(start).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                    start.add(dir.scale(geometry::quantize_positive_half_mm(val)))
+                } else {
+                    self.status = "Introduce X Y separados por espacio (ej: 100 50) o longitud (ej: 100).".into();
+                    return;
+                };
+                self.doc.push_undo();
+                if self.doc.add_segment(start, end, self.active_kind, self.current_stroke_color(), None).is_some() {
+                    self.draft = Some(Draft::LineStart(end));
+                    self.xy_dim_input.clear();
+                    self.xy_dim_focus = true;
+                    self.status = format!("Línea {:.1} mm creada. Siguiente clic, X Y + Enter o Esc.", start.dist(end));
+                } else {
+                    self.doc.undo();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn rotate_dieline_90(&mut self) {
         if self.doc.segments.is_empty() {
             return;
@@ -5470,7 +5640,7 @@ impl eframe::App for CadApp {
                 ui.add_space(4.0);
                 let row1 = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
-                    Tool::Pen, Tool::Pencil, Tool::Rect, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
+                    Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mirror,
                 ];
                 let row2 = [
@@ -5489,7 +5659,7 @@ impl eframe::App for CadApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
                                 for &t in row {
-                                    let is_active = self.tool == t;
+                                    let is_active = self.tool == t || (t == Tool::Circle && self.tool == Tool::Rect);
                                     let accent = t.accent();
                                     let icon_only = t.is_icon_only();
                                     let w = if icon_only {
@@ -5562,7 +5732,15 @@ impl eframe::App for CadApp {
                                     }
 
                                     if resp.clicked() {
-                                        self.set_tool(t);
+                                        if t == Tool::Circle {
+                                            if self.tool == Tool::Circle {
+                                                self.set_tool(Tool::Rect);
+                                            } else {
+                                                self.set_tool(Tool::Circle);
+                                            }
+                                        } else {
+                                            self.set_tool(t);
+                                        }
                                     }
                                 }
                             });
@@ -5981,12 +6159,127 @@ impl eframe::App for CadApp {
                             opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
                             opt_check_btn(ui, &mut self.ortho_mode, "Ortogonal", Color32::from_rgb(0x0e, 0xa5, 0xe9));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
+                            if matches!(self.draft, Some(Draft::LineStart(_))) {
+                                ui.label(
+                                    RichText::new("X Y (mm):")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.xy_dim_input)
+                                        .desired_width(130.0)
+                                        .font(FontId::proportional(14.0))
+                                        .hint_text("ej: 100 50"),
+                                );
+                                if self.xy_dim_focus {
+                                    te.request_focus();
+                                    self.xy_dim_focus = false;
+                                }
+                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                    self.apply_xy_dim_from_input();
+                                }
+                                if esc_pressed {
+                                    self.draft = None;
+                                    self.xy_dim_input.clear();
+                                    self.xy_dim_focus = false;
+                                    self.status = "Línea cancelada.".into();
+                                }
+                            }
                         }
                         Tool::Circle => {
+                            if opt_mode_btn(ui, "Círculo (C×1)", true, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Rectángulo (C×2)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                self.set_tool(Tool::Rect);
+                            }
                             if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.5, 5000.0) {
                                 self.circle_use_radius = true;
                             }
                             opt_check_btn(ui, &mut self.circle_use_radius, "Fijar radio", Color32::from_rgb(0xea, 0x58, 0x0c));
+                        }
+                        Tool::Rect => {
+                            if opt_mode_btn(ui, "Círculo (C×1)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Rectángulo (C×2)", true, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                self.set_tool(Tool::Rect);
+                            }
+                            if matches!(self.draft, Some(Draft::RectStart(_))) {
+                                ui.label(
+                                    RichText::new("Dimensiones X Y (mm):")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(if light { Color32::from_rgb(0x04, 0x78, 0x57) } else { Color32::from_rgb(0x6e, 0xe7, 0xb7) }),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.xy_dim_input)
+                                        .desired_width(150.0)
+                                        .font(FontId::proportional(14.5))
+                                        .hint_text("ej: 120 80"),
+                                );
+                                if self.xy_dim_focus {
+                                    te.request_focus();
+                                    self.xy_dim_focus = false;
+                                }
+                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                    self.apply_xy_dim_from_input();
+                                }
+                                if esc_pressed || opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
+                                    self.draft = None;
+                                    self.xy_dim_input.clear();
+                                    self.xy_dim_focus = false;
+                                    self.status = "Rectángulo cancelado.".into();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("1º clic en una esquina · luego escribe X Y (ej: 120 80) + Enter o haz 2º clic")
+                                        .size(13.5)
+                                        .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0x6e, 0xe7, 0xb7) }),
+                                );
+                            }
+                        }
+                        Tool::Handle => {
+                            if matches!(self.draft, Some(Draft::HandleStart(_))) {
+                                ui.label(
+                                    RichText::new("Dimensiones X Y (mm):")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(if light { Color32::from_rgb(0xbe, 0x18, 0x5d) } else { Color32::from_rgb(0xf9, 0xa8, 0xd4) }),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.xy_dim_input)
+                                        .desired_width(150.0)
+                                        .font(FontId::proportional(14.5))
+                                        .hint_text("ej: 90 25"),
+                                );
+                                if self.xy_dim_focus {
+                                    te.request_focus();
+                                    self.xy_dim_focus = false;
+                                }
+                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0xdb, 0x27, 0x77)) {
+                                    self.apply_xy_dim_from_input();
+                                }
+                                if esc_pressed || opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
+                                    self.draft = None;
+                                    self.xy_dim_input.clear();
+                                    self.xy_dim_focus = false;
+                                    self.status = "Asa cancelada.".into();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("1º clic en una esquina · luego escribe X Y (ej: 90 25) + Enter o haz 2º clic")
+                                        .size(13.5)
+                                        .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xf9, 0xa8, 0xd4) }),
+                                );
+                            }
                         }
                         Tool::Parallel => {
                             if wheel_f64(ui, "Distancia (mm)", &mut self.parallel_dist_mm, 1.0, 0.5, 5000.0) {

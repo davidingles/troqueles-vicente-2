@@ -133,7 +133,15 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.rect_stroke(rr, 0.0, s, egui::StrokeKind::Middle);
         }
         Tool::Circle => {
-            painter.circle_stroke(c, r * 0.82, s);
+            // Combined Circle + Square icon (C = Circle, C×2 = Rectangle)
+            let cr = r * 0.56;
+            let cc = Pos2::new(c.x - r * 0.24, c.y - r * 0.16);
+            painter.circle_stroke(cc, cr, s);
+            let sq = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.08, c.y - r * 0.05),
+                Pos2::new(c.x + r * 0.88, c.y + r * 0.85),
+            );
+            painter.rect_stroke(sq, 0.0, s, egui::StrokeKind::Middle);
         }
         Tool::Handle => {
             // Die-cut pill slot (Asa)
@@ -246,9 +254,33 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.rect_stroke(small, 0.0, s, egui::StrokeKind::Middle);
         }
         Tool::Erase => {
-            // Bold X
-            painter.line_segment([Pos2::new(c.x - r * 0.7, c.y - r * 0.7), Pos2::new(c.x + r * 0.7, c.y + r * 0.7)], s);
-            painter.line_segment([Pos2::new(c.x + r * 0.7, c.y - r * 0.7), Pos2::new(c.x - r * 0.7, c.y + r * 0.7)], s);
+            // Crisp diagonal rubber eraser (goma de borrar) + erase baseline
+            let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
+            let body = vec![
+                Pos2::new(c.x - r * 0.10, c.y - r * 0.82),
+                Pos2::new(c.x + r * 0.85, c.y - r * 0.05),
+                Pos2::new(c.x + r * 0.15, c.y + r * 0.78),
+                Pos2::new(c.x - r * 0.52, c.y + r * 0.78),
+                Pos2::new(c.x - r * 0.85, c.y + r * 0.35),
+            ];
+            // Upper sleeve half filled
+            let sleeve = vec![
+                body[0],
+                body[1],
+                Pos2::new(c.x + r * 0.45, c.y + r * 0.40),
+                Pos2::new(c.x - r * 0.48, c.y - r * 0.36),
+            ];
+            painter.add(egui::Shape::convex_polygon(sleeve, fill, Stroke::NONE));
+            painter.add(egui::Shape::closed_line(body, s));
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.48, c.y - r * 0.36), Pos2::new(c.x + r * 0.45, c.y + r * 0.40)],
+                thin,
+            );
+            // Baseline under eraser
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.85, c.y + r * 0.82), Pos2::new(c.x + r * 0.85, c.y + r * 0.82)],
+                dim,
+            );
         }
         Tool::ErasePartial => {
             // Box crossing a line
