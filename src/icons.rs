@@ -188,20 +188,18 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_filled(corner, 2.2, col);
         }
         Tool::Extend => {
-            // Vertical barrier + line extending right with arrow
-            let wall_x = c.x + r * 0.7;
-            painter.line_segment([Pos2::new(wall_x, c.y - r * 0.85), Pos2::new(wall_x, c.y + r * 0.85)], dim);
-            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(wall_x - 1.0, c.y)], s);
-            painter.line_segment([Pos2::new(wall_x - 1.0, c.y), Pos2::new(wall_x - 4.2, c.y - 2.8)], thin);
-            painter.line_segment([Pos2::new(wall_x - 1.0, c.y), Pos2::new(wall_x - 4.2, c.y + 2.8)], thin);
-        }
-        Tool::Trim => {
-            // Contraer: vertical barrier + line pulling left
-            let wall_x = c.x + r * 0.7;
-            painter.line_segment([Pos2::new(wall_x, c.y - r * 0.85), Pos2::new(wall_x, c.y + r * 0.85)], dim);
-            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x + r * 0.2, c.y)], s);
-            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x - r * 0.45, c.y - 2.6)], thin);
-            painter.line_segment([Pos2::new(c.x - r * 0.85, c.y), Pos2::new(c.x - r * 0.45, c.y + 2.6)], thin);
+            // Merged Extender / Contraer: two boundary walls + double-headed arrow <-->
+            let lx = c.x - r * 0.85;
+            let rx = c.x + r * 0.85;
+            painter.line_segment([Pos2::new(lx, c.y - r * 0.78), Pos2::new(lx, c.y + r * 0.78)], dim);
+            painter.line_segment([Pos2::new(rx, c.y - r * 0.78), Pos2::new(rx, c.y + r * 0.78)], dim);
+            painter.line_segment([Pos2::new(lx + 1.5, c.y), Pos2::new(rx - 1.5, c.y)], s);
+            // Left arrow head
+            painter.line_segment([Pos2::new(lx + 1.5, c.y), Pos2::new(lx + 4.3, c.y - 2.4)], thin);
+            painter.line_segment([Pos2::new(lx + 1.5, c.y), Pos2::new(lx + 4.3, c.y + 2.4)], thin);
+            // Right arrow head
+            painter.line_segment([Pos2::new(rx - 1.5, c.y), Pos2::new(rx - 4.3, c.y - 2.4)], thin);
+            painter.line_segment([Pos2::new(rx - 1.5, c.y), Pos2::new(rx - 4.3, c.y + 2.4)], thin);
         }
         Tool::Chamfer => {
             // Beveled corner

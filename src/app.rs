@@ -45,7 +45,6 @@ pub enum Tool {
     SmartTrim,
     Intersect,
     Extend,
-    Trim,
     Chamfer,
     Fillet,
     Scale,
@@ -77,8 +76,7 @@ impl Tool {
             Tool::Group => "Grupo",
             Tool::SmartTrim => "Trim",
             Tool::Intersect => "Intersección",
-            Tool::Extend => "Extender",
-            Tool::Trim => "Contraer",
+            Tool::Extend => "Ext./Contraer",
             Tool::Chamfer => "Chaflán",
             Tool::Fillet => "Radio",
             Tool::Scale => "Escalar",
@@ -111,7 +109,6 @@ impl Tool {
             Tool::SmartTrim => Color32::from_rgb(0xfb, 0x71, 0x85),
             Tool::Intersect => Color32::from_rgb(0x22, 0xd3, 0xee),
             Tool::Extend => Color32::from_rgb(0x34, 0xd3, 0x99),
-            Tool::Trim => Color32::from_rgb(0xfb, 0xbf, 0x24),
             Tool::Chamfer => Color32::from_rgb(0xf9, 0x73, 0x16),
             Tool::Fillet => Color32::from_rgb(0xf4, 0x72, 0xb6),
             Tool::Scale => Color32::from_rgb(0xa3, 0xe6, 0x35),
@@ -121,6 +118,38 @@ impl Tool {
             Tool::Tangent => Color32::from_rgb(0xe8, 0x79, 0xf9),
             Tool::Transform => Color32::from_rgb(0x06, 0xb6, 0xd4),
             Tool::Area => Color32::from_rgb(0x10, 0xb9, 0x81),
+        }
+    }
+
+    pub fn shortcut_hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Seleccionar — Tecla: S",
+            Tool::Move => "Mover — Tecla: G (G×2: extremo · G×3: prolongar)",
+            Tool::Stretch => "Desplazar — Teclas: Shift + M",
+            Tool::Dimension => "Acotar — Tecla: M (M×1 / M×2 / M×3 · N: mover número)",
+            Tool::Line => "Línea — Tecla: L",
+            Tool::Pen => "Pluma Bézier — Sin tecla rápida (clic en botón)",
+            Tool::Rect => "Rectángulo — Sin tecla rápida (clic en botón)",
+            Tool::Circle => "Círculo — Tecla: C",
+            Tool::Handle => "Asa — Sin tecla rápida (clic en botón)",
+            Tool::StrokeColor => "Trazo / Color — Tecla: R (convertir a hendido)",
+            Tool::Guide => "Guía — Sin tecla rápida (clic en botón)",
+            Tool::Parallel => "Contorno / Paralelo — Tecla: P",
+            Tool::Mirror => "Espejo — Sin tecla rápida (Espacio: alterna V/H)",
+            Tool::Array => "Rotar / Array — Sin tecla rápida (Rueda: ± copias)",
+            Tool::Group => "Grupo — Teclas: Ctrl + G (Ctrl + Shift + G: desagrupar)",
+            Tool::SmartTrim => "Trim (recortar tramo) — Tecla: T",
+            Tool::Intersect => "Intersección — Tecla: I",
+            Tool::Extend => "Extender / Contraer — Tecla: F",
+            Tool::Chamfer => "Chaflán — Sin tecla rápida (clic en botón)",
+            Tool::Fillet => "Radio — Sin tecla rápida (clic en botón)",
+            Tool::Scale => "Escalar — Sin tecla rápida (clic en botón)",
+            Tool::Erase => "Delete (borrar completo) — Tecla: D o B (Supr en selección)",
+            Tool::ErasePartial => "Borrado parcial — Sin tecla rápida (clic en botón)",
+            Tool::Zoom => "Zoom — Tecla: Z (Shift + Z: alejar · Q: encuadrar todo)",
+            Tool::Tangent => "Tangente — Sin tecla rápida (clic en botón)",
+            Tool::Transform => "Transformar — Sin tecla rápida (clic en botón)",
+            Tool::Area => "Área — Sin tecla rápida (clic en botón)",
         }
     }
 }
@@ -2857,13 +2886,22 @@ impl CadApp {
                     }
                 }
             }
-            Tool::Extend | Tool::Trim => {
-                let is_ext = self.tool == Tool::Extend;
+            Tool::Extend => {
                 if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
                     self.doc.push_undo();
-                    match geometry::collide_segment(&mut self.doc, id, world_raw, is_ext) {
-                        Ok(_) => self.status = if is_ext { "Extremo prolongado.".into() } else { "Extremo contraído.".into() },
-                        Err(e) => { self.doc.undo(); self.status = e; }
+                    match geometry::extend_or_trim_from_cursor_f(&mut self.doc, id, world_raw) {
+                        Ok((hit_a, hit_b)) => {
+                            self.last_f_seg = None;
+                            self.status = match (hit_a, hit_b) {
+                                (true, true) => "Extender/Contraer (F): ajustado entre ambas colisiones.".into(),
+                                (true, false) | (false, true) => "Extender/Contraer (F): ajustado a colisión y estirado en el lado libre.".into(),
+                                (false, false) => "Extender/Contraer (F): estirado en ambos extremos.".into(),
+                            };
+                        }
+                        Err(e) => {
+                            self.doc.undo();
+                            self.status = e;
+                        }
                     }
                 }
             }
@@ -5257,7 +5295,7 @@ impl eframe::App for CadApp {
                 ];
                 let row2 = [
                     Tool::Array, Tool::Tangent, Tool::Area, Tool::Group, Tool::SmartTrim, Tool::Intersect,
-                    Tool::Extend, Tool::Trim, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
+                    Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
                 ];
 
@@ -5275,13 +5313,14 @@ impl eframe::App for CadApp {
                                     let accent = t.accent();
                                     let w = match t {
                                         Tool::ErasePartial => 112.0,
-                                        Tool::Array | Tool::Transform | Tool::StrokeColor => 104.0,
+                                        Tool::Array | Tool::Transform | Tool::StrokeColor | Tool::Extend => 104.0,
                                         _ => 92.0,
                                     };
                                     let (rect, resp) = ui.allocate_exact_size(
                                         EguiVec2::new(w, 26.0),
                                         egui::Sense::click(),
                                     );
+                                    let resp = resp.on_hover_text(t.shortcut_hint());
                                     let hovered = resp.hovered();
                                     let bg = if is_active {
                                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
@@ -5778,7 +5817,7 @@ impl eframe::App for CadApp {
                         Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
                         Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
-                        Tool::Extend => "F: prolonga el extremo más cercano hasta colisionar · F×2: recorta los extremos salientes que atraviesan otros trazos.",
+                        Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
                         _ => &self.status,
                     };
                     ui.label(RichText::new(hint).size(14.0).color(Color32::from_rgb(0xe2, 0xe8, 0xf0)));
