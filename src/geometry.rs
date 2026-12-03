@@ -861,6 +861,37 @@ pub fn mirror_segments(
 /// Circular polar rotate/array:
 /// - `copies == 0`: rotates `ids` (or all segments if empty) in-place without copying.
 /// - `copies >= 1`: keeps originals and creates `copies` rotated copies every `angle_deg`.
+/// Rotates a `GuideOrientation` around `center` by `rad` radians.
+pub fn rotate_guide_orientation(ori: GuideOrientation, center: Vec2, rad: f64) -> GuideOrientation {
+    let (p0, v) = crate::model::Guide {
+        id: 0,
+        orientation: ori,
+    }
+    .line_def();
+    let t = center.sub(p0).dot(v);
+    let closest = p0.add(v.scale(t));
+    let new_origin = closest.rotate_around(center, rad);
+    let (s, c) = rad.sin_cos();
+    let new_dir = Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c);
+    if new_dir.y.abs() <= 1e-4 {
+        GuideOrientation::Horizontal(new_origin.y)
+    } else if new_dir.x.abs() <= 1e-4 {
+        GuideOrientation::Vertical(new_origin.x)
+    } else {
+        let mut angle_deg = new_dir.y.atan2(new_dir.x).to_degrees();
+        while angle_deg < 0.0 {
+            angle_deg += 180.0;
+        }
+        while angle_deg >= 180.0 {
+            angle_deg -= 180.0;
+        }
+        GuideOrientation::Angled {
+            origin: new_origin,
+            angle_deg,
+        }
+    }
+}
+
 pub fn rotate_array_segments(
     doc: &mut Document,
     ids: &[u64],
@@ -884,8 +915,14 @@ pub fn rotate_array_segments(
                 rotated += 1;
             }
         }
+        for g in &mut doc.guides {
+            if id_set.contains(&g.id) {
+                g.orientation = rotate_guide_orientation(g.orientation, center, rad);
+                rotated += 1;
+            }
+        }
         if rotated == 0 {
-            return Err("No hay trazos para girar.".into());
+            return Err("No hay trazos ni guías para girar.".into());
         }
         doc.mark_changed();
         return Ok(rotated);
@@ -900,8 +937,14 @@ pub fn rotate_array_segments(
             .cloned()
             .collect()
     };
-    if originals.is_empty() {
-        return Err("No hay trazos para girar y copiar.".into());
+    let orig_guides: Vec<GuideOrientation> = doc
+        .guides
+        .iter()
+        .filter(|g| id_set.contains(&g.id))
+        .map(|g| g.orientation)
+        .collect();
+    if originals.is_empty() && orig_guides.is_empty() {
+        return Err("No hay trazos ni guías para girar y copiar.".into());
     }
 
     let mut added = 0usize;
@@ -913,6 +956,11 @@ pub fn rotate_array_segments(
             if doc.add_segment(r1, r2, orig.kind, orig.stroke_color, None).is_some() {
                 added += 1;
             }
+        }
+        for &ori in &orig_guides {
+            let rot_ori = rotate_guide_orientation(ori, center, rad);
+            doc.add_guide(rot_ori);
+            added += 1;
         }
     }
     Ok(added)
@@ -3391,6 +3439,27 @@ mod tests {
                 assert!(((origin.y - origin.x) - 10.0).abs() < 1e-3);
             }
             other => panic!("Expected Angled guide, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rotate_array_segments_rotates_guides_in_place_and_copies() {
+        let mut doc = Document::new();
+        let gid = doc.add_guide(GuideOrientation::Horizontal(0.0));
+        // Rotate horizontal guide y=0 by 90 deg around (0, 0) -> vertical guide x=0
+        let count = rotate_array_segments(&mut doc, &[gid], Vec2::ZERO, 90.0, 0).unwrap();
+        assert_eq!(count, 1);
+        match doc.guides[0].orientation {
+            GuideOrientation::Vertical(x) => assert!(x.abs() < 1e-4),
+            other => panic!("Expected Vertical guide at x=0, got {:?}", other),
+        }
+        // Array copy by 45 deg (1 copy) -> adds an angled guide at 135 deg
+        let added = rotate_array_segments(&mut doc, &[gid], Vec2::ZERO, 45.0, 1).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(doc.guides.len(), 2);
+        match doc.guides[1].orientation {
+            GuideOrientation::Angled { angle_deg, .. } => assert!((angle_deg - 135.0).abs() < 1e-3),
+            other => panic!("Expected Angled guide at 135 deg, got {:?}", other),
         }
     }
 }

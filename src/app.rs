@@ -1767,6 +1767,9 @@ impl CadApp {
             } else {
                 0.0
             }
+        } else if let Some(g) = self.doc.guides.iter().find(|g| id_set.contains(&g.id)) {
+            let (_, v) = g.line_def();
+            v.y.atan2(v.x)
         } else {
             0.0
         };
@@ -2550,10 +2553,32 @@ impl CadApp {
         // R: Rotar · R×2: Array (copias circulares)
         if !shift && ctx.input(|i| i.key_pressed(Key::R)) {
             if self.tool != Tool::Array {
+                let keep_existing = self.selected.len() > 1
+                    || self
+                        .doc
+                        .segments
+                        .iter()
+                        .any(|s| self.selected.contains(&s.id) && s.group_id.is_some());
                 self.set_tool(Tool::Array);
                 self.array_mode = false;
                 self.array_copies = 0;
-                self.status = "Rotar (R): 1º clic en el centro de giro · Pulsa R otra vez para activar Array.".into();
+                if keep_existing {
+                    self.status = format!(
+                        "Rotar (R) sobre {} elemento(s) seleccionado(s): 1º clic en el centro de giro · R×2: Array.",
+                        self.selected.len()
+                    );
+                } else if let Some((id, is_guide)) =
+                    self.nearest_segment_or_guide(self.last_world_mouse, f64::INFINITY, true)
+                {
+                    self.selected.clear();
+                    self.selected.insert(id);
+                    self.status = format!(
+                        "Rotar (R) sobre {} más cercana al puntero: 1º clic en el centro de giro · R×2: Array.",
+                        if is_guide { "la guía" } else { "el vector" }
+                    );
+                } else {
+                    self.status = "Rotar (R): 1º clic en el centro de giro · Pulsa R otra vez para activar Array.".into();
+                }
             } else if !self.array_mode {
                 self.array_mode = true;
                 if self.array_copies == 0 {
@@ -3781,8 +3806,15 @@ impl CadApp {
                         }
                     }
                 } else {
+                    if self.selected.is_empty() {
+                        if let Some((id, _)) = self.nearest_segment_or_guide(world_raw, f64::INFINITY, true) {
+                            self.selected.insert(id);
+                        }
+                    }
                     let ids: Vec<u64> = self.selected.iter().copied().collect();
-                    self.array_copies = 0;
+                    if !self.array_mode {
+                        self.array_copies = 0;
+                    }
                     self.draft = Some(Draft::ArrayCenter { center: world_snap, ids });
                     self.status = "Centro de giro fijado (1º giro sin copia). Rueda: +copias · Ctrl: 5° · Shift: 1° · 2º clic para soltar.".into();
                 }
@@ -5222,6 +5254,16 @@ impl CadApp {
                         let r2 = self.cam.world_to_screen(canvas_rect, s.p2.rotate_around(*center, rad));
                         draw_dashed_line(&p, r1, r2, Stroke::new(1.8, green), 5.0, 3.0);
                     }
+                    for g in &self.doc.guides {
+                        if !id_set.contains(&g.id) {
+                            continue;
+                        }
+                        let rot_ori = geometry::rotate_guide_orientation(g.orientation, *center, rad);
+                        let (gp, gv) = crate::model::Guide { id: 0, orientation: rot_ori }.line_def();
+                        let gs = self.cam.world_to_screen(canvas_rect, gp);
+                        let gdir = EguiVec2::new(gv.x as f32, -(gv.y as f32));
+                        draw_dashed_line(&p, gs - gdir * diag, gs + gdir * diag, Stroke::new(1.8_f32, green), 7.0, 4.0);
+                    }
                     p.circle_filled(cs, 5.0, yellow);
                     p.text(
                         qs + EguiVec2::new(12.0, -8.0),
@@ -5241,6 +5283,16 @@ impl CadApp {
                             let r1 = self.cam.world_to_screen(canvas_rect, s.p1.rotate_around(*center, rad));
                             let r2 = self.cam.world_to_screen(canvas_rect, s.p2.rotate_around(*center, rad));
                             draw_dashed_line(&p, r1, r2, Stroke::new(1.5, cyan), 5.0, 3.0);
+                        }
+                        for g in &self.doc.guides {
+                            if !id_set.contains(&g.id) {
+                                continue;
+                            }
+                            let rot_ori = geometry::rotate_guide_orientation(g.orientation, *center, rad);
+                            let (gp, gv) = crate::model::Guide { id: 0, orientation: rot_ori }.line_def();
+                            let gs = self.cam.world_to_screen(canvas_rect, gp);
+                            let gdir = EguiVec2::new(gv.x as f32, -(gv.y as f32));
+                            draw_dashed_line(&p, gs - gdir * diag, gs + gdir * diag, Stroke::new(1.5_f32, cyan), 7.0, 4.0);
                         }
                     }
                     p.circle_filled(cs, 5.0, yellow);
