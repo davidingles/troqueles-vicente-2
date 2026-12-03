@@ -205,7 +205,7 @@ impl Tool {
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
-            Tool::Mediatriz => "Mediatriz (W)",
+            Tool::Mediatriz => "Mediatriz (W: guía · W×2: corte · W×3: hendido rojo)",
             Tool::Mirror => "Espejo (O)",
             Tool::Array => "Rotar (R) / Array (R×2)",
             Tool::Group => "Grupo (Ctrl+G)",
@@ -513,6 +513,14 @@ pub struct CadApp {
     pub text_size_mm: f32,
     pub text_apply_all: bool,
     pub text_editing: Option<TextEditState>,
+    pub mediatriz_mode: MediatrizMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediatrizMode {
+    Guide,
+    CutLine,
+    FoldLine,
 }
 
 #[derive(Debug, Clone)]
@@ -645,6 +653,7 @@ impl Default for CadApp {
             text_size_mm: 16.0,
             text_apply_all: false,
             text_editing: None,
+            mediatriz_mode: MediatrizMode::Guide,
         }
     }
 }
@@ -2465,10 +2474,24 @@ impl CadApp {
             }
             return;
         }
-        // W: Mediatriz (guía paralela justo en medio del vector más cercano y su paralela en el lado del puntero)
+        // W: Mediatriz (W: guía · W×2: vector corte · W×3: vector hendido rojo)
         if !shift && ctx.input(|i| i.key_pressed(Key::W)) {
-            self.set_tool(Tool::Mediatriz);
-            self.status = "Mediatriz (W): haz clic junto a un vector para crear una guía paralela en medio de él y su paralela en ese lado.".into();
+            if self.tool != Tool::Mediatriz {
+                self.set_tool(Tool::Mediatriz);
+                self.mediatriz_mode = MediatrizMode::Guide;
+                self.status = "Mediatriz (W · Guía): clic izq. para crear guía en medio · Pulsa W otra vez para línea de corte (W×2) o hendido rojo (W×3).".into();
+            } else {
+                self.mediatriz_mode = match self.mediatriz_mode {
+                    MediatrizMode::Guide => MediatrizMode::CutLine,
+                    MediatrizMode::CutLine => MediatrizMode::FoldLine,
+                    MediatrizMode::FoldLine => MediatrizMode::Guide,
+                };
+                self.status = match self.mediatriz_mode {
+                    MediatrizMode::Guide => "Mediatriz (W · Guía): clic izq. para crear guía paralela en medio.".into(),
+                    MediatrizMode::CutLine => "Mediatriz (W×2 · Línea): clic izq. para dibujar vector de corte en medio.".into(),
+                    MediatrizMode::FoldLine => "Mediatriz (W×3 · Hendido rojo): clic izq. para dibujar vector de hendido rojo en medio.".into(),
+                };
+            }
             return;
         }
         // O: Espejo (O×2 alterna Vertical / Horizontal)
@@ -3404,16 +3427,42 @@ impl CadApp {
             Tool::Mediatriz => {
                 if let Some(m) = geometry::find_mediatriz_guide(&self.doc, world_raw) {
                     self.doc.push_undo();
-                    let gid = self.doc.add_guide(m.guide);
-                    self.selected.clear();
-                    self.selected.insert(gid);
+                    match self.mediatriz_mode {
+                        MediatrizMode::Guide => {
+                            let gid = self.doc.add_guide(m.guide);
+                            self.selected.clear();
+                            self.selected.insert(gid);
+                            self.status = format!(
+                                "Mediatriz (W): guía confirmada en el centro (separación {:.1} mm · mitad {:.1} mm).",
+                                m.dist_mm,
+                                m.dist_mm * 0.5
+                            );
+                        }
+                        MediatrizMode::CutLine => {
+                            if let Some(sid) = self.doc.add_segment(m.seg_p1, m.seg_p2, StrokeKind::Cut, None, None) {
+                                self.selected.clear();
+                                self.selected.insert(sid);
+                                self.status = format!(
+                                    "Mediatriz (W×2): vector de corte dibujado en el centro (separación {:.1} mm · mitad {:.1} mm).",
+                                    m.dist_mm,
+                                    m.dist_mm * 0.5
+                                );
+                            }
+                        }
+                        MediatrizMode::FoldLine => {
+                            if let Some(sid) = self.doc.add_segment(m.seg_p1, m.seg_p2, StrokeKind::Fold, None, None) {
+                                self.selected.clear();
+                                self.selected.insert(sid);
+                                self.status = format!(
+                                    "Mediatriz (W×3): vector de hendido rojo dibujado en el centro (separación {:.1} mm · mitad {:.1} mm).",
+                                    m.dist_mm,
+                                    m.dist_mm * 0.5
+                                );
+                            }
+                        }
+                    }
                     self.last_tool = Some(Tool::Mediatriz);
                     self.tool = Tool::Select;
-                    self.status = format!(
-                        "Mediatriz (W): guía confirmada en el centro (separación {:.1} mm · mitad {:.1} mm).",
-                        m.dist_mm,
-                        m.dist_mm * 0.5
-                    );
                 } else {
                     self.status =
                         "Mediatriz (W): no se encontró ninguna paralela en ese lado del vector más cercano."
@@ -4239,31 +4288,66 @@ impl CadApp {
                             p.line_segment([a, b], Stroke::new(2.2_f32, teal));
                         }
                     }
-                    // Draw dashed preview of the midpoint infinite guide
-                    let (g_orig, g_dir_w) = crate::model::Guide {
-                        id: 0,
-                        orientation: m.guide,
+                    // Draw preview according to W×1 (Guide) / W×2 (CutLine) / W×3 (FoldLine)
+                    match self.mediatriz_mode {
+                        MediatrizMode::Guide => {
+                            let (_g_orig, g_dir_w) = crate::model::Guide {
+                                id: 0,
+                                orientation: m.guide,
+                            }
+                            .line_def();
+                            let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
+                            let dir_s = EguiVec2::new(g_dir_w.x as f32, -(g_dir_w.y as f32));
+                            draw_dashed_line(
+                                &p,
+                                s0 - dir_s * diag,
+                                s0 + dir_s * diag,
+                                Stroke::new(1.8_f32, guide_col),
+                                8.0,
+                                5.0,
+                            );
+                            p.circle_filled(s0, 3.8, guide_col);
+                            p.text(
+                                s0 + EguiVec2::new(10.0, -10.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Mediatriz (W · Guía) · {:.1} mm (mitad {:.1} mm)", m.dist_mm, m.dist_mm * 0.5),
+                                FontId::proportional(11.8),
+                                guide_col,
+                            );
+                        }
+                        MediatrizMode::CutLine => {
+                            let cut_col = Color32::from_rgb(0x00, 0x9e, 0xe3);
+                            let sa = self.cam.world_to_screen(canvas_rect, m.seg_p1);
+                            let sb = self.cam.world_to_screen(canvas_rect, m.seg_p2);
+                            let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
+                            p.line_segment([sa, sb], Stroke::new(2.4_f32, cut_col));
+                            p.circle_filled(sa, 3.5, cut_col);
+                            p.circle_filled(sb, 3.5, cut_col);
+                            p.text(
+                                s0 + EguiVec2::new(10.0, -10.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Mediatriz (W×2 · Línea corte) · {:.1} mm (mitad {:.1} mm)", m.dist_mm, m.dist_mm * 0.5),
+                                FontId::proportional(11.8),
+                                cut_col,
+                            );
+                        }
+                        MediatrizMode::FoldLine => {
+                            let fold_col = Color32::from_rgb(0xe5, 0x00, 0x7d);
+                            let sa = self.cam.world_to_screen(canvas_rect, m.seg_p1);
+                            let sb = self.cam.world_to_screen(canvas_rect, m.seg_p2);
+                            let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
+                            p.line_segment([sa, sb], Stroke::new(2.4_f32, fold_col));
+                            p.circle_filled(sa, 3.5, fold_col);
+                            p.circle_filled(sb, 3.5, fold_col);
+                            p.text(
+                                s0 + EguiVec2::new(10.0, -10.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Mediatriz (W×3 · Hendido rojo) · {:.1} mm (mitad {:.1} mm)", m.dist_mm, m.dist_mm * 0.5),
+                                FontId::proportional(11.8),
+                                fold_col,
+                            );
+                        }
                     }
-                    .line_def();
-                    let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
-                    let dir_s = EguiVec2::new(g_dir_w.x as f32, -(g_dir_w.y as f32));
-                    let _ = g_orig;
-                    draw_dashed_line(
-                        &p,
-                        s0 - dir_s * diag,
-                        s0 + dir_s * diag,
-                        Stroke::new(1.8_f32, guide_col),
-                        8.0,
-                        5.0,
-                    );
-                    p.circle_filled(s0, 3.8, guide_col);
-                    p.text(
-                        s0 + EguiVec2::new(10.0, -10.0),
-                        Align2::LEFT_BOTTOM,
-                        format!("Mediatriz · {:.1} mm (mitad {:.1} mm)", m.dist_mm, m.dist_mm * 0.5),
-                        FontId::proportional(11.8),
-                        guide_col,
-                    );
                 } else {
                     let s0 = self.cam.world_to_screen(canvas_rect, raw_pt);
                     p.text(
@@ -7659,7 +7743,7 @@ impl eframe::App for CadApp {
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
-                        Tool::Mediatriz => "Mediatriz (W): sitúa el puntero en el lado deseado del vector más cercano y haz clic para crear una guía paralela justo en medio de ambas líneas.",
+                        Tool::Mediatriz => "Mediatriz · W: guía en medio · W×2: línea de corte en medio · W×3: línea de hendido rojo en medio · Clic izq.: confirmar · Clic der.: cancelar.",
                         Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
@@ -8306,6 +8390,17 @@ impl eframe::App for CadApp {
                             }
                             opt_check_btn(ui, &mut self.parallel_use_dist, "Fijar distancia", Color32::from_rgb(0x4f, 0x46, 0xe5));
                             opt_check_btn(ui, &mut self.parallel_repeat, "Repetir", Color32::from_rgb(0x0d, 0x94, 0x88));
+                        }
+                        Tool::Mediatriz => {
+                            if opt_mode_btn(ui, "Guía (W)", self.mediatriz_mode == MediatrizMode::Guide, Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                self.mediatriz_mode = MediatrizMode::Guide;
+                            }
+                            if opt_mode_btn(ui, "Línea corte (W×2)", self.mediatriz_mode == MediatrizMode::CutLine, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.mediatriz_mode = MediatrizMode::CutLine;
+                            }
+                            if opt_mode_btn(ui, "Hendido rojo (W×3)", self.mediatriz_mode == MediatrizMode::FoldLine, Color32::from_rgb(0xe5, 0x00, 0x7d)) {
+                                self.mediatriz_mode = MediatrizMode::FoldLine;
+                            }
                         }
                         Tool::Text => {
                             ui.label(

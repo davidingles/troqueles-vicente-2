@@ -2438,6 +2438,8 @@ pub struct MediatrizMatch {
     pub seg_a_id: u64,
     pub seg_b_id: u64,
     pub guide: GuideOrientation,
+    pub seg_p1: Vec2,
+    pub seg_p2: Vec2,
     pub dist_mm: f64,
     pub mid_pt: Vec2,
 }
@@ -2550,10 +2552,22 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
     }
 
     let (_, _, _, seg_b, dist_mm, eff_normal) = best?;
-    let mid_pt = seg_a
-        .p1
-        .add(dir.scale(t_cursor))
-        .add(eff_normal.scale(dist_mm * 0.5));
+    let half_off = eff_normal.scale(dist_mm * 0.5);
+    let mid_pt = seg_a.p1.add(dir.scale(t_cursor)).add(half_off);
+
+    let tb0 = seg_b.p1.sub(seg_a.p1).dot(dir);
+    let tb1 = seg_b.p2.sub(seg_a.p1).dot(dir);
+    let b_min = tb0.min(tb1);
+    let b_max = tb0.max(tb1);
+    let ov_min = 0.0_f64.max(b_min);
+    let ov_max = a_len.min(b_max);
+    let (t_start, t_end) = if ov_max - ov_min > 0.5 {
+        (ov_min, ov_max)
+    } else {
+        (0.0, a_len)
+    };
+    let seg_p1 = seg_a.p1.add(dir.scale(t_start)).add(half_off);
+    let seg_p2 = seg_a.p1.add(dir.scale(t_end)).add(half_off);
 
     let guide = if dir.y.abs() <= 1e-4 {
         GuideOrientation::Horizontal(mid_pt.y)
@@ -2574,6 +2588,8 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
         seg_a_id: seg_a.id,
         seg_b_id: seg_b.id,
         guide,
+        seg_p1,
+        seg_p2,
         dist_mm,
         mid_pt,
     })
