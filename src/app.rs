@@ -32,6 +32,7 @@ pub enum Tool {
     Stretch,
     Dimension,
     Line,
+    Perpendicular,
     Pen,
     Pencil,
     Rect,
@@ -68,6 +69,7 @@ impl Tool {
             Tool::Stretch => "Desplazar",
             Tool::Dimension => "Acotar",
             Tool::Line => "Línea",
+            Tool::Perpendicular => "Perpendicular",
             Tool::Pen => "Pluma",
             Tool::Pencil => "Lápiz",
             Tool::Rect => "Rectángulo",
@@ -106,6 +108,7 @@ impl Tool {
                 | Tool::Move
                 | Tool::Stretch
                 | Tool::Line
+                | Tool::Perpendicular
                 | Tool::Pen
                 | Tool::Pencil
                 | Tool::Rect
@@ -161,6 +164,7 @@ impl Tool {
             Tool::Stretch => Color32::from_rgb(0x14, 0xb8, 0xa6),
             Tool::Dimension => Color32::from_rgb(0x22, 0xc5, 0x5e),
             Tool::Line => Color32::from_rgb(0x38, 0xbd, 0xf8),
+            Tool::Perpendicular => Color32::from_rgb(0x22, 0xd3, 0xee),
             Tool::Pen => Color32::from_rgb(0xc0, 0x84, 0xfc),
             Tool::Pencil => Color32::from_rgb(0xfa, 0xcc, 0x15),
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
@@ -196,7 +200,8 @@ impl Tool {
             Tool::Move => "Mover (G)",
             Tool::Stretch => "Desplazar (Shift+M)",
             Tool::Dimension => "Acotar (M)",
-            Tool::Line => "Línea (L · L×2: curvar)",
+            Tool::Line => "Línea (L · L×2: curvar · L→P: perpendicular)",
+            Tool::Perpendicular => "Perpendicular (L→P · selecciona una línea base)",
             Tool::Pen => "Pluma (P)",
             Tool::Pencil => "Lápiz (N · N×2: suavizar spline · N×3: cerrar)",
             Tool::Rect => "Rectángulo (C×2)",
@@ -309,6 +314,11 @@ pub enum PenDragTarget {
 #[derive(Debug, Clone)]
 pub enum Draft {
     LineStart(Vec2),
+    PerpendicularLine {
+        base_seg_id: u64,
+        origin: Vec2,
+        normal: Vec2,
+    },
     RectStart(Vec2),
     CircleCenter(Vec2),
     StarCenter(Vec2),
@@ -1919,7 +1929,7 @@ impl CadApp {
                             self.move_dist_mm = val;
                             self.move_use_dist = true;
                         }
-                        Tool::Line => {
+                        Tool::Line | Tool::Perpendicular => {
                             self.line_len_mm = val;
                             self.line_use_len = true;
                         }
@@ -2091,6 +2101,12 @@ impl CadApp {
                                     self.array_use_angle = true;
                                 }
                                 Tool::Line if matches!(self.draft, Some(Draft::LineStart(_))) => {
+                                    if val > 0.0 {
+                                        self.line_len_mm = val;
+                                        self.line_use_len = true;
+                                    }
+                                }
+                                Tool::Perpendicular if matches!(self.draft, Some(Draft::PerpendicularLine { .. })) => {
                                     if val > 0.0 {
                                         self.line_len_mm = val;
                                         self.line_use_len = true;
@@ -2394,6 +2410,21 @@ impl CadApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::P)) {
+            if self.tool == Tool::Line {
+                self.set_tool(Tool::Perpendicular);
+                if let Some((base_seg_id, origin, normal)) = self.nearest_segment_foot(self.last_world_mouse) {
+                    self.draft = Some(Draft::PerpendicularLine {
+                        base_seg_id,
+                        origin,
+                        normal,
+                    });
+                    self.line_use_len = false;
+                    self.status = "Perpendicular (L→P): dibuja en perpendicular desde el vector más cercano · Clic izq. o escribe longitud + Enter.".into();
+                } else {
+                    self.status = "Perpendicular (L→P): selecciona la línea base de la que quieres sacar la perpendicular.".into();
+                }
+                return;
+            }
             self.set_tool(Tool::Pen);
             self.status = "Pluma (P) activa: clic = esquina · clic + arrastrar = manejadores Bézier.".into();
             return;
@@ -2611,6 +2642,24 @@ impl CadApp {
                 self.line_len_mm = len;
                 self.line_use_len = false;
                 self.status = format!("Línea de {len:.1} mm creada.");
+            }
+            Some(Draft::PerpendicularLine { origin, normal, .. }) => {
+                let proj = self.last_world_mouse.sub(origin).dot(normal);
+                let sign = if proj >= 0.0 { 1.0 } else { -1.0 };
+                let len = if self.line_use_len {
+                    geometry::quantize_positive_half_mm(self.line_len_mm)
+                } else {
+                    proj.abs()
+                };
+                if len >= 0.25 {
+                    let end = origin.add(normal.scale(sign * len));
+                    self.doc.push_undo();
+                    self.doc.add_segment(origin, end, self.active_kind, self.current_stroke_color(), None);
+                    self.draft = None;
+                    self.line_len_mm = len;
+                    self.line_use_len = false;
+                    self.status = format!("Línea perpendicular de {len:.1} mm creada.");
+                }
             }
             Some(Draft::Move {
                 ids,
@@ -3415,6 +3464,44 @@ impl CadApp {
             },
             Tool::Pen => {
                 // Handled directly in canvas press/drag/release loop for real-time Illustrator Bezier handles
+            }
+            Tool::Perpendicular => {
+                if let Some(Draft::PerpendicularLine { origin, normal, .. }) = self.draft {
+                    let proj = world_raw.sub(origin).dot(normal);
+                    let sign = if proj >= 0.0 { 1.0 } else { -1.0 };
+                    let len = if self.line_use_len {
+                        geometry::quantize_positive_half_mm(self.line_len_mm)
+                    } else {
+                        proj.abs()
+                    };
+                    if len >= 0.25 {
+                        let end = origin.add(normal.scale(sign * len));
+                        self.doc.push_undo();
+                        self.doc.add_segment(
+                            origin,
+                            end,
+                            self.active_kind,
+                            self.current_stroke_color(),
+                            None,
+                        );
+                        self.draft = None;
+                        self.line_len_mm = len;
+                        self.line_use_len = false;
+                        self.status = format!(
+                            "Perpendicular: línea de {len:.1} mm creada · Clic en otra línea para sacar otra perpendicular."
+                        );
+                    }
+                } else if let Some((base_seg_id, origin, normal)) = self.nearest_segment_foot(world_raw) {
+                    self.draft = Some(Draft::PerpendicularLine {
+                        base_seg_id,
+                        origin,
+                        normal,
+                    });
+                    self.line_use_len = false;
+                    self.status = "Perpendicular: mueve el cursor para elegir longitud y dirección (o escribe cifra + Enter) · Clic izq. para confirmar.".into();
+                } else {
+                    self.status = "Perpendicular: no hay ninguna línea en el lienzo.".into();
+                }
             }
             Tool::Guide => {
                 self.doc.push_undo();
@@ -4386,6 +4473,30 @@ impl CadApp {
                 );
                 return;
             }
+            Tool::Perpendicular if self.draft.is_none() => {
+                if let Some((seg_id, foot, normal)) = self.nearest_segment_foot(self.last_world_mouse) {
+                    if let Some(idx) = self.doc.find_segment_index(seg_id) {
+                        let s = &self.doc.segments[idx];
+                        let a = self.cam.world_to_screen(canvas_rect, s.p1);
+                        let b = self.cam.world_to_screen(canvas_rect, s.p2);
+                        p.line_segment([a, b], Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 80)));
+                        p.line_segment([a, b], Stroke::new(2.2_f32, cyan));
+                    }
+                    let sf = self.cam.world_to_screen(canvas_rect, foot);
+                    let n_s = EguiVec2::new(normal.x as f32, -(normal.y as f32));
+                    let sign = if self.last_world_mouse.sub(foot).dot(normal) >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+                    p.circle_filled(sf, 4.5, cyan);
+                    draw_dashed_line(&p, sf, sf + n_s * (sign * 42.0), Stroke::new(1.5_f32, cyan), 6.0, 4.0);
+                    p.text(
+                        sf + EguiVec2::new(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        "Clic izq.: elegir línea base (⊥)",
+                        FontId::proportional(11.5),
+                        cyan,
+                    );
+                }
+                return;
+            }
             Tool::Mirror => {
                 let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
                 let (dir, label) = if self.mirror_use_angle {
@@ -4504,6 +4615,48 @@ impl CadApp {
 
         let Some(draft) = &self.draft else { return };
         match draft {
+            Draft::PerpendicularLine {
+                base_seg_id,
+                origin,
+                normal,
+            } => {
+                if let Some(idx) = self.doc.find_segment_index(*base_seg_id) {
+                    let s = &self.doc.segments[idx];
+                    let sa = self.cam.world_to_screen(canvas_rect, s.p1);
+                    let sb = self.cam.world_to_screen(canvas_rect, s.p2);
+                    p.line_segment([sa, sb], Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 70)));
+                    p.line_segment([sa, sb], Stroke::new(1.8_f32, cyan));
+                }
+                let proj = self.last_world_mouse.sub(*origin).dot(*normal);
+                let sign = if proj >= 0.0 { 1.0 } else { -1.0 };
+                let len = if self.line_use_len {
+                    geometry::quantize_positive_half_mm(self.line_len_mm)
+                } else {
+                    proj.abs()
+                };
+                let end = origin.add(normal.scale(sign * len));
+                let a = self.cam.world_to_screen(canvas_rect, *origin);
+                let b = self.cam.world_to_screen(canvas_rect, end);
+                p.line_segment([a, b], Stroke::new(2.2_f32, active_col));
+                p.circle_filled(a, 4.0, cyan);
+                p.circle_filled(b, 3.6, active_col);
+                // Crisp 90° right-angle square at origin
+                let n_s = EguiVec2::new((normal.x * sign) as f32, -(normal.y * sign) as f32);
+                let t_s = EguiVec2::new(-n_s.y, n_s.x);
+                let sq = 10.0_f32;
+                let p1 = a + t_s * sq;
+                let p2 = p1 + n_s * sq;
+                let p3 = a + n_s * sq;
+                p.line_segment([p1, p2], Stroke::new(1.3_f32, cyan));
+                p.line_segment([p2, p3], Stroke::new(1.3_f32, cyan));
+                p.text(
+                    b + EguiVec2::new(10.0, -10.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("⊥ {len:.1} mm"),
+                    FontId::proportional(12.0),
+                    cyan,
+                );
+            }
             Draft::LineStart(start) => {
                 let mut a_w = *start;
                 let mut end = world_cur;
@@ -6440,6 +6593,26 @@ impl CadApp {
         }
     }
 
+    fn nearest_segment_foot(&self, pt: Vec2) -> Option<(u64, Vec2, Vec2)> {
+        let mut best: Option<(f64, u64, Vec2, Vec2)> = None;
+        for s in &self.doc.segments {
+            let ab = s.p2.sub(s.p1);
+            let l2 = ab.x * ab.x + ab.y * ab.y;
+            if l2 < 1e-8 {
+                continue;
+            }
+            let t = (((pt.x - s.p1.x) * ab.x + (pt.y - s.p1.y) * ab.y) / l2).clamp(0.0, 1.0);
+            let foot = Vec2::new(s.p1.x + ab.x * t, s.p1.y + ab.y * t);
+            let d = pt.dist(foot);
+            if best.map_or(true, |(bd, _, _, _)| d < bd) {
+                let dir = ab.scale(1.0 / l2.sqrt());
+                let normal = Vec2::new(-dir.y, dir.x);
+                best = Some((d, s.id, foot, normal));
+            }
+        }
+        best.map(|(_, id, foot, normal)| (id, foot, normal))
+    }
+
     fn nearest_text_item(&self, world_pt: Vec2, hit_tol: f64) -> Option<u64> {
         let mut best: Option<(f64, u64)> = None;
         for t in &self.doc.texts {
@@ -7194,7 +7367,7 @@ impl eframe::App for CadApp {
 
                 ui.add_space(4.0);
                 let all_tools = [
-                    Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line,
+                    Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line, Tool::Perpendicular,
                     Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
@@ -7746,7 +7919,8 @@ impl eframe::App for CadApp {
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
-                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · Clic rueda o Shift: Ortogonal (0°/45°/90°) · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L→P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Perpendicular => "Perpendicular (L→P): selecciona la línea base (o usa L→P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
@@ -8188,7 +8362,24 @@ impl eframe::App for CadApp {
                                 }
                             }
                         }
+                        Tool::Perpendicular => {
+                            if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.5, 10000.0) {
+                                self.line_use_len = true;
+                            }
+                            opt_check_btn(ui, &mut self.line_use_len, "Fijar longitud", Color32::from_rgb(0x02, 0x84, 0xc7));
+                            if matches!(self.draft, Some(Draft::PerpendicularLine { .. })) {
+                                if opt_action_btn(ui, "Cambiar línea base", Color32::from_rgb(0x0e, 0xa5, 0xe9)) {
+                                    self.draft = None;
+                                    self.line_use_len = false;
+                                    self.status = "Perpendicular: selecciona la nueva línea base.".into();
+                                }
+                            }
+                        }
                         Tool::Line => {
+                            if opt_action_btn(ui, "⊥ Perpendicular (L→P)", Color32::from_rgb(0x08, 0x91, 0xb2)) {
+                                self.set_tool(Tool::Perpendicular);
+                                self.status = "Perpendicular: selecciona la línea base de la que quieres sacar la perpendicular.".into();
+                            }
                             if wheel_f64(ui, "Longitud (mm)", &mut self.line_len_mm, 5.0, 0.5, 10000.0) {
                                 self.line_use_len = true;
                             }

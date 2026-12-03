@@ -103,6 +103,19 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_filled(a, 1.8, col);
             painter.circle_filled(b, 1.8, col);
         }
+        Tool::Perpendicular => {
+            // Classic geometric perpendicular symbol (⊥) with 90° right-angle corner square
+            let base_y = c.y + r * 0.65;
+            let top_y = c.y - r * 0.78;
+            let x_l = c.x - r * 0.82;
+            let x_r = c.x + r * 0.82;
+            painter.line_segment([Pos2::new(x_l, base_y), Pos2::new(x_r, base_y)], s);
+            painter.line_segment([Pos2::new(c.x, base_y), Pos2::new(c.x, top_y)], s);
+            painter.circle_filled(Pos2::new(c.x, top_y), 2.1, col);
+            let sq = r * 0.42;
+            painter.line_segment([Pos2::new(c.x + sq, base_y), Pos2::new(c.x + sq, base_y - sq)], thin);
+            painter.line_segment([Pos2::new(c.x, base_y - sq), Pos2::new(c.x + sq, base_y - sq)], thin);
+        }
         Tool::Pen => {
             // Classic Illustrator-style fountain pen nib (angled top-left to bottom-right)
             let tip = Pos2::new(c.x - r * 0.80, c.y - r * 0.80);
