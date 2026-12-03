@@ -2530,7 +2530,9 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
     // tier 0: parallel on pointer's side AND covers t_cursor along dir
     // tier 1: parallel on pointer's side AND overlaps seg_a along dir
     // tier 2: parallel on pointer's side anywhere along dir
-    let mut best: Option<(u8, f64, f64, &Segment, f64, Vec2)> = None;
+    let mut best_par: Option<(u8, f64, f64, &Segment)> = None;
+    // Fallback for non-parallel lines on the pointer's side (angle bisector / mediana)
+    let mut best_ang: Option<(u8, f64, f64, &Segment)> = None;
 
     for s in &doc.segments {
         if s.id == seg_a.id {
@@ -2541,21 +2543,19 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
             continue;
         }
         let s_dir = s.p2.sub(s.p1).scale(1.0 / s_len);
-        if dir.cross(s_dir).abs() > PARALLEL_SIN_TOL {
-            continue;
-        }
+        let is_parallel = dir.cross(s_dir).abs() <= PARALLEL_SIN_TOL;
 
         let signed_d = s.midpoint().sub(seg_a.p1).dot(side_n);
-        let (eff_d, eff_normal) = if require_side {
+        let eff_d = if require_side {
             if signed_d <= MIN_SEP_MM {
                 continue;
             }
-            (signed_d, side_n)
+            signed_d
         } else {
             if signed_d.abs() <= MIN_SEP_MM {
                 continue;
             }
-            (signed_d.abs(), side_n.scale(signed_d.signum()))
+            signed_d.abs()
         };
 
         let t0 = s.p1.sub(seg_a.p1).dot(dir);
@@ -2581,56 +2581,158 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
             0.0
         };
 
-        let is_better = match best {
-            None => true,
-            Some((bt, bd, bl, _, _, _)) => {
-                if tier != bt {
-                    tier < bt
-                } else if (eff_d - bd).abs() > 0.1 {
-                    eff_d < bd
-                } else {
-                    long_dist < bl
+        if is_parallel {
+            let is_better = match best_par {
+                None => true,
+                Some((bt, bd, bl, _)) => {
+                    if tier != bt {
+                        tier < bt
+                    } else if (eff_d - bd).abs() > 0.1 {
+                        eff_d < bd
+                    } else {
+                        long_dist < bl
+                    }
                 }
+            };
+            if is_better {
+                best_par = Some((tier, eff_d, long_dist, s));
             }
-        };
-
-        if is_better {
-            best = Some((tier, eff_d, long_dist, s, eff_d, eff_normal));
+        } else {
+            let d_cur = dist_point_to_segment(cursor, s.p1, s.p2);
+            let is_better = match best_ang {
+                None => true,
+                Some((bt, bd, bl, _)) => {
+                    if tier != bt {
+                        tier < bt
+                    } else if (d_cur - bd).abs() > 0.1 {
+                        d_cur < bd
+                    } else {
+                        long_dist < bl
+                    }
+                }
+            };
+            if is_better {
+                best_ang = Some((tier, d_cur, long_dist, s));
+            }
         }
     }
 
-    let (_, _, _, seg_b, dist_mm, eff_normal) = best?;
-    let half_off = eff_normal.scale(dist_mm * 0.5);
-    let mid_pt = seg_a.p1.add(dir.scale(t_cursor)).add(half_off);
+    let seg_b = best_par
+        .map(|(_, _, _, s)| s)
+        .or_else(|| best_ang.map(|(_, _, _, s)| s))?;
+    mediatriz_between_pair(seg_a, seg_b, Some(cursor))
+}
 
-    let tb0 = seg_b.p1.sub(seg_a.p1).dot(dir);
-    let tb1 = seg_b.p2.sub(seg_a.p1).dot(dir);
+/// Computes the exact midline / angle bisector (`Mediatriz` / `Mediana`) between two specific
+/// segments `seg_a` and `seg_b`, whether they are parallel OR non-parallel (converging).
+pub fn mediatriz_between_pair(seg_a: &Segment, seg_b: &Segment, cursor: Option<Vec2>) -> Option<MediatrizMatch> {
+    const PARALLEL_SIN_TOL: f64 = 0.035;
+    let a_len = seg_a.length();
+    let b_len = seg_b.length();
+    if a_len < 1e-4 || b_len < 1e-4 {
+        return None;
+    }
+    let dir_a = seg_a.p2.sub(seg_a.p1).scale(1.0 / a_len);
+    let dir_b = seg_b.p2.sub(seg_b.p1).scale(1.0 / b_len);
+
+    let make_guide = |origin: Vec2, dir: Vec2| -> GuideOrientation {
+        if dir.y.abs() <= 1e-4 {
+            GuideOrientation::Horizontal(origin.y)
+        } else if dir.x.abs() <= 1e-4 {
+            GuideOrientation::Vertical(origin.x)
+        } else {
+            let mut angle_deg = dir.y.atan2(dir.x).to_degrees();
+            while angle_deg < 0.0 {
+                angle_deg += 180.0;
+            }
+            while angle_deg >= 180.0 {
+                angle_deg -= 180.0;
+            }
+            GuideOrientation::Angled { origin, angle_deg }
+        }
+    };
+
+    let cross = dir_a.cross(dir_b);
+    if cross.abs() <= PARALLEL_SIN_TOL {
+        // Parallel lines: midpoint parallel line between seg_a and seg_b
+        let n = Vec2::new(-dir_a.y, dir_a.x);
+        let signed_d = seg_b.midpoint().sub(seg_a.p1).dot(n);
+        if signed_d.abs() < 1e-4 {
+            return None;
+        }
+        let dist_mm = signed_d.abs();
+        let half_off = n.scale(signed_d * 0.5);
+
+        let tb0 = seg_b.p1.sub(seg_a.p1).dot(dir_a);
+        let tb1 = seg_b.p2.sub(seg_a.p1).dot(dir_a);
+        let b_min = tb0.min(tb1);
+        let b_max = tb0.max(tb1);
+        let ov_min = 0.0_f64.max(b_min);
+        let ov_max = a_len.min(b_max);
+        let (t_start, t_end) = if ov_max - ov_min > 0.5 {
+            (ov_min, ov_max)
+        } else {
+            (0.0, a_len)
+        };
+        let seg_p1 = seg_a.p1.add(dir_a.scale(t_start)).add(half_off);
+        let seg_p2 = seg_a.p1.add(dir_a.scale(t_end)).add(half_off);
+        let t_mid = cursor
+            .map(|c| c.sub(seg_a.p1).dot(dir_a))
+            .unwrap_or(0.5 * (t_start + t_end));
+        let mid_pt = seg_a.p1.add(dir_a.scale(t_mid)).add(half_off);
+        let guide = make_guide(mid_pt, dir_a);
+        return Some(MediatrizMatch {
+            seg_a_id: seg_a.id,
+            seg_b_id: seg_b.id,
+            guide,
+            seg_p1,
+            seg_p2,
+            dist_mm,
+            mid_pt,
+        });
+    }
+
+    // Non-parallel lines: intersection vertex V + interior angle bisector
+    let t_int = seg_b.p1.sub(seg_a.p1).cross(dir_b) / cross;
+    let vertex = seg_a.p1.add(dir_a.scale(t_int));
+
+    // Orient both unit vectors from vertex toward each segment's midpoint
+    let u_a = if seg_a.midpoint().sub(vertex).dot(dir_a) >= 0.0 {
+        dir_a
+    } else {
+        dir_a.scale(-1.0)
+    };
+    let u_b = if seg_b.midpoint().sub(vertex).dot(dir_b) >= 0.0 {
+        dir_b
+    } else {
+        dir_b.scale(-1.0)
+    };
+    let bis_dir = u_a
+        .add(u_b)
+        .normalized()
+        .unwrap_or_else(|| Vec2::new(-u_a.y, u_a.x));
+
+    // Project all 4 endpoints onto the bisector ray from vertex to get finite segment span
+    let ta0 = seg_a.p1.sub(vertex).dot(bis_dir);
+    let ta1 = seg_a.p2.sub(vertex).dot(bis_dir);
+    let tb0 = seg_b.p1.sub(vertex).dot(bis_dir);
+    let tb1 = seg_b.p2.sub(vertex).dot(bis_dir);
+    let a_min = ta0.min(ta1);
+    let a_max = ta0.max(ta1);
     let b_min = tb0.min(tb1);
     let b_max = tb0.max(tb1);
-    let ov_min = 0.0_f64.max(b_min);
-    let ov_max = a_len.min(b_max);
+    let ov_min = a_min.max(b_min);
+    let ov_max = a_max.min(b_max);
     let (t_start, t_end) = if ov_max - ov_min > 0.5 {
         (ov_min, ov_max)
     } else {
-        (0.0, a_len)
+        (a_min.min(b_min), a_max.max(b_max))
     };
-    let seg_p1 = seg_a.p1.add(dir.scale(t_start)).add(half_off);
-    let seg_p2 = seg_a.p1.add(dir.scale(t_end)).add(half_off);
-
-    let guide = if dir.y.abs() <= 1e-4 {
-        GuideOrientation::Horizontal(mid_pt.y)
-    } else if dir.x.abs() <= 1e-4 {
-        GuideOrientation::Vertical(mid_pt.x)
-    } else {
-        let mut angle_deg = dir.y.atan2(dir.x).to_degrees();
-        if angle_deg < 0.0 {
-            angle_deg += 180.0;
-        }
-        GuideOrientation::Angled {
-            origin: mid_pt,
-            angle_deg,
-        }
-    };
+    let seg_p1 = vertex.add(bis_dir.scale(t_start));
+    let seg_p2 = vertex.add(bis_dir.scale(t_end));
+    let mid_pt = seg_p1.mid(seg_p2);
+    let dist_mm = seg_a.midpoint().dist(seg_b.midpoint());
+    let guide = make_guide(mid_pt, bis_dir);
 
     Some(MediatrizMatch {
         seg_a_id: seg_a.id,
@@ -2641,6 +2743,26 @@ pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMat
         dist_mm,
         mid_pt,
     })
+}
+
+/// Same as `find_mediatriz_guide`, but if 2 or more segments are already selected in `selected`,
+/// computes the midline / bisector strictly between the two selected segments (ignoring any lines in between).
+pub fn find_mediatriz_guide_with_selection(
+    doc: &Document,
+    cursor: Vec2,
+    selected: &HashSet<u64>,
+) -> Option<MediatrizMatch> {
+    let mut sel_segs: Vec<(f64, &Segment)> = doc
+        .segments
+        .iter()
+        .filter(|s| selected.contains(&s.id) && s.length() >= 1e-4)
+        .map(|s| (dist_point_to_segment(cursor, s.p1, s.p2), s))
+        .collect();
+    if sel_segs.len() >= 2 {
+        sel_segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        return mediatriz_between_pair(sel_segs[0].1, sel_segs[1].1, Some(cursor));
+    }
+    find_mediatriz_guide(doc, cursor)
 }
 
 /// Ramer-Douglas-Peucker simplification for freehand pencil strokes (tolerance `eps` in mm).
@@ -3460,6 +3582,38 @@ mod tests {
         match doc.guides[1].orientation {
             GuideOrientation::Angled { angle_deg, .. } => assert!((angle_deg - 135.0).abs() < 1e-3),
             other => panic!("Expected Angled guide at 135 deg, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mediatriz_handles_non_parallel_bisector_and_preselected_lines_ignoring_middle() {
+        // 1. Non-parallel lines: y = 0 (horizontal) and x = 0 (vertical) in 1st quadrant -> 45 deg bisector!
+        let mut doc = Document::new();
+        let h = doc.add_segment(Vec2::new(10.0, 0.0), Vec2::new(110.0, 0.0), StrokeKind::Cut, None, None).unwrap();
+        let v = doc.add_segment(Vec2::new(0.0, 10.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None).unwrap();
+        let m = find_mediatriz_guide(&doc, Vec2::new(40.0, 10.0)).unwrap();
+        assert!((m.seg_a_id == h && m.seg_b_id == v) || (m.seg_a_id == v && m.seg_b_id == h));
+        match m.guide {
+            GuideOrientation::Angled { origin, angle_deg } => {
+                assert!((angle_deg - 45.0).abs() < 1e-2, "Expected 45 deg bisector, got {angle_deg}");
+                assert!((origin.x - origin.y).abs() < 1e-2, "Expected bisector through origin y=x, got {:?}", origin);
+            }
+            other => panic!("Expected Angled 45 deg bisector, got {:?}", other),
+        }
+
+        // 2. Three parallel lines at x = 0, x = 40 (middle obstacle), x = 200.
+        // Pre-selecting x = 0 and x = 200 ignores x = 40 and creates guide at x = 100!
+        let mut doc2 = Document::new();
+        let l0 = doc2.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        let _mid_obstacle = doc2.add_segment(Vec2::new(40.0, 0.0), Vec2::new(40.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        let l2 = doc2.add_segment(Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0), StrokeKind::Cut, None, None).unwrap();
+        let mut sel = HashSet::new();
+        sel.insert(l0);
+        sel.insert(l2);
+        let m_sel = find_mediatriz_guide_with_selection(&doc2, Vec2::new(10.0, 50.0), &sel).unwrap();
+        match m_sel.guide {
+            GuideOrientation::Vertical(x) => assert!((x - 100.0).abs() < 1e-4, "Expected x=100, got {x}"),
+            other => panic!("Expected Vertical guide at x=100, got {:?}", other),
         }
     }
 }

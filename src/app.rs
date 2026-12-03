@@ -3544,7 +3544,9 @@ impl CadApp {
                 self.status = "Guía infinita añadida (Espacio: alternar H/V).".into();
             }
             Tool::Mediatriz => {
-                if let Some(m) = geometry::find_mediatriz_guide(&self.doc, world_raw) {
+                if let Some(m) =
+                    geometry::find_mediatriz_guide_with_selection(&self.doc, world_raw, &self.selected)
+                {
                     self.doc.push_undo();
                     match self.mediatriz_mode {
                         MediatrizMode::Guide => {
@@ -4400,7 +4402,9 @@ impl CadApp {
                 let teal = Color32::from_rgb(0x2d, 0xd4, 0xbf);
                 let guide_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
                 let raw_pt = self.last_world_mouse;
-                if let Some(m) = geometry::find_mediatriz_guide(&self.doc, raw_pt) {
+                if let Some(m) =
+                    geometry::find_mediatriz_guide_with_selection(&self.doc, raw_pt, &self.selected)
+                {
                     // Highlight both matched parallel vectors
                     for id in [m.seg_a_id, m.seg_b_id] {
                         if let Some(idx) = self.doc.find_segment_index(id) {
@@ -7996,7 +8000,7 @@ impl eframe::App for CadApp {
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
-                        Tool::Mediatriz => "Mediatriz · W: guía en medio · W×2: línea de corte en medio · W×3: línea de hendido rojo en medio · Clic izq.: confirmar · Clic der.: cancelar.",
+                        Tool::Mediatriz => "Mediatriz · W: guía · W×2: corte · W×3: hendido rojo · Funciona con paralelas o no paralelas · Si seleccionas 2 líneas antes de pulsar W, ignora las intermedias · Clic izq.: confirmar.",
                         Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
@@ -8263,6 +8267,58 @@ impl eframe::App for CadApp {
                                 }
                                 self.status = format!(
                                     "{} texto(s) seleccionado(s). Pulsa D/Supr para borrarlos o cambia su color/tamaño en Texto.",
+                                    self.selected.len()
+                                );
+                            }
+                            if opt_action_btn(ui, "Seleccionar corte", Color32::from_rgb(0x00, 0x9e, 0xe3)) {
+                                self.selected.clear();
+                                let cut_rgb = StrokeKind::Cut.default_rgb();
+                                for s in &self.doc.segments {
+                                    if (s.kind == StrokeKind::Cut && s.stroke_color.is_none())
+                                        || s.effective_rgb() == cut_rgb
+                                    {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                                self.status = format!(
+                                    "{} trazo(s) de corte (azul) seleccionado(s).",
+                                    self.selected.len()
+                                );
+                            }
+                            if opt_action_btn(ui, "Seleccionar hendidos", Color32::from_rgb(0xe5, 0x00, 0x7d)) {
+                                self.selected.clear();
+                                let fold_rgb = StrokeKind::Fold.default_rgb();
+                                for s in &self.doc.segments {
+                                    if s.kind == StrokeKind::Fold || s.effective_rgb() == fold_rgb {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                                self.status = format!(
+                                    "{} trazo(s) de hendido (rojo) seleccionado(s).",
+                                    self.selected.len()
+                                );
+                            }
+                            if opt_action_btn(ui, "Seleccionar guías", Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                self.selected.clear();
+                                for g in &self.doc.guides {
+                                    self.selected.insert(g.id);
+                                }
+                                self.status = format!(
+                                    "{} guía(s) seleccionada(s). Pulsa D/Supr para borrarlas o G/R para mover/rotar.",
+                                    self.selected.len()
+                                );
+                            }
+                            if opt_action_btn(ui, "Seleccionar círculos", Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.selected.clear();
+                                let circles = geometry::detect_circles(&self.doc);
+                                for c in &circles {
+                                    for &sid in &c.seg_ids {
+                                        self.selected.insert(sid);
+                                    }
+                                }
+                                self.status = format!(
+                                    "{} círculo(s) seleccionado(s) ({} trazos).",
+                                    circles.len(),
                                     self.selected.len()
                                 );
                             }
