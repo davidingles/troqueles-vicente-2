@@ -8003,6 +8003,16 @@ impl eframe::App for CadApp {
                                     self.selected.len()
                                 );
                             }
+                            if opt_action_btn(ui, "Seleccionar textos", Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.selected.clear();
+                                for txt in &self.doc.texts {
+                                    self.selected.insert(txt.id);
+                                }
+                                self.status = format!(
+                                    "{} texto(s) seleccionado(s). Pulsa D/Supr para borrarlos o cambia su color/tamaño en Texto.",
+                                    self.selected.len()
+                                );
+                            }
                         }
                         Tool::Dimension => {
                             if opt_mode_btn(
