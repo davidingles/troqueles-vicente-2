@@ -41,6 +41,7 @@ pub enum Tool {
     StrokeColor,
     Guide,
     Parallel,
+    Mediatriz,
     Mirror,
     Array,
     Group,
@@ -75,6 +76,7 @@ impl Tool {
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
+            Tool::Mediatriz => "Mediatriz",
             Tool::Mirror => "Espejo",
             Tool::Array => "Rotar",
             Tool::Group => "Grupo",
@@ -110,6 +112,7 @@ impl Tool {
                 | Tool::Handle
                 | Tool::StrokeColor
                 | Tool::Parallel
+                | Tool::Mediatriz
                 | Tool::Mirror
                 | Tool::Array
                 | Tool::Tangent
@@ -136,6 +139,7 @@ impl Tool {
             Tool::Pencil => Some("N"),
             Tool::Circle => Some("C"),
             Tool::Mirror => Some("O"),
+            Tool::Mediatriz => Some("W"),
             Tool::Array => Some("R"),
             Tool::SmartTrim => Some("T"),
             Tool::Intersect => Some("I"),
@@ -162,6 +166,7 @@ impl Tool {
             Tool::StrokeColor => Color32::from_rgb(0xa7, 0x8b, 0xfa),
             Tool::Guide => Color32::from_rgb(0x2d, 0xd4, 0xbf),
             Tool::Parallel => Color32::from_rgb(0x81, 0x8c, 0xf8),
+            Tool::Mediatriz => Color32::from_rgb(0x2d, 0xd4, 0xbf),
             Tool::Mirror => Color32::from_rgb(0xc0, 0x84, 0xfc),
             Tool::Array => Color32::from_rgb(0x34, 0xd3, 0x99),
             Tool::Group => Color32::from_rgb(0x4a, 0xde, 0x80),
@@ -196,6 +201,7 @@ impl Tool {
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
+            Tool::Mediatriz => "Mediatriz (W)",
             Tool::Mirror => "Espejo (O)",
             Tool::Array => "Rotar (R) / Array (R×2)",
             Tool::Group => "Grupo (Ctrl+G)",
@@ -2429,6 +2435,12 @@ impl CadApp {
             }
             return;
         }
+        // W: Mediatriz (guía paralela justo en medio del vector más cercano y su paralela en el lado del puntero)
+        if !shift && ctx.input(|i| i.key_pressed(Key::W)) {
+            self.set_tool(Tool::Mediatriz);
+            self.status = "Mediatriz (W): haz clic junto a un vector para crear una guía paralela en medio de él y su paralela en ese lado.".into();
+            return;
+        }
         // O: Espejo (O×2 alterna Vertical / Horizontal)
         if !shift && ctx.input(|i| i.key_pressed(Key::O)) {
             if self.tool != Tool::Mirror {
@@ -3343,6 +3355,21 @@ impl CadApp {
                 self.doc.add_guide(ori);
                 self.status = "Guía infinita añadida (Espacio: alternar H/V).".into();
             }
+            Tool::Mediatriz => {
+                if let Some(m) = geometry::find_mediatriz_guide(&self.doc, world_raw) {
+                    self.doc.push_undo();
+                    self.doc.add_guide(m.guide);
+                    self.status = format!(
+                        "Mediatriz (W): guía creada en el centro (separación {:.1} mm · mitad {:.1} mm).",
+                        m.dist_mm,
+                        m.dist_mm * 0.5
+                    );
+                } else {
+                    self.status =
+                        "Mediatriz (W): no se encontró ninguna paralela en ese lado del vector más cercano."
+                            .into();
+                }
+            }
             Tool::Parallel => {
                 match self.draft.clone() {
                     Some(Draft::ParallelContour {
@@ -4106,6 +4133,61 @@ impl CadApp {
                 };
                 draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.3, Color32::from_rgb(0x93, 0xc5, 0xfd)), 7.0, 5.0);
                 p.text(s0 + EguiVec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.5), Color32::from_rgb(0x93, 0xc5, 0xfd));
+                return;
+            }
+            Tool::Mediatriz => {
+                let teal = Color32::from_rgb(0x2d, 0xd4, 0xbf);
+                let guide_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                let raw_pt = self.last_world_mouse;
+                if let Some(m) = geometry::find_mediatriz_guide(&self.doc, raw_pt) {
+                    // Highlight both matched parallel vectors
+                    for id in [m.seg_a_id, m.seg_b_id] {
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            let s = &self.doc.segments[idx];
+                            let a = self.cam.world_to_screen(canvas_rect, s.p1);
+                            let b = self.cam.world_to_screen(canvas_rect, s.p2);
+                            p.line_segment(
+                                [a, b],
+                                Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 85)),
+                            );
+                            p.line_segment([a, b], Stroke::new(2.2_f32, teal));
+                        }
+                    }
+                    // Draw dashed preview of the midpoint infinite guide
+                    let (g_orig, g_dir_w) = crate::model::Guide {
+                        id: 0,
+                        orientation: m.guide,
+                    }
+                    .line_def();
+                    let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
+                    let dir_s = EguiVec2::new(g_dir_w.x as f32, -(g_dir_w.y as f32));
+                    let _ = g_orig;
+                    draw_dashed_line(
+                        &p,
+                        s0 - dir_s * diag,
+                        s0 + dir_s * diag,
+                        Stroke::new(1.8_f32, guide_col),
+                        8.0,
+                        5.0,
+                    );
+                    p.circle_filled(s0, 3.8, guide_col);
+                    p.text(
+                        s0 + EguiVec2::new(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("Mediatriz · {:.1} mm (mitad {:.1} mm)", m.dist_mm, m.dist_mm * 0.5),
+                        FontId::proportional(11.8),
+                        guide_col,
+                    );
+                } else {
+                    let s0 = self.cam.world_to_screen(canvas_rect, raw_pt);
+                    p.text(
+                        s0 + EguiVec2::new(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        "Sin paralela en este lado",
+                        FontId::proportional(11.5),
+                        Color32::from_rgb(0xfb, 0x71, 0x85),
+                    );
+                }
                 return;
             }
             Tool::Mirror => {
@@ -6779,7 +6861,7 @@ impl eframe::App for CadApp {
                 let all_tools = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
                     Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
-                    Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
+                    Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
                 ];
@@ -7332,6 +7414,7 @@ impl eframe::App for CadApp {
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
+                        Tool::Mediatriz => "Mediatriz (W): sitúa el puntero en el lado deseado del vector más cercano y haz clic para crear una guía paralela justo en medio de ambas líneas.",
                         Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",

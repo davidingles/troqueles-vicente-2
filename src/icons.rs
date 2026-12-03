@@ -184,6 +184,21 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_stroke(c, r * 0.88, s);
             painter.circle_stroke(c, r * 0.44, thin);
         }
+        Tool::Mediatriz => {
+            // Two solid parallel vertical lines + dashed midpoint guide line right in the middle
+            let x_l = c.x - r * 0.72;
+            let x_r = c.x + r * 0.72;
+            let y0 = c.y - r * 0.82;
+            let y1 = c.y + r * 0.82;
+            painter.line_segment([Pos2::new(x_l, y0), Pos2::new(x_l, y1)], s);
+            painter.line_segment([Pos2::new(x_r, y0), Pos2::new(x_r, y1)], s);
+            let dash_s = Stroke::new(1.7_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+            for k in 0..4 {
+                let dy0 = y0 + (k as f32) * (r * 0.45);
+                let dy1 = (dy0 + r * 0.25).min(y1);
+                painter.line_segment([Pos2::new(c.x, dy0), Pos2::new(c.x, dy1)], dash_s);
+            }
+        }
         Tool::Mirror => {
             // Crisp dashed vertical mirror axis + solid original triangle (left) + outlined mirrored triangle (right)
             let axis_s = Stroke::new(1.5_f32, dim.color);

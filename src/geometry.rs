@@ -2431,6 +2431,154 @@ pub fn chain_parallel_dimensions(doc: &Document, a: Vec2, b: Vec2) -> (bool, Vec
     (is_horiz, dims)
 }
 
+/// Result of the `Mediatriz` (W) tool: nearest vector, its parallel on the pointer's side,
+/// and the midpoint infinite guide between them.
+#[derive(Debug, Clone, Copy)]
+pub struct MediatrizMatch {
+    pub seg_a_id: u64,
+    pub seg_b_id: u64,
+    pub guide: GuideOrientation,
+    pub dist_mm: f64,
+    pub mid_pt: Vec2,
+}
+
+/// Finds the nearest segment to `cursor`, locates its closest parallel segment on the side
+/// of that segment where `cursor` lies, and returns a `GuideOrientation` centered midway
+/// between both parallel lines.
+pub fn find_mediatriz_guide(doc: &Document, cursor: Vec2) -> Option<MediatrizMatch> {
+    // 1. Find nearest non-degenerate segment to cursor
+    let mut nearest: Option<(f64, &Segment)> = None;
+    for s in &doc.segments {
+        if s.length() < 1e-4 {
+            continue;
+        }
+        let d = dist_point_to_segment(cursor, s.p1, s.p2);
+        if nearest.map_or(true, |(best_d, _)| d < best_d) {
+            nearest = Some((d, s));
+        }
+    }
+    let (_, seg_a) = nearest?;
+
+    let a_len = seg_a.length();
+    let dir = seg_a.p2.sub(seg_a.p1).scale(1.0 / a_len);
+    let n = Vec2::new(-dir.y, dir.x);
+    let cursor_signed = cursor.sub(seg_a.p1).dot(n);
+    let side_n = if cursor_signed.abs() >= 1e-6 {
+        n.scale(cursor_signed.signum())
+    } else {
+        // Cursor sits virtually on seg_a: pick the nearest parallel on either side
+        n
+    };
+    let require_side = cursor_signed.abs() >= 1e-6;
+    let t_cursor = cursor.sub(seg_a.p1).dot(dir);
+
+    // Parallelism tolerance: sin(2 deg) ~= 0.0349
+    const PARALLEL_SIN_TOL: f64 = 0.035;
+    const MIN_SEP_MM: f64 = 0.2;
+
+    // Candidate ranking:
+    // tier 0: parallel on pointer's side AND covers t_cursor along dir
+    // tier 1: parallel on pointer's side AND overlaps seg_a along dir
+    // tier 2: parallel on pointer's side anywhere along dir
+    let mut best: Option<(u8, f64, f64, &Segment, f64, Vec2)> = None;
+
+    for s in &doc.segments {
+        if s.id == seg_a.id {
+            continue;
+        }
+        let s_len = s.length();
+        if s_len < 1e-4 {
+            continue;
+        }
+        let s_dir = s.p2.sub(s.p1).scale(1.0 / s_len);
+        if dir.cross(s_dir).abs() > PARALLEL_SIN_TOL {
+            continue;
+        }
+
+        let signed_d = s.midpoint().sub(seg_a.p1).dot(side_n);
+        let (eff_d, eff_normal) = if require_side {
+            if signed_d <= MIN_SEP_MM {
+                continue;
+            }
+            (signed_d, side_n)
+        } else {
+            if signed_d.abs() <= MIN_SEP_MM {
+                continue;
+            }
+            (signed_d.abs(), side_n.scale(signed_d.signum()))
+        };
+
+        let t0 = s.p1.sub(seg_a.p1).dot(dir);
+        let t1 = s.p2.sub(seg_a.p1).dot(dir);
+        let b_min = t0.min(t1);
+        let b_max = t0.max(t1);
+
+        let covers_cursor = t_cursor >= b_min - 1.0 && t_cursor <= b_max + 1.0;
+        let overlaps_seg_a = b_max > 1e-3 && b_min < a_len - 1e-3;
+        let tier = if covers_cursor {
+            0
+        } else if overlaps_seg_a {
+            1
+        } else {
+            2
+        };
+
+        let long_dist = if t_cursor < b_min {
+            b_min - t_cursor
+        } else if t_cursor > b_max {
+            t_cursor - b_max
+        } else {
+            0.0
+        };
+
+        let is_better = match best {
+            None => true,
+            Some((bt, bd, bl, _, _, _)) => {
+                if tier != bt {
+                    tier < bt
+                } else if (eff_d - bd).abs() > 0.1 {
+                    eff_d < bd
+                } else {
+                    long_dist < bl
+                }
+            }
+        };
+
+        if is_better {
+            best = Some((tier, eff_d, long_dist, s, eff_d, eff_normal));
+        }
+    }
+
+    let (_, _, _, seg_b, dist_mm, eff_normal) = best?;
+    let mid_pt = seg_a
+        .p1
+        .add(dir.scale(t_cursor))
+        .add(eff_normal.scale(dist_mm * 0.5));
+
+    let guide = if dir.y.abs() <= 1e-4 {
+        GuideOrientation::Horizontal(mid_pt.y)
+    } else if dir.x.abs() <= 1e-4 {
+        GuideOrientation::Vertical(mid_pt.x)
+    } else {
+        let mut angle_deg = dir.y.atan2(dir.x).to_degrees();
+        if angle_deg < 0.0 {
+            angle_deg += 180.0;
+        }
+        GuideOrientation::Angled {
+            origin: mid_pt,
+            angle_deg,
+        }
+    };
+
+    Some(MediatrizMatch {
+        seg_a_id: seg_a.id,
+        seg_b_id: seg_b.id,
+        guide,
+        dist_mm,
+        mid_pt,
+    })
+}
+
 /// Ramer-Douglas-Peucker simplification for freehand pencil strokes (tolerance `eps` in mm).
 pub fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
     if pts.len() <= 2 || eps <= 1e-6 {
@@ -3182,5 +3330,51 @@ mod tests {
         // Trimmed at y = 0 (everything above collision erased) and extended 50,000 mm downward from y=-10!
         assert!(y_max.abs() < 1e-4, "Expected upper end at collision y=0, got {y_max}");
         assert!((y_min - (-50_010.0)).abs() < 1e-2, "Expected lower end at -50010 mm, got {y_min}");
+    }
+
+    #[test]
+    fn mediatriz_finds_parallel_on_cursor_side_vertical_horizontal_and_angled() {
+        let mut doc = Document::new();
+        // Three vertical lines at x = 0, x = 100, x = 300 (height 0..200)
+        let v0 = doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 200.0), StrokeKind::Cut, None, None).unwrap();
+        let v1 = doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 200.0), StrokeKind::Fold, None, None).unwrap();
+        let v2 = doc.add_segment(Vec2::new(300.0, 0.0), Vec2::new(300.0, 200.0), StrokeKind::Cut, None, None).unwrap();
+
+        // Cursor just to the LEFT of v1 -> nearest is v1, parallel on left is v0 -> vertical guide at x = 50
+        let m_left = find_mediatriz_guide(&doc, Vec2::new(90.0, 100.0)).unwrap();
+        assert_eq!(m_left.seg_a_id, v1);
+        assert_eq!(m_left.seg_b_id, v0);
+        assert!((m_left.dist_mm - 100.0).abs() < 1e-4);
+        match m_left.guide {
+            GuideOrientation::Vertical(x) => assert!((x - 50.0).abs() < 1e-4),
+            other => panic!("Expected Vertical guide at x=50, got {:?}", other),
+        }
+
+        // Cursor just to the RIGHT of v1 -> nearest is v1, parallel on right is v2 -> vertical guide at x = 200
+        let m_right = find_mediatriz_guide(&doc, Vec2::new(115.0, 100.0)).unwrap();
+        assert_eq!(m_right.seg_a_id, v1);
+        assert_eq!(m_right.seg_b_id, v2);
+        assert!((m_right.dist_mm - 200.0).abs() < 1e-4);
+        match m_right.guide {
+            GuideOrientation::Vertical(x) => assert!((x - 200.0).abs() < 1e-4),
+            other => panic!("Expected Vertical guide at x=200, got {:?}", other),
+        }
+
+        // Cursor to the LEFT of v0 -> no parallel on the left side -> None
+        assert!(find_mediatriz_guide(&doc, Vec2::new(-10.0, 100.0)).is_none());
+
+        // Angled parallel lines at 45 degrees separated by sqrt(2)*10 mm
+        let mut doc2 = Document::new();
+        doc2.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 100.0), StrokeKind::Cut, None, None);
+        doc2.add_segment(Vec2::new(0.0, 20.0), Vec2::new(100.0, 120.0), StrokeKind::Cut, None, None);
+        let m_ang = find_mediatriz_guide(&doc2, Vec2::new(50.0, 52.0)).unwrap();
+        match m_ang.guide {
+            GuideOrientation::Angled { origin, angle_deg } => {
+                assert!((angle_deg - 45.0).abs() < 1e-3);
+                // Line y = x + 10 -> origin.y - origin.x == 10
+                assert!(((origin.y - origin.x) - 10.0).abs() < 1e-3);
+            }
+            other => panic!("Expected Angled guide, got {:?}", other),
+        }
     }
 }
