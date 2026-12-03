@@ -3404,9 +3404,13 @@ impl CadApp {
             Tool::Mediatriz => {
                 if let Some(m) = geometry::find_mediatriz_guide(&self.doc, world_raw) {
                     self.doc.push_undo();
-                    self.doc.add_guide(m.guide);
+                    let gid = self.doc.add_guide(m.guide);
+                    self.selected.clear();
+                    self.selected.insert(gid);
+                    self.last_tool = Some(Tool::Mediatriz);
+                    self.tool = Tool::Select;
                     self.status = format!(
-                        "Mediatriz (W): guía creada en el centro (separación {:.1} mm · mitad {:.1} mm).",
+                        "Mediatriz (W): guía confirmada en el centro (separación {:.1} mm · mitad {:.1} mm).",
                         m.dist_mm,
                         m.dist_mm * 0.5
                     );
