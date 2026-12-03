@@ -4513,6 +4513,11 @@ impl CadApp {
                         let b = self.cam.world_to_screen(canvas_rect, s.p2);
                         p.line_segment([a, b], Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 80)));
                         p.line_segment([a, b], Stroke::new(2.2_f32, cyan));
+                    } else if let Some(g) = self.doc.guides.iter().find(|g| g.id == seg_id) {
+                        let (gp, gv) = g.line_def();
+                        let gs = self.cam.world_to_screen(canvas_rect, gp);
+                        let gdir = EguiVec2::new(gv.x as f32, -(gv.y as f32));
+                        draw_dashed_line(&p, gs - gdir * diag, gs + gdir * diag, Stroke::new(2.0_f32, cyan), 7.0, 4.0);
                     }
                     let sf = self.cam.world_to_screen(canvas_rect, foot);
                     let n_s = EguiVec2::new(normal.x as f32, -(normal.y as f32));
@@ -4658,6 +4663,11 @@ impl CadApp {
                     let sb = self.cam.world_to_screen(canvas_rect, s.p2);
                     p.line_segment([sa, sb], Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, 70)));
                     p.line_segment([sa, sb], Stroke::new(1.8_f32, cyan));
+                } else if let Some(g) = self.doc.guides.iter().find(|g| g.id == *base_seg_id) {
+                    let (gp, gv) = g.line_def();
+                    let gs = self.cam.world_to_screen(canvas_rect, gp);
+                    let gdir = EguiVec2::new(gv.x as f32, -(gv.y as f32));
+                    draw_dashed_line(&p, gs - gdir * diag, gs + gdir * diag, Stroke::new(1.8_f32, cyan), 7.0, 4.0);
                 }
                 let proj = self.last_world_mouse.sub(*origin).dot(*normal);
                 let sign = if proj >= 0.0 { 1.0 } else { -1.0 };
@@ -6660,6 +6670,16 @@ impl CadApp {
                 let dir = ab.scale(1.0 / l2.sqrt());
                 let normal = Vec2::new(-dir.y, dir.x);
                 best = Some((d, s.id, foot, normal));
+            }
+        }
+        for g in &self.doc.guides {
+            let (p0, dir) = g.line_def();
+            let t = pt.sub(p0).dot(dir);
+            let foot = p0.add(dir.scale(t));
+            let d = pt.dist(foot);
+            if best.map_or(true, |(bd, _, _, _)| d < bd) {
+                let normal = Vec2::new(-dir.y, dir.x);
+                best = Some((d, g.id, foot, normal));
             }
         }
         best.map(|(_, id, foot, normal)| (id, foot, normal))
