@@ -8,7 +8,9 @@ use crate::fold_3d::{self, BoardMaterial, FoldedMesh3D};
 use crate::geometry;
 use crate::icons;
 use crate::io_cad;
+use crate::library::{self, BoardCode, LibraryState, LIBRARY_CATEGORIES};
 use crate::model::{Camera2D, Dimension, DimensionKind, Document, GuideOrientation, StrokeKind, Vec2};
+use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
 use crate::spatial::{SnapResult, SpatialIndex};
@@ -525,6 +527,8 @@ pub struct CadApp {
     pub text_apply_all: bool,
     pub text_editing: Option<TextEditState>,
     pub mediatriz_mode: MediatrizMode,
+    pub parts: PartsState,
+    pub library: LibraryState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,6 +669,8 @@ impl Default for CadApp {
             text_apply_all: false,
             text_editing: None,
             mediatriz_mode: MediatrizMode::Guide,
+            parts: PartsState::default(),
+            library: LibraryState::default(),
         }
     }
 }
@@ -7175,6 +7181,8 @@ impl eframe::App for CadApp {
             ctx.request_repaint();
         }
 
+        self.parts.sync_external_doc_change(self.doc.revision);
+
         // Recompute planar faces / hinges / auto-dims ONLY when geometry revision changes (0 ms idle!)
         // In drawing mode, do NOT auto-assign BASE / Apoyo when closing a contour.
         self.planar
@@ -7186,6 +7194,10 @@ impl eframe::App for CadApp {
         if self.picking_base && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.picking_base = false;
             self.status = "Selección de Base cancelada.".into();
+        }
+        if self.parts.picking_face && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.parts.picking_face = false;
+            self.status = "Selección de área para piezas cancelada.".into();
         }
 
         self.handle_shortcuts(ctx);
@@ -9039,6 +9051,11 @@ impl eframe::App for CadApp {
             });
 
         // ====================================================================
+        // FIXED LEFT VERTICAL DOCK: BIBLIOTECA + CAMBIAR PIEZAS
+        // ====================================================================
+        self.show_left_vertical_dock(ctx);
+
+        // ====================================================================
         // OPTIONAL SPLIT-SCREEN 3D PANEL (when ViewMode::Split)
         // ====================================================================
         if self.view_mode == ViewMode::Split {
@@ -9089,7 +9106,7 @@ impl eframe::App for CadApp {
 
                 // Native Windows hardware crosshair cursor (0 ms latency!)
                 if response.hovered() {
-                    ctx.set_cursor_icon(if self.picking_base {
+                    ctx.set_cursor_icon(if self.picking_base || self.parts.picking_face {
                         CursorIcon::PointingHand
                     } else {
                         CursorIcon::Crosshair
@@ -9154,6 +9171,9 @@ impl eframe::App for CadApp {
                     if self.picking_base {
                         self.picking_base = false;
                         self.status = "Selección de Base cancelada.".into();
+                    } else if self.parts.picking_face {
+                        self.parts.picking_face = false;
+                        self.status = "Selección de área para piezas cancelada.".into();
                     } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
                         // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
                         self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
@@ -9646,6 +9666,7 @@ impl eframe::App for CadApp {
                     )
                 );
                 let marquee_tool = !self.picking_base
+                    && !self.parts.picking_face
                     && !is_ruler_drag
                     && !is_parallel_repeat
                     && !is_dim_modal
@@ -9765,6 +9786,7 @@ impl eframe::App for CadApp {
 
                 // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
                 let pencil_active = !self.picking_base
+                    && !self.parts.picking_face
                     && self.tool == Tool::Pencil
                     && !is_ruler_drag
                     && !matches!(self.draft, Some(Draft::PenBezier { .. }));
@@ -9866,6 +9888,25 @@ impl eframe::App for CadApp {
                             } else {
                                 self.status = "Haz clic dentro de una cara cerrada para fijar la BASE.".into();
                             }
+                        } else if self.parts.picking_face {
+                            if let Some(fid) = self.planar.face_at_point(raw) {
+                                if let Some(face) = self.planar.faces.iter().find(|f| f.id == fid) {
+                                    let c = face.centroid;
+                                    let lbl = face.label.clone();
+                                    self.parts.selected_face_centroid = Some(c);
+                                    self.parts.picking_face = false;
+                                    if let Some(draft) = self.parts.draft_op.as_mut() {
+                                        draft.target_face_centroid = Some(c);
+                                        self.apply_parts_rebuild();
+                                    }
+                                    self.status = format!(
+                                        "Área seleccionada para piezas: «{}». Elige una variación a la izquierda.",
+                                        lbl
+                                    );
+                                }
+                            } else {
+                                self.status = "Haz clic dentro de una cara cerrada para seleccionarla.".into();
+                            }
                         } else if self.tool == Tool::Zoom {
                             let factor = if alt || shift { 1.0 / 1.4 } else { 1.4 };
                             self.cam.zoom_at(canvas_rect, sp, factor);
@@ -9896,12 +9937,48 @@ impl eframe::App for CadApp {
                     canvas_rect,
                     &self.cam,
                     &self.planar,
-                    self.show_faces || self.picking_base,
-                    self.show_area_names,
+                    self.show_faces || self.picking_base || self.parts.picking_face,
+                    self.show_area_names || self.parts.picking_face,
                     self.area_name_size,
                     self.dims_mode,
                     self.dims_font_size,
                 );
+                {
+                    let hover_faces: Vec<usize> = if let Some(hk) = self.parts.hover_kind {
+                        parts::affected_faces_for_hover(
+                            &self.planar,
+                            hk,
+                            self.parts.selected_face_centroid,
+                        )
+                    } else if self.parts.draft_op.is_some() {
+                        self.parts
+                            .draft_op
+                            .as_ref()
+                            .map(|d| {
+                                parts::affected_faces_for_hover(
+                                    &self.planar,
+                                    d.kind,
+                                    d.target_face_centroid,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let picking_hover = if self.parts.picking_face && self.mouse_over_canvas {
+                        self.planar.face_at_point(self.last_world_mouse)
+                    } else {
+                        None
+                    };
+                    renderer_2d::draw_parts_highlight_overlay(
+                        &painter,
+                        canvas_rect,
+                        &self.cam,
+                        &self.planar,
+                        &hover_faces,
+                        picking_hover,
+                    );
+                }
                 if matches!(self.tool, Tool::Line | Tool::Pen) && !self.doc.bezier_paths.is_empty() {
                     self.draw_persistent_spline_handles(&painter, canvas_rect, hovered_spline_handle);
                 }
@@ -9972,8 +10049,1114 @@ impl eframe::App for CadApp {
             });
 
         self.show_fase4_modals(ctx);
+        self.show_part_options_window(ctx);
 
         let cpu_ms = update_start.elapsed().as_secs_f32() * 1000.0;
         self.cpu_ms_smooth = self.cpu_ms_smooth * 0.85 + cpu_ms * 0.15;
+    }
+}
+
+impl CadApp {
+    fn apply_parts_rebuild(&mut self) {
+        parts::rebuild_doc_from_parts(&mut self.doc, &mut self.parts, self.preferred_base_pt);
+        self.spatial.ensure_fresh(&self.doc);
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+        if let Some(err) = &self.parts.error_msg {
+            self.status = err.clone();
+        } else if let Some(msg) = &self.parts.status_msg {
+            self.status = msg.clone();
+        }
+    }
+
+    fn commit_draft_part(&mut self) {
+        if let Some(draft) = self.parts.draft_op.take() {
+            self.parts.last_params.insert(draft.kind, draft.params.clone());
+            if self.parts.error_msg.is_none() && draft.kind != PartKind::Original {
+                self.parts.applied_ops.push(draft);
+            }
+            self.apply_parts_rebuild();
+        }
+    }
+
+    fn cancel_draft_part(&mut self) {
+        if self.parts.draft_op.take().is_some() {
+            if self.parts.applied_ops.is_empty() {
+                if let Some(base) = self.parts.base_doc.take() {
+                    self.doc.segments = base.segments;
+                    self.doc.guides = base.guides;
+                    self.doc.bezier_paths = base.bezier_paths;
+                    self.doc.dimensions = base.dimensions;
+                    self.doc.fills = base.fills;
+                    self.doc.texts = base.texts;
+                    self.doc.next_id = base.next_id;
+                    self.doc.mark_changed();
+                    self.spatial.ensure_fresh(&self.doc);
+                    self.planar
+                        .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+                    if self.view_mode != ViewMode::Mode2D {
+                        self.ensure_mesh_3d();
+                    }
+                }
+                self.parts.active_kind = PartKind::Original;
+            } else {
+                self.parts.active_kind = self
+                    .parts
+                    .applied_ops
+                    .last()
+                    .map(|op| op.kind)
+                    .unwrap_or(PartKind::Original);
+                self.apply_parts_rebuild();
+            }
+            self.parts.error_msg = None;
+            self.status = "Variación de pieza cancelada.".into();
+        }
+    }
+
+    fn select_part_card(&mut self, kind: PartKind) {
+        if self.doc.segments.is_empty() {
+            self.status = "Carga o dibuja un troquel primero para aplicar variaciones de piezas.".into();
+            return;
+        }
+
+        // Commit any in-progress draft when switching to another non-Original card
+        if kind != PartKind::Original && self.parts.draft_op.is_some() {
+            self.commit_draft_part();
+        }
+
+        if kind == PartKind::Original {
+            if let Some(base) = self.parts.base_doc.take() {
+                self.doc.push_undo();
+                self.doc.segments = base.segments;
+                self.doc.guides = base.guides;
+                self.doc.bezier_paths = base.bezier_paths;
+                self.doc.dimensions = base.dimensions;
+                self.doc.fills = base.fills;
+                self.doc.texts = base.texts;
+                self.doc.next_id = base.next_id;
+                self.doc.mark_changed();
+                self.spatial.ensure_fresh(&self.doc);
+                self.planar
+                    .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+            }
+            self.parts.applied_ops.clear();
+            self.parts.draft_op = None;
+            self.parts.active_kind = PartKind::Original;
+            self.parts.error_msg = None;
+            self.parts.status_msg = Some("Geometría original restaurada.".into());
+            self.status = "Geometría original restaurada.".into();
+            return;
+        }
+
+        // Capture pristine base document on first part variation
+        if self.parts.base_doc.is_none() {
+            self.doc.push_undo();
+            self.parts.base_doc = Some(self.doc.clone());
+        }
+
+        self.parts.active_kind = kind;
+        let saved = self.parts.last_params.get(&kind);
+        let (params, _) = parts::compute_part_settings(
+            &self.planar,
+            kind,
+            saved,
+            self.parts.selected_face_centroid,
+        );
+        let op = AppliedPartOp {
+            kind,
+            target_face_centroid: self.parts.selected_face_centroid,
+            params,
+        };
+
+        if kind == PartKind::TearStrip {
+            self.parts.applied_ops.push(op);
+            self.parts.draft_op = None;
+            self.apply_parts_rebuild();
+        } else {
+            self.parts.draft_op = Some(op);
+            self.apply_parts_rebuild();
+        }
+    }
+
+    fn load_library_entry(&mut self, entry_idx: usize) {
+        let meta = match self.library.entries.get(entry_idx) {
+            Some(m) => (m.num, m.display_name.clone(), m.board_code),
+            None => return,
+        };
+        match self.library.load_document(entry_idx) {
+            Ok(new_doc) => {
+                self.doc.push_undo();
+                self.doc.segments = new_doc.segments;
+                self.doc.guides = new_doc.guides;
+                self.doc.bezier_paths = new_doc.bezier_paths;
+                self.doc.dimensions = new_doc.dimensions;
+                self.doc.fills = new_doc.fills;
+                self.doc.texts = new_doc.texts;
+                self.doc.next_id = new_doc.next_id;
+                self.doc.mark_changed();
+
+                self.selected.clear();
+                self.draft = None;
+                self.preferred_base_pt = None;
+                self.board_thickness_mm = meta.2.thickness_mm();
+                self.parts.reset_all();
+                self.library.active_model_num = Some(meta.0);
+
+                self.spatial.ensure_fresh(&self.doc);
+                self.planar
+                    .ensure_updated_with_auto_base(&self.doc, None, true);
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+                self.pending_fit = true;
+                self.status = format!(
+                    "Modelo cargado: {} ({} · {}).",
+                    meta.1,
+                    meta.2.code(),
+                    meta.2.thickness_label()
+                );
+            }
+            Err(err) => {
+                self.status = format!("No se pudo cargar {}: {}", meta.1, err);
+            }
+        }
+    }
+
+    fn show_left_vertical_dock(&mut self, ctx: &egui::Context) {
+        self.library.ensure_loaded();
+
+        let light = self.light_mode;
+        let panel_bg = if light {
+            Color32::from_rgb(0xf8, 0xfa, 0xfc)
+        } else {
+            Color32::from_rgb(0x0f, 0x17, 0x24)
+        };
+        let panel_border = if light {
+            Color32::from_rgb(0xd1, 0xd9, 0xe6)
+        } else {
+            Color32::from_rgb(0x1e, 0x29, 0x3b)
+        };
+
+        self.parts.hover_kind = None;
+        let mut clicked_part: Option<PartKind> = None;
+        let mut clicked_lib_idx: Option<usize> = None;
+        let mut toggle_fav_num: Option<u64> = None;
+        let mut need_thumb_indices: Vec<usize> = Vec::new();
+
+        // ====================================================================
+        // PANEL IZQUIERDO FIJO: CAMBIAR PIEZAS
+        // ====================================================================
+        egui::SidePanel::left("cad_parts_left_panel")
+            .resizable(false)
+            .exact_width(248.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(panel_bg)
+                    .stroke(Stroke::new(1.0_f32, panel_border))
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
+            )
+            .show(ctx, |ui| {
+                self.render_cambiar_piezas_section(ui, &mut clicked_part);
+            });
+
+        // ====================================================================
+        // PANEL DERECHO FIJO: BIBLIOTECA (solo previsualización 2D)
+        // ====================================================================
+        egui::SidePanel::right("cad_library_right_panel")
+            .resizable(true)
+            .default_width(268.0)
+            .min_width(228.0)
+            .max_width(380.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(panel_bg)
+                    .stroke(Stroke::new(1.0_f32, panel_border))
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
+            )
+            .show(ctx, |ui| {
+                self.render_biblioteca_section(
+                    ui,
+                    &mut clicked_lib_idx,
+                    &mut toggle_fav_num,
+                    &mut need_thumb_indices,
+                );
+            });
+
+        // Lazy 2D thumbnail generation (fast, 4 per frame)
+        let mut built_any = false;
+        for idx in need_thumb_indices.into_iter().take(4) {
+            if self.library.ensure_thumb(idx) {
+                built_any = true;
+            }
+        }
+        if built_any {
+            ctx.request_repaint();
+        }
+
+        if let Some(num) = toggle_fav_num {
+            self.library.toggle_favorite(num);
+        }
+        if let Some(idx) = clicked_lib_idx {
+            self.load_library_entry(idx);
+        }
+        if let Some(kind) = clicked_part {
+            self.select_part_card(kind);
+        }
+    }
+
+    fn render_biblioteca_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        clicked_lib_idx: &mut Option<usize>,
+        toggle_fav_num: &mut Option<u64>,
+        need_thumb_indices: &mut Vec<usize>,
+    ) {
+        let light = self.light_mode;
+        let title_col = if light {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        } else {
+            Color32::from_rgb(0xf1, 0xf5, 0xf9)
+        };
+        let muted_col = if light {
+            Color32::from_rgb(0x64, 0x74, 0x8b)
+        } else {
+            Color32::from_rgb(0x94, 0xa3, 0xb8)
+        };
+        let card_bg = if light {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        } else {
+            Color32::from_rgb(0x14, 0x1e, 0x2e)
+        };
+        let card_hover_bg = if light {
+            Color32::from_rgb(0xf0, 0xf9, 0xff)
+        } else {
+            Color32::from_rgb(0x19, 0x27, 0x3b)
+        };
+        let card_active_bg = if light {
+            Color32::from_rgb(0xe8, 0xf7, 0xfd)
+        } else {
+            Color32::from_rgb(0x0c, 0x2a, 0x3e)
+        };
+        let card_border = if light {
+            Color32::from_rgb(0xe2, 0xe8, 0xf0)
+        } else {
+            Color32::from_rgb(0x25, 0x33, 0x47)
+        };
+        let active_blue = Color32::from_rgb(0x00, 0x7a, 0xff);
+        let active_cyan = Color32::from_rgb(0x00, 0x9e, 0xe3);
+        let chip_bg = if light {
+            Color32::from_rgb(0xf1, 0xf5, 0xf9)
+        } else {
+            Color32::from_rgb(0x16, 0x20, 0x32)
+        };
+        let chip_active_bg = if light {
+            Color32::from_rgb(0xe0, 0xf4, 0xfc)
+        } else {
+            Color32::from_rgb(0x0c, 0x2a, 0x3e)
+        };
+
+        // 1. Header row: "Biblioteca" + C1 C3 C5 C8 pills
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Biblioteca")
+                    .size(15.0)
+                    .strong()
+                    .color(title_col),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for &bc in BoardCode::ALL.iter().rev() {
+                    let selected = self.library.active_board == bc;
+                    let fill = if selected { active_blue } else { card_bg };
+                    let fg = if selected { Color32::WHITE } else { title_col };
+                    let stroke = if selected {
+                        Stroke::new(1.0_f32, active_blue)
+                    } else {
+                        Stroke::new(1.0_f32, card_border)
+                    };
+                    let btn = ui.add(
+                        egui::Button::new(RichText::new(bc.code()).size(10.5).strong().color(fg))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(5.0)
+                            .min_size(EguiVec2::new(28.0, 22.0)),
+                    );
+                    if btn
+                        .on_hover_text(format!("Cartón {} ({})", bc.code(), bc.thickness_label()))
+                        .clicked()
+                    {
+                        self.library.active_board = bc;
+                        self.library.visible_limit = 36;
+                        self.board_thickness_mm = bc.thickness_mm();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 2. Search bar
+        let search_resp = ui.add_sized(
+            [ui.available_width(), 28.0],
+            egui::TextEdit::singleline(&mut self.library.search)
+                .hint_text("🔍 Buscar por nombre o número"),
+        );
+        if search_resp.changed() {
+            self.library.visible_limit = 36;
+        }
+
+        ui.add_space(6.0);
+
+        // 3. Horizontal scrollable category chips
+        egui::ScrollArea::horizontal()
+            .id_salt("lib_cat_chips_scroll")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for &(slug, label) in &LIBRARY_CATEGORIES {
+                        let selected = self.library.active_category == slug;
+                        let fill = if selected { chip_active_bg } else { chip_bg };
+                        let fg = if selected { active_cyan } else { muted_col };
+                        let stroke = if selected {
+                            Stroke::new(1.0_f32, active_cyan)
+                        } else {
+                            Stroke::new(1.0_f32, card_border)
+                        };
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new(label).size(10.5).color(fg))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(12.0),
+                        );
+                        if btn.clicked() {
+                            self.library.active_category = slug.to_string();
+                            self.library.visible_limit = 36;
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // 4. Vertical scrollable list of model cards
+        let filtered = self.library.filtered_indices();
+        let total_filtered = filtered.len();
+        let limit = self.library.visible_limit.min(total_filtered);
+
+        egui::ScrollArea::vertical()
+            .id_salt("lib_models_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if total_filtered == 0 {
+                    let msg = if self.library.assets_dir.is_none() {
+                        "No se encontró la carpeta de catálogo en OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD/assets."
+                    } else if self.library.active_category == "FAVORITES" {
+                        "Todavía no has marcado troqueles como preferidos. Pulsa el corazón en cualquier tarjeta."
+                    } else {
+                        "No se encontraron modelos con ese filtro."
+                    };
+                    ui.label(RichText::new(msg).size(11.0).color(muted_col));
+                    return;
+                }
+
+                let card_w = ui.available_width();
+                let clip_rect = ui.clip_rect();
+
+                for &entry_idx in &filtered[..limit] {
+                    let entry = &self.library.entries[entry_idx];
+                    let num = entry.num;
+                    let is_active = self.library.active_model_num == Some(num);
+                    let is_fav = self.library.favorites.contains(&num);
+                    let title = entry.display_name.clone();
+                    let sub = entry.subtitle();
+
+                    let desired = EguiVec2::new(card_w, 108.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+
+                    let is_visible = rect.intersects(clip_rect.expand(180.0));
+                    if is_visible {
+                        if !self.library.thumb_cache.contains_key(&num) {
+                            need_thumb_indices.push(entry_idx);
+                        }
+
+                        let fill = if is_active {
+                            card_active_bg
+                        } else if resp.hovered() {
+                            card_hover_bg
+                        } else {
+                            card_bg
+                        };
+                        let stroke = if is_active {
+                            Stroke::new(1.6_f32, active_cyan)
+                        } else if resp.hovered() {
+                            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 150))
+                        } else {
+                            Stroke::new(1.0_f32, card_border)
+                        };
+
+                        let p = ui.painter();
+                        p.rect(rect, 9.0, fill, stroke, egui::StrokeKind::Inside);
+
+                        // Full-width 2D dieline preview (sin 3D)
+                        let preview_rect = Rect::from_min_max(
+                            Pos2::new(rect.min.x + 12.0, rect.min.y + 8.0),
+                            Pos2::new(rect.max.x - 28.0, rect.max.y - 36.0),
+                        );
+
+                        let thumb = self.library.thumb_cache.get(&num);
+                        library::draw_library_card_preview_2d(p, preview_rect, thumb);
+
+                        // Title & subtitle
+                        p.text(
+                            Pos2::new(rect.min.x + 10.0, rect.max.y - 24.0),
+                            Align2::LEFT_CENTER,
+                            &title,
+                            FontId::proportional(11.5),
+                            title_col,
+                        );
+                        p.text(
+                            Pos2::new(rect.min.x + 10.0, rect.max.y - 10.5),
+                            Align2::LEFT_CENTER,
+                            &sub,
+                            FontId::monospace(9.5),
+                            muted_col,
+                        );
+
+                        // Heart favorite button in top-right
+                        let heart_center = Pos2::new(rect.max.x - 15.0, rect.min.y + 15.0);
+                        let heart_rect =
+                            Rect::from_center_size(heart_center, EguiVec2::new(22.0, 22.0));
+                        let heart_resp =
+                            ui.interact(heart_rect, ui.id().with(("fav", num)), egui::Sense::click());
+                        library::draw_heart_icon(p, heart_center, 12.0, is_fav, muted_col);
+
+                        if heart_resp.hovered() || resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if heart_resp.clicked() {
+                            *toggle_fav_num = Some(num);
+                        } else if resp.clicked() {
+                            *clicked_lib_idx = Some(entry_idx);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                }
+
+                if total_filtered > limit {
+                    ui.add_space(2.0);
+                    if ui
+                        .add_sized(
+                            [card_w, 26.0],
+                            egui::Button::new(
+                                RichText::new(format!(
+                                    "Mostrar más ({} restantes)",
+                                    total_filtered - limit
+                                ))
+                                .size(11.0),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.library.visible_limit += 40;
+                    }
+                }
+            });
+    }
+
+    fn render_cambiar_piezas_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        clicked_kind: &mut Option<PartKind>,
+    ) {
+        let light = self.light_mode;
+        let title_col = if light {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        } else {
+            Color32::from_rgb(0xf1, 0xf5, 0xf9)
+        };
+        let muted_col = if light {
+            Color32::from_rgb(0x64, 0x74, 0x8b)
+        } else {
+            Color32::from_rgb(0x94, 0xa3, 0xb8)
+        };
+        let card_bg = if light {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        } else {
+            Color32::from_rgb(0x14, 0x1e, 0x2e)
+        };
+        let card_hover_bg = if light {
+            Color32::from_rgb(0xf0, 0xf9, 0xff)
+        } else {
+            Color32::from_rgb(0x19, 0x27, 0x3b)
+        };
+        let card_active_bg = if light {
+            Color32::from_rgb(0xe0, 0xf4, 0xfc)
+        } else {
+            Color32::from_rgb(0x0c, 0x2a, 0x3e)
+        };
+        let card_border = if light {
+            Color32::from_rgb(0xe2, 0xe8, 0xf0)
+        } else {
+            Color32::from_rgb(0x25, 0x33, 0x47)
+        };
+        let active_border = Color32::from_rgb(0x00, 0x9e, 0xe3);
+
+        ui.label(
+            RichText::new("Cambiar piezas")
+                .size(14.5)
+                .strong()
+                .color(title_col),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Pasa el cursor para resaltar la zona afectada.")
+                .size(10.5)
+                .color(muted_col),
+        );
+        ui.add_space(5.0);
+
+        let target_label = parts::resolve_target_face(
+            &self.planar,
+            self.parts.selected_face_centroid,
+        )
+        .map(|f| f.label.clone())
+        .unwrap_or_else(|| "Auto".into());
+
+        ui.horizontal(|ui| {
+            let pick_bg = if self.parts.picking_face {
+                active_border
+            } else if light {
+                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+            } else {
+                Color32::from_rgb(0x1e, 0x29, 0x3b)
+            };
+            let pick_fg = if self.parts.picking_face {
+                Color32::WHITE
+            } else {
+                title_col
+            };
+            let btn_txt = if self.parts.picking_face {
+                "Clic en área 2D..."
+            } else {
+                "Elegir área"
+            };
+            let pick_btn = ui.add(
+                egui::Button::new(RichText::new(btn_txt).size(10.5).strong().color(pick_fg))
+                    .fill(pick_bg)
+                    .corner_radius(5.0),
+            );
+            if pick_btn.clicked() {
+                self.parts.picking_face = !self.parts.picking_face;
+                if self.parts.picking_face {
+                    self.picking_base = false;
+                    self.status = "Haz clic sobre cualquier área del plano 2D para aplicarle piezas.".into();
+                }
+            }
+            ui.label(
+                RichText::new(format!("Área: {target_label}"))
+                    .size(10.5)
+                    .color(muted_col),
+            );
+        });
+
+        if !self.parts.applied_ops.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(format!(
+                    "Variaciones aplicadas: {}",
+                    self.parts.applied_ops.len()
+                ))
+                .size(10.0)
+                .color(active_border),
+            );
+        }
+
+        if let Some(err) = &self.parts.error_msg {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(err)
+                    .size(10.0)
+                    .color(Color32::from_rgb(0xef, 0x44, 0x44)),
+            );
+        }
+
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("parts_cards_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let card_w = ui.available_width();
+                for kind in PartKind::ALL {
+                    let is_active = self.parts.active_kind == kind;
+                    let desired = EguiVec2::new(card_w, 80.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+
+                    let fill = if is_active {
+                        card_active_bg
+                    } else if resp.hovered() {
+                        card_hover_bg
+                    } else {
+                        card_bg
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(1.8_f32, active_border)
+                    } else if resp.hovered() {
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 160))
+                    } else {
+                        Stroke::new(1.0_f32, card_border)
+                    };
+
+                    let p = ui.painter();
+                    p.rect(rect, 9.0, fill, stroke, egui::StrokeKind::Inside);
+
+                    let preview_rect = Rect::from_min_max(
+                        Pos2::new(rect.min.x + 12.0, rect.min.y + 6.0),
+                        Pos2::new(rect.max.x - 12.0, rect.min.y + 52.0),
+                    );
+                    parts::draw_part_card_preview(p, preview_rect, kind);
+
+                    let title_pos = Pos2::new(rect.min.x + 12.0, rect.max.y - 13.0);
+                    p.text(
+                        title_pos,
+                        Align2::LEFT_CENTER,
+                        kind.title(),
+                        FontId::proportional(11.5),
+                        title_col,
+                    );
+
+                    let info_center = Pos2::new(rect.max.x - 16.0, rect.max.y - 13.0);
+                    p.circle_stroke(
+                        info_center,
+                        5.5,
+                        Stroke::new(1.0_f32, muted_col),
+                    );
+                    p.text(
+                        info_center,
+                        Align2::CENTER_CENTER,
+                        "i",
+                        FontId::proportional(9.0),
+                        muted_col,
+                    );
+
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        if kind != PartKind::Original {
+                            self.parts.hover_kind = Some(kind);
+                        }
+                    }
+                    let resp = resp.on_hover_text(kind.tooltip());
+                    if resp.clicked() {
+                        *clicked_kind = Some(kind);
+                    }
+
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    fn show_part_options_window(&mut self, ctx: &egui::Context) {
+        let Some(draft_snapshot) = self.parts.draft_op.clone() else {
+            return;
+        };
+        if !draft_snapshot.kind.has_options() {
+            return;
+        }
+
+        let (_, limits) = parts::compute_part_settings(
+            &self.planar,
+            draft_snapshot.kind,
+            Some(&draft_snapshot.params),
+            draft_snapshot.target_face_centroid,
+        );
+
+        let mut params = draft_snapshot.params.clone();
+        let mut changed = false;
+        let mut do_commit = false;
+        let mut do_cancel = false;
+
+        egui::Window::new(format!("Opciones · {}", draft_snapshot.kind.title()))
+            .id(egui::Id::new("cad_part_options_window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(Pos2::new(264.0, 120.0))
+            .default_width(290.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Ajusta las medidas en tiempo real (2D y 3D):")
+                        .size(11.0)
+                        .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                );
+                ui.add_space(6.0);
+
+                match draft_snapshot.kind {
+                    PartKind::ThumbNotch => {
+                        ui.horizontal(|ui| {
+                            ui.label("Número de uñeros:");
+                            for c in [1usize, 2] {
+                                if ui
+                                    .selectable_label(params.count == c, if c == 1 { "Uno" } else { "Dos" })
+                                    .clicked()
+                                {
+                                    params.count = c;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.radius, limits.radius.0..=limits.radius.1)
+                                    .step_by(0.5)
+                                    .text("Radio (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if params.count >= 2
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.distance,
+                                        limits.distance.0..=limits.distance.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Distancia (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::TabLock => {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.length, limits.length.0..=limits.length.1)
+                                    .step_by(0.5)
+                                    .text("Ancho (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.depth, limits.depth.0..=limits.depth.1)
+                                    .step_by(0.5)
+                                    .text("Fondo (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::Handle => {
+                        ui.horizontal(|ui| {
+                            ui.label("Orientación:");
+                            if ui.selectable_label(!params.rotate90, "0°").clicked() {
+                                params.rotate90 = false;
+                                changed = true;
+                            }
+                            if ui.selectable_label(params.rotate90, "90°").clicked() {
+                                params.rotate90 = true;
+                                changed = true;
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.length, limits.length.0..=limits.length.1)
+                                    .step_by(0.5)
+                                    .text("Largo (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.width, limits.width.0..=limits.width.1)
+                                    .step_by(0.5)
+                                    .text("Ancho (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.radius, limits.radius.0..=limits.radius.1)
+                                    .step_by(0.5)
+                                    .text("Radio (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if limits.offset_x.1 > limits.offset_x.0
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.offset_x,
+                                        limits.offset_x.0..=limits.offset_x.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Posición X (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                        if limits.offset_y.1 > limits.offset_y.0
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.offset_y,
+                                        limits.offset_y.0..=limits.offset_y.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Posición Y (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::SideLocks => {
+                        ui.horizontal(|ui| {
+                            ui.label("Encastres:");
+                            for (c, lbl) in [(1usize, "Uno"), (2, "Dos"), (3, "Tres")] {
+                                if ui.selectable_label(params.count == c, lbl).clicked() {
+                                    params.count = c;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.length, limits.length.0..=limits.length.1)
+                                    .step_by(0.5)
+                                    .text("Largo (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if params.count >= 2
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.distance,
+                                        limits.distance.0..=limits.distance.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Distancia (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.radius, limits.radius.0..=limits.radius.1)
+                                    .step_by(0.5)
+                                    .text("Radio (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.depth, limits.depth.0..=limits.depth.1)
+                                    .step_by(0.5)
+                                    .text("Saliente (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::DoubleFlaps => {
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut params.clearance,
+                                    limits.clearance.0..=limits.clearance.1,
+                                )
+                                .step_by(0.5)
+                                .text("Holgura (-mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::Windows => {
+                        ui.horizontal(|ui| {
+                            ui.label("Ventanas:");
+                            for (c, lbl) in [(1usize, "Una"), (2, "Dos"), (3, "Tres")] {
+                                if ui.selectable_label(params.count == c, lbl).clicked() {
+                                    params.count = c;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.length, limits.length.0..=limits.length.1)
+                                    .step_by(0.5)
+                                    .text("Ancho (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.width, limits.width.0..=limits.width.1)
+                                    .step_by(0.5)
+                                    .text("Alto (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.radius, limits.radius.0..=limits.radius.1)
+                                    .step_by(0.5)
+                                    .text("Radio (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if params.count >= 2
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.distance,
+                                        limits.distance.0..=limits.distance.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Distancia (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                        if limits.offset_x.1 > limits.offset_x.0
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.offset_x,
+                                        limits.offset_x.0..=limits.offset_x.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Posición X (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                        if limits.offset_y.1 > limits.offset_y.0
+                            && ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut params.offset_y,
+                                        limits.offset_y.0..=limits.offset_y.1,
+                                    )
+                                    .step_by(0.5)
+                                    .text("Posición Y (mm)"),
+                                )
+                                .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::Chamfer => {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.angle, limits.angle.0..=limits.angle.1)
+                                    .step_by(1.0)
+                                    .text("Ángulo (°)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut params.size, limits.size.0..=limits.size.1)
+                                    .step_by(0.5)
+                                    .text("Tamaño (mm)"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    PartKind::Original | PartKind::TearStrip => {}
+                }
+
+                if let Some(err) = &self.parts.error_msg {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(err)
+                            .size(11.0)
+                            .color(Color32::from_rgb(0xef, 0x44, 0x44)),
+                    );
+                } else if let Some(msg) = &self.parts.status_msg {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.0)
+                            .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Listo").strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgb(0x00, 0x9e, 0xe3))
+                                .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        do_commit = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        if changed {
+            if let Some(draft) = self.parts.draft_op.as_mut() {
+                draft.params = params;
+            }
+            self.apply_parts_rebuild();
+        }
+        if do_commit {
+            self.commit_draft_part();
+        } else if do_cancel {
+            self.cancel_draft_part();
+        }
     }
 }

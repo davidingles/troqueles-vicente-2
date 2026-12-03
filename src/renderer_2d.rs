@@ -1224,3 +1224,58 @@ pub fn draw_planar_overlay(
         }
     }
 }
+
+/// Highlights the target face(s) affected by the "Cambiar piezas" panel (on card hover or face picking).
+pub fn draw_parts_highlight_overlay(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    planar: &PlanarGraph,
+    highlight_face_ids: &[usize],
+    picking_hover_face: Option<usize>,
+) {
+    if highlight_face_ids.is_empty() && picking_hover_face.is_none() {
+        return;
+    }
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+
+    let fill_col = Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 56);
+    let border_stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
+
+    for &fid in highlight_face_ids {
+        if let Some(face) = planar.faces.iter().find(|f| f.id == fid) {
+            let pts: Vec<Pos2> = face
+                .polygon
+                .iter()
+                .map(|&v| cam.world_to_screen(canvas_rect, v))
+                .collect();
+            if pts.len() >= 3 {
+                draw_filled_polygon(&p, &pts, fill_col);
+                for i in 0..pts.len() {
+                    draw_dashed_line(&p, pts[i], pts[(i + 1) % pts.len()], border_stroke, 6.0, 4.0);
+                }
+            }
+        }
+    }
+
+    if let Some(fid) = picking_hover_face {
+        if let Some(face) = planar.faces.iter().find(|f| f.id == fid) {
+            let pts: Vec<Pos2> = face
+                .polygon
+                .iter()
+                .map(|&v| cam.world_to_screen(canvas_rect, v))
+                .collect();
+            if pts.len() >= 3 {
+                draw_filled_polygon(&p, &pts, Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 72));
+                let solid = Stroke::new(2.2_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
+                for i in 0..pts.len() {
+                    p.line_segment([pts[i], pts[(i + 1) % pts.len()]], solid);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1583 @@
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use egui::{Color32, Painter, Pos2, Rect, Stroke};
+
+use crate::model::{Document, Segment, StrokeKind, Vec2};
+use crate::planar::{build_planar_graph_with_options, point_in_polygon, PlanarFace, PlanarGraph};
+use crate::renderer_2d::draw_dashed_line;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PartKind {
+    Original,
+    ThumbNotch,
+    TabLock,
+    Handle,
+    TearStrip,
+    SideLocks,
+    DoubleFlaps,
+    Windows,
+    Chamfer,
+}
+
+impl PartKind {
+    pub const ALL: [PartKind; 9] = [
+        PartKind::Original,
+        PartKind::ThumbNotch,
+        PartKind::TabLock,
+        PartKind::Handle,
+        PartKind::TearStrip,
+        PartKind::SideLocks,
+        PartKind::DoubleFlaps,
+        PartKind::Windows,
+        PartKind::Chamfer,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PartKind::Original => "Original",
+            PartKind::ThumbNotch => "Muesca para el dedo",
+            PartKind::TabLock => "Pestaña de cierre",
+            PartKind::Handle => "Asa",
+            PartKind::TearStrip => "Tira de apertura",
+            PartKind::SideLocks => "Machos y hembras",
+            PartKind::DoubleFlaps => "Solapas dobles",
+            PartKind::Windows => "Ventanas",
+            PartKind::Chamfer => "Chaflanar",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            PartKind::Original => "Geometría clásica original sin variaciones de piezas",
+            PartKind::ThumbNotch => "Muesca semicircular en el borde exterior para facilitar la apertura con el dedo",
+            PartKind::TabLock => "Pestaña de cierre con hendido que se inserta en la ranura frontal",
+            PartKind::Handle => "Asa troquelada redondeada para transporte cómodo",
+            PartKind::TearStrip => "Tira de rasgado con doble perforación paralela",
+            PartKind::SideLocks => "Encastres laterales automontables con machos regulables y ranuras hembra redondeadas",
+            PartKind::DoubleFlaps => "Duplica la longitud (-holgura) de las 4 solapas superiores o inferiores (cajas B1)",
+            PartKind::Windows => "Ventana o ventanas troqueladas en el área seleccionada",
+            PartKind::Chamfer => "Chaflana las esquinas libres de corte de la solapa seleccionada",
+        }
+    }
+
+    pub fn has_options(self) -> bool {
+        !matches!(self, PartKind::Original | PartKind::TearStrip)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PartParams {
+    pub count: usize,
+    pub length: f64,
+    pub width: f64,
+    pub depth: f64,
+    pub radius: f64,
+    pub distance: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub rotate90: bool,
+    pub angle: f64,
+    pub size: f64,
+    pub clearance: f64,
+}
+
+impl Default for PartParams {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            length: 64.0,
+            width: 22.0,
+            depth: 18.0,
+            radius: 10.0,
+            distance: 60.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            rotate90: false,
+            angle: 45.0,
+            size: 12.0,
+            clearance: 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PartLimits {
+    pub length: (f64, f64),
+    pub width: (f64, f64),
+    pub depth: (f64, f64),
+    pub radius: (f64, f64),
+    pub distance: (f64, f64),
+    pub offset_x: (f64, f64),
+    pub offset_y: (f64, f64),
+    pub angle: (f64, f64),
+    pub size: (f64, f64),
+    pub clearance: (f64, f64),
+}
+
+impl Default for PartLimits {
+    fn default() -> Self {
+        Self {
+            length: (6.0, 200.0),
+            width: (3.0, 120.0),
+            depth: (2.0, 60.0),
+            radius: (0.0, 40.0),
+            distance: (10.0, 200.0),
+            offset_x: (-100.0, 100.0),
+            offset_y: (-100.0, 100.0),
+            angle: (15.0, 75.0),
+            size: (2.0, 80.0),
+            clearance: (0.0, 10.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppliedPartOp {
+    pub kind: PartKind,
+    pub target_face_centroid: Option<Vec2>,
+    pub params: PartParams,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartsState {
+    pub base_doc: Option<Document>,
+    pub last_applied_rev: u64,
+    pub applied_ops: Vec<AppliedPartOp>,
+    pub draft_op: Option<AppliedPartOp>,
+    pub active_kind: PartKind,
+    pub selected_face_centroid: Option<Vec2>,
+    pub picking_face: bool,
+    pub hover_kind: Option<PartKind>,
+    pub last_params: HashMap<PartKind, PartParams>,
+    pub status_msg: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+impl Default for PartsState {
+    fn default() -> Self {
+        Self {
+            base_doc: None,
+            last_applied_rev: 0,
+            applied_ops: Vec::new(),
+            draft_op: None,
+            active_kind: PartKind::Original,
+            selected_face_centroid: None,
+            picking_face: false,
+            hover_kind: None,
+            last_params: HashMap::new(),
+            status_msg: None,
+            error_msg: None,
+        }
+    }
+}
+
+impl PartsState {
+    #[allow(dead_code)]
+    pub fn reset_all(&mut self) {
+        self.base_doc = None;
+        self.last_applied_rev = 0;
+        self.applied_ops.clear();
+        self.draft_op = None;
+        self.active_kind = PartKind::Original;
+        self.selected_face_centroid = None;
+        self.picking_face = false;
+        self.hover_kind = None;
+        self.status_msg = None;
+        self.error_msg = None;
+    }
+
+    /// If the user edited the document outside the Parts panel (e.g. drew lines, loaded a file, undo),
+    /// reset our non-destructive base snapshot so we never clobber user edits.
+    pub fn sync_external_doc_change(&mut self, current_rev: u64) {
+        if self.base_doc.is_some() && current_rev != self.last_applied_rev {
+            self.base_doc = None;
+            self.applied_ops.clear();
+            self.draft_op = None;
+            self.active_kind = PartKind::Original;
+            self.status_msg = None;
+            self.error_msg = None;
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PartEdge {
+    pub face_id: usize,
+    pub a: Vec2,
+    pub b: Vec2,
+    pub tx: f64,
+    pub ty: f64,
+    pub nx: f64, // inward unit normal toward face interior
+    pub ny: f64,
+    pub length: f64,
+    pub depth: f64,
+    pub is_fold: bool,
+}
+
+impl PartEdge {
+    #[inline]
+    pub fn at(&self, t: f64, d: f64) -> Vec2 {
+        Vec2::new(
+            self.a.x + self.tx * t + self.nx * d,
+            self.a.y + self.ty * t + self.ny * d,
+        )
+    }
+}
+
+fn round_half(v: f64) -> f64 {
+    (v * 2.0).round() * 0.5
+}
+
+fn clamp_f64(v: f64, min: f64, max: f64) -> f64 {
+    let hi = max.max(min);
+    v.clamp(min, hi)
+}
+
+/// Finds the best target face: user-selected face (by centroid) or primary outer lid flap.
+pub fn resolve_target_face<'a>(
+    planar: &'a PlanarGraph,
+    target_centroid: Option<Vec2>,
+) -> Option<&'a PlanarFace> {
+    if planar.faces.is_empty() {
+        return None;
+    }
+    if let Some(pt) = target_centroid {
+        if let Some(id) = planar.face_at_point(pt) {
+            if let Some(f) = planar.faces.iter().find(|f| f.id == id) {
+                return Some(f);
+            }
+        }
+        // Fallback to nearest centroid
+        if let Some(f) = planar.faces.iter().min_by(|a, b| {
+            a.centroid
+                .dist(pt)
+                .partial_cmp(&b.centroid.dist(pt))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            return Some(f);
+        }
+    }
+
+    // Auto-select primary lid flap: a face with 1 hinge (leaf flap), not base, preferring top & wide
+    let mut hinge_count: HashMap<usize, usize> = HashMap::new();
+    for h in &planar.hinges {
+        *hinge_count.entry(h.face_a).or_insert(0) += 1;
+        *hinge_count.entry(h.face_b).or_insert(0) += 1;
+    }
+
+    let mut best_flap: Option<(&PlanarFace, f64)> = None;
+    for f in &planar.faces {
+        if Some(f.id) == planar.base_face_id {
+            continue;
+        }
+        let hc = hinge_count.get(&f.id).copied().unwrap_or(0);
+        let w = (f.bbox_max.x - f.bbox_min.x).max(1.0);
+        let h = (f.bbox_max.y - f.bbox_min.y).max(1.0);
+        // Prefer leaf flaps (hc == 1), wider horizontal flaps, and upper Y (+Y is up in CAD coords)
+        let leaf_bonus = if hc == 1 { 10_000.0 } else { 0.0 };
+        let top_bonus = f.centroid.y * 5.0;
+        let score = leaf_bonus + w * 2.0 + top_bonus - (h - w).max(0.0);
+        if best_flap.map_or(true, |(_, bs)| score > bs) {
+            best_flap = Some((f, score));
+        }
+    }
+    best_flap.map(|(f, _)| f).or_else(|| planar.faces.first())
+}
+
+/// Finds the best edge on `face` for applying a part variation.
+pub fn find_part_edge(
+    planar: &PlanarGraph,
+    face: &PlanarFace,
+    allow_fold_edge: bool,
+    prefer_longest_any: bool,
+) -> Option<PartEdge> {
+    let n = face.polygon.len();
+    if n < 3 {
+        return None;
+    }
+    let centroid = face.centroid;
+    let mut best_free: Option<PartEdge> = None;
+    let mut best_any: Option<PartEdge> = None;
+
+    for i in 0..n {
+        let a = face.polygon[i];
+        let b = face.polygon[(i + 1) % n];
+        let length = a.dist(b);
+        if length < 8.0 {
+            continue;
+        }
+        let tx = (b.x - a.x) / length;
+        let ty = (b.y - a.y) / length;
+
+        let on_edge = |p: Vec2| -> bool {
+            let perp = ((p.x - a.x) * ty - (p.y - a.y) * tx).abs();
+            if perp > 0.35 {
+                return false;
+            }
+            let proj = (p.x - a.x) * tx + (p.y - a.y) * ty;
+            proj >= -0.5 && proj <= length + 0.5
+        };
+
+        let is_fold = planar.hinges.iter().any(|h| {
+            (h.face_a == face.id || h.face_b == face.id) && on_edge(h.p1) && on_edge(h.p2)
+        });
+
+        let mut nx = -ty;
+        let mut ny = tx;
+        if nx * (centroid.x - a.x) + ny * (centroid.y - a.y) < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        let depth = face
+            .polygon
+            .iter()
+            .map(|p| (p.x - a.x) * nx + (p.y - a.y) * ny)
+            .fold(0.0_f64, f64::max);
+
+        let cand = PartEdge {
+            face_id: face.id,
+            a,
+            b,
+            tx,
+            ty,
+            nx,
+            ny,
+            length,
+            depth: depth.max(4.0),
+            is_fold,
+        };
+
+        if !is_fold && best_free.as_ref().map_or(true, |bf| length > bf.length) {
+            best_free = Some(cand.clone());
+        }
+        if best_any.as_ref().map_or(true, |ba| length > ba.length) {
+            best_any = Some(cand);
+        }
+    }
+
+    if prefer_longest_any {
+        if let Some(e) = best_any {
+            return Some(e);
+        }
+    }
+    if let Some(e) = best_free {
+        return Some(e);
+    }
+    if allow_fold_edge {
+        best_any
+    } else {
+        None
+    }
+}
+
+/// Identifies lateral flaps (left/right) attached via vertical hinges to the central base face.
+pub struct SideLocksTargets<'a> {
+    pub base: &'a PlanarFace,
+    pub hl: &'a PlanarFace,
+    pub hr: &'a PlanarFace,
+    pub span_y: f64,
+}
+
+pub fn find_side_locks_targets(planar: &PlanarGraph) -> Option<SideLocksTargets<'_>> {
+    if planar.faces.len() < 3 {
+        return None;
+    }
+    let base = planar
+        .base_face_id
+        .and_then(|id| planar.faces.iter().find(|f| f.id == id))
+        .or_else(|| {
+            planar.faces.iter().max_by(|a, b| {
+                a.area_mm2
+                    .partial_cmp(&b.area_mm2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })?;
+
+    // Find faces connected to base via vertical hinges (or one step away on left & right)
+    let mut left_candidates: Vec<&PlanarFace> = Vec::new();
+    let mut right_candidates: Vec<&PlanarFace> = Vec::new();
+
+    for f in &planar.faces {
+        if f.id == base.id {
+            continue;
+        }
+        let fh = f.bbox_max.y - f.bbox_min.y;
+        let bh = base.bbox_max.y - base.bbox_min.y;
+        if fh < bh * 0.5 {
+            continue;
+        }
+        // Check Y overlap with base
+        let y_ov = f.bbox_max.y.min(base.bbox_max.y) - f.bbox_min.y.max(base.bbox_min.y);
+        if y_ov < bh * 0.5 {
+            continue;
+        }
+        if f.centroid.x < base.bbox_min.x {
+            left_candidates.push(f);
+        } else if f.centroid.x > base.bbox_max.x {
+            right_candidates.push(f);
+        }
+    }
+
+    // Outermost left flap (smallest min_x) and outermost right flap (largest max_x)
+    let hl = left_candidates.into_iter().min_by(|a, b| {
+        a.bbox_min
+            .x
+            .partial_cmp(&b.bbox_min.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })?;
+    let hr = right_candidates.into_iter().max_by(|a, b| {
+        a.bbox_max
+            .x
+            .partial_cmp(&b.bbox_max.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })?;
+
+    let span_y = (hl.bbox_max.y - hl.bbox_min.y)
+        .min(hr.bbox_max.y - hr.bbox_min.y)
+        .max(20.0);
+    Some(SideLocksTargets {
+        base,
+        hl,
+        hr,
+        span_y,
+    })
+}
+
+/// Computes dynamic parameter limits and clamps `params` for the given part & target face.
+pub fn compute_part_settings(
+    planar: &PlanarGraph,
+    kind: PartKind,
+    raw: Option<&PartParams>,
+    target_centroid: Option<Vec2>,
+) -> (PartParams, PartLimits) {
+    let mut p = raw.cloned().unwrap_or_default();
+    let mut lim = PartLimits::default();
+
+    match kind {
+        PartKind::Original | PartKind::TearStrip => return (p, lim),
+        PartKind::SideLocks => {
+            let span = find_side_locks_targets(planar)
+                .map(|t| t.span_y)
+                .unwrap_or(100.0);
+            p.count = if (1..=3).contains(&p.count) { p.count } else { 2 };
+            if raw.is_none() {
+                p.count = 2;
+                p.length = 36.0;
+                p.radius = 2.5;
+                p.depth = 3.8;
+            }
+            lim.length = (10.0, (span * 0.42).max(12.0));
+            p.length = round_half(clamp_f64(p.length, lim.length.0, lim.length.1));
+            let max_dist = if p.count == 3 {
+                ((span - p.length - 8.0) / 2.0).max(15.0)
+            } else {
+                (span - p.length - 8.0).max(15.0)
+            };
+            lim.distance = (10.0, max_dist);
+            if raw.is_none() {
+                p.distance = if p.count == 3 {
+                    (max_dist * 0.8).min(45.0)
+                } else {
+                    (max_dist * 0.8).min(80.0)
+                };
+            }
+            p.distance = round_half(clamp_f64(p.distance, lim.distance.0, lim.distance.1));
+            lim.radius = (0.0, 5.0);
+            p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
+            lim.depth = (2.0, 8.0);
+            p.depth = round_half(clamp_f64(p.depth, lim.depth.0, lim.depth.1));
+            return (p, lim);
+        }
+        PartKind::DoubleFlaps => {
+            lim.clearance = (0.0, 10.0);
+            if raw.is_none() {
+                p.clearance = 2.0;
+            }
+            p.clearance = round_half(clamp_f64(p.clearance, lim.clearance.0, lim.clearance.1));
+            return (p, lim);
+        }
+        PartKind::Chamfer => {
+            let min_span = resolve_target_face(planar, target_centroid)
+                .map(|f| (f.bbox_max.x - f.bbox_min.x).min(f.bbox_max.y - f.bbox_min.y))
+                .unwrap_or(60.0);
+            lim.angle = (15.0, 75.0);
+            lim.size = (2.0, (min_span * 0.4).clamp(4.0, 80.0));
+            if raw.is_none() {
+                p.angle = 45.0;
+                p.size = 12.0;
+            }
+            p.angle = round_half(clamp_f64(p.angle, lim.angle.0, lim.angle.1));
+            p.size = round_half(clamp_f64(p.size, lim.size.0, lim.size.1));
+            return (p, lim);
+        }
+        _ => {}
+    }
+
+    let allow_fold = matches!(kind, PartKind::Handle | PartKind::Windows);
+    let prefer_any = allow_fold;
+    let Some(face) = resolve_target_face(planar, target_centroid) else {
+        return (p, lim);
+    };
+    let Some(edge) = find_part_edge(planar, face, allow_fold, prefer_any) else {
+        return (p, lim);
+    };
+    let face_w = (face.bbox_max.x - face.bbox_min.x).max(edge.length);
+    let face_h = (face.bbox_max.y - face.bbox_min.y).max(edge.depth);
+
+    match kind {
+        PartKind::ThumbNotch => {
+            p.count = if p.count == 2 { 2 } else { 1 };
+            let max_r = (edge.depth - 3.0)
+                .min((edge.length - 8.0) / if p.count == 2 { 4.0 } else { 2.0 })
+                .max(2.0);
+            lim.radius = (1.5, max_r);
+            if raw.is_none() {
+                p.radius = 10.0;
+            }
+            p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
+            let min_d = p.radius * 2.0 + 2.0;
+            let max_d = (edge.length - p.radius * 2.0 - 8.0).max(min_d);
+            lim.distance = (min_d, max_d);
+            if raw.is_none() {
+                p.distance = edge.length * 0.35;
+            }
+            p.distance = round_half(clamp_f64(p.distance, lim.distance.0, lim.distance.1));
+        }
+        PartKind::TabLock => {
+            lim.length = (6.0, (edge.length - 8.0).max(8.0));
+            lim.depth = (3.0, (edge.depth * 0.85).max(6.0));
+            if raw.is_none() {
+                p.length = (edge.length * 0.32).clamp(24.0, 64.0);
+                p.depth = 18.0;
+            }
+            p.length = round_half(clamp_f64(p.length, lim.length.0, lim.length.1));
+            p.depth = round_half(clamp_f64(p.depth, lim.depth.0, lim.depth.1));
+        }
+        PartKind::Handle => {
+            let max_len = if p.rotate90 {
+                (edge.depth - 8.0).max(6.0)
+            } else {
+                (edge.length - 8.0).max(6.0)
+            };
+            let max_wid = if p.rotate90 {
+                (edge.length - 8.0).max(4.0)
+            } else {
+                (edge.depth - 8.0).max(4.0)
+            };
+            lim.length = (6.0, max_len);
+            lim.width = (4.0, max_wid);
+            if raw.is_none() {
+                p.length = 86.0;
+                p.width = 22.0;
+                p.radius = 8.0;
+                p.offset_x = 0.0;
+                p.offset_y = 0.0;
+            }
+            p.length = round_half(clamp_f64(p.length, lim.length.0, lim.length.1));
+            p.width = round_half(clamp_f64(p.width, lim.width.0, lim.width.1));
+            lim.radius = (0.0, (p.width.min(p.length) * 0.5).max(0.5));
+            p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
+            let is_horiz = edge.tx.abs() >= edge.ty.abs();
+            let span_x = if p.rotate90 {
+                if is_horiz { p.width } else { p.length }
+            } else if is_horiz {
+                p.length
+            } else {
+                p.width
+            };
+            let span_y = if p.rotate90 {
+                if is_horiz { p.length } else { p.width }
+            } else if is_horiz {
+                p.width
+            } else {
+                p.length
+            };
+            let max_ox = ((face_w - span_x) * 0.5 - 4.0).max(0.0).floor();
+            let max_oy = ((face_h - span_y) * 0.5 - 4.0).max(0.0).floor();
+            lim.offset_x = (-max_ox, max_ox);
+            lim.offset_y = (-max_oy, max_oy);
+            p.offset_x = round_half(clamp_f64(p.offset_x, lim.offset_x.0, lim.offset_x.1));
+            p.offset_y = round_half(clamp_f64(p.offset_y, lim.offset_y.0, lim.offset_y.1));
+        }
+        PartKind::Windows => {
+            p.count = if (1..=3).contains(&p.count) { p.count } else { 1 };
+            let max_len = (((edge.length - 8.0) / p.count as f64)
+                - if p.count > 1 { 4.0 } else { 0.0 })
+            .max(8.0);
+            let max_w = (edge.depth - 8.0).max(8.0);
+            lim.length = (6.0, max_len);
+            lim.width = (6.0, max_w);
+            if raw.is_none() {
+                let def_len = match p.count {
+                    1 => edge.length * 0.55,
+                    2 => edge.length * 0.32,
+                    _ => edge.length * 0.22,
+                };
+                p.length = def_len.clamp(12.0, max_len);
+                p.width = (edge.depth * 0.55).clamp(12.0, max_w);
+                p.radius = (p.length.min(p.width) * 0.25).min(6.0);
+                p.offset_x = 0.0;
+                p.offset_y = 0.0;
+            }
+            p.length = round_half(clamp_f64(p.length, lim.length.0, lim.length.1));
+            p.width = round_half(clamp_f64(p.width, lim.width.0, lim.width.1));
+            lim.radius = (0.0, p.length.min(p.width) * 0.5);
+            p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
+            let min_d = p.length + 4.0;
+            let max_d = if p.count == 3 {
+                ((edge.length - p.length - 8.0) / 2.0).max(min_d)
+            } else {
+                (edge.length - p.length - 8.0).max(min_d)
+            };
+            lim.distance = (min_d, max_d);
+            if raw.is_none() {
+                p.distance = if p.count == 3 {
+                    (p.length + 14.0).clamp(min_d, max_d)
+                } else {
+                    (edge.length * 0.42).clamp(min_d, max_d)
+                };
+            }
+            p.distance = round_half(clamp_f64(p.distance, lim.distance.0, lim.distance.1));
+            let total_u = match p.count {
+                1 => p.length,
+                2 => p.distance + p.length,
+                _ => 2.0 * p.distance + p.length,
+            };
+            let is_horiz = edge.tx.abs() >= edge.ty.abs();
+            let span_x = if is_horiz { total_u } else { p.width };
+            let span_y = if is_horiz { p.width } else { total_u };
+            let max_ox = ((face_w - span_x) * 0.5 - 4.0).max(0.0).floor();
+            let max_oy = ((face_h - span_y) * 0.5 - 4.0).max(0.0).floor();
+            lim.offset_x = (-max_ox, max_ox);
+            lim.offset_y = (-max_oy, max_oy);
+            p.offset_x = round_half(clamp_f64(p.offset_x, lim.offset_x.0, lim.offset_x.1));
+            p.offset_y = round_half(clamp_f64(p.offset_y, lim.offset_y.0, lim.offset_y.1));
+        }
+        _ => {}
+    }
+
+    (p, lim)
+}
+
+/// Returns the face IDs that would be affected by hovering a part card in 2D.
+pub fn affected_faces_for_hover(
+    planar: &PlanarGraph,
+    kind: PartKind,
+    selected_centroid: Option<Vec2>,
+) -> Vec<usize> {
+    match kind {
+        PartKind::Original => Vec::new(),
+        PartKind::SideLocks => {
+            if let Some(t) = find_side_locks_targets(planar) {
+                vec![t.hl.id, t.hr.id, t.base.id]
+            } else {
+                Vec::new()
+            }
+        }
+        PartKind::DoubleFlaps => {
+            let Some(face) = resolve_target_face(planar, selected_centroid) else {
+                return Vec::new();
+            };
+            let (_, faces) = find_b1_flap_row(planar, face);
+            faces.into_iter().map(|f| f.id).collect()
+        }
+        _ => resolve_target_face(planar, selected_centroid)
+            .map(|f| vec![f.id])
+            .unwrap_or_default(),
+    }
+}
+
+fn add_polyline(doc: &mut Document, pts: &[Vec2], kind: StrokeKind, closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    let count = if closed { pts.len() } else { pts.len() - 1 };
+    for i in 0..count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if a.dist(b) > 1e-4 {
+            let id = doc.alloc_id();
+            doc.segments.push(Segment {
+                id,
+                p1: a,
+                p2: b,
+                kind,
+                stroke_color: None,
+                group_id: None,
+            });
+        }
+    }
+}
+
+/// Removes/clips any Cut segment collinear with `edge` overlapping `[start, end]`.
+fn remove_cut_along_edge(doc: &mut Document, edge: &PartEdge, start: f64, end: f64) {
+    let mut new_segs: Vec<Segment> = Vec::with_capacity(doc.segments.len() + 4);
+    let old = std::mem::take(&mut doc.segments);
+    for seg in old {
+        if seg.kind != StrokeKind::Cut {
+            new_segs.push(seg);
+            continue;
+        }
+        let d1 = ((seg.p1.x - edge.a.x) * edge.ty - (seg.p1.y - edge.a.y) * edge.tx).abs();
+        let d2 = ((seg.p2.x - edge.a.x) * edge.ty - (seg.p2.y - edge.a.y) * edge.tx).abs();
+        if d1 > 0.25 || d2 > 0.25 {
+            new_segs.push(seg);
+            continue;
+        }
+        let t1 = (seg.p1.x - edge.a.x) * edge.tx + (seg.p1.y - edge.a.y) * edge.ty;
+        let t2 = (seg.p2.x - edge.a.x) * edge.tx + (seg.p2.y - edge.a.y) * edge.ty;
+        let lo = t1.min(t2);
+        let hi = t1.max(t2);
+        if hi <= start + 1e-4 || lo >= end - 1e-4 {
+            new_segs.push(seg);
+            continue;
+        }
+        if lo < start - 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: edge.at(lo, 0.0),
+                p2: edge.at(start, 0.0),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+        if hi > end + 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: edge.at(end, 0.0),
+                p2: edge.at(hi, 0.0),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+    }
+    doc.segments = new_segs;
+}
+
+/// Removes/clips any segment (Cut or Fold) on a vertical line `x = x_line` overlapping `[y_lo, y_hi]`.
+fn remove_vertical_segments(
+    doc: &mut Document,
+    x_line: f64,
+    y_lo: f64,
+    y_hi: f64,
+    kind_filter: Option<StrokeKind>,
+) {
+    let mut new_segs: Vec<Segment> = Vec::with_capacity(doc.segments.len() + 4);
+    let old = std::mem::take(&mut doc.segments);
+    for seg in old {
+        if let Some(kf) = kind_filter {
+            if seg.kind != kf {
+                new_segs.push(seg);
+                continue;
+            }
+        }
+        if (seg.p1.x - x_line).abs() > 0.35 || (seg.p2.x - x_line).abs() > 0.35 {
+            new_segs.push(seg);
+            continue;
+        }
+        let lo = seg.p1.y.min(seg.p2.y);
+        let hi = seg.p1.y.max(seg.p2.y);
+        if hi <= y_lo + 1e-4 || lo >= y_hi - 1e-4 {
+            new_segs.push(seg);
+            continue;
+        }
+        if lo < y_lo - 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: Vec2::new(x_line, lo),
+                p2: Vec2::new(x_line, y_lo),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+        if hi > y_hi + 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: Vec2::new(x_line, y_hi),
+                p2: Vec2::new(x_line, hi),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+    }
+    doc.segments = new_segs;
+}
+
+fn find_b1_flap_row<'a>(
+    planar: &'a PlanarGraph,
+    ref_face: &'a PlanarFace,
+) -> (bool, Vec<&'a PlanarFace>) {
+    let global_mid_y = planar
+        .bbox
+        .map(|(mn, mx)| (mn.y + mx.y) * 0.5)
+        .unwrap_or(0.0);
+    let is_top = ref_face.centroid.y >= global_mid_y;
+
+    let mut hinge_count: HashMap<usize, usize> = HashMap::new();
+    for h in &planar.hinges {
+        *hinge_count.entry(h.face_a).or_insert(0) += 1;
+        *hinge_count.entry(h.face_b).or_insert(0) += 1;
+    }
+
+    let mut row: Vec<&PlanarFace> = planar
+        .faces
+        .iter()
+        .filter(|f| {
+            let hc = hinge_count.get(&f.id).copied().unwrap_or(0);
+            if hc != 1 {
+                return false;
+            }
+            if is_top {
+                f.centroid.y > global_mid_y
+            } else {
+                f.centroid.y < global_mid_y
+            }
+        })
+        .collect();
+    row.sort_by(|a, b| {
+        a.centroid
+            .x
+            .partial_cmp(&b.centroid.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    (is_top, row)
+}
+
+/// Applies a single structural part variation directly to `doc`.
+pub fn apply_single_part(
+    doc: &mut Document,
+    preferred_base_pt: Option<Vec2>,
+    op: &AppliedPartOp,
+) -> Result<String, String> {
+    if op.kind == PartKind::Original {
+        return Ok("Geometría original restaurada.".into());
+    }
+
+    let planar = build_planar_graph_with_options(doc, preferred_base_pt, true);
+    if planar.faces.is_empty() {
+        return Err("No se han detectado áreas cerradas en el plano para aplicar piezas.".into());
+    }
+
+    let (params, _) = compute_part_settings(&planar, op.kind, Some(&op.params), op.target_face_centroid);
+
+    match op.kind {
+        PartKind::Original => Ok("Original".into()),
+
+        PartKind::ThumbNotch => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró una solapa válida.")?;
+            let edge = find_part_edge(&planar, face, false, false).ok_or(
+                "El área seleccionada no tiene borde exterior libre para aplicar la muesca.",
+            )?;
+
+            let centers: Vec<f64> = if params.count == 2 {
+                vec![
+                    edge.length * 0.5 - params.distance * 0.5,
+                    edge.length * 0.5 + params.distance * 0.5,
+                ]
+            } else {
+                vec![edge.length * 0.5]
+            };
+
+            let mut path = vec![edge.a];
+            for c in centers {
+                for i in 0..=28 {
+                    let ang = PI * (i as f64) / 28.0;
+                    path.push(edge.at(c - params.radius * ang.cos(), params.radius * ang.sin()));
+                }
+            }
+            path.push(edge.b);
+
+            remove_cut_along_edge(doc, &edge, 0.0, edge.length);
+            add_polyline(doc, &path, StrokeKind::Cut, false);
+            Ok(format!(
+                "Muesca para el dedo aplicada en «{}» (R={:.1} mm).",
+                face.label, params.radius
+            ))
+        }
+
+        PartKind::TabLock => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró una solapa válida.")?;
+            let edge = find_part_edge(&planar, face, false, false).ok_or(
+                "El área seleccionada no tiene borde exterior libre para aplicar la pestaña.",
+            )?;
+
+            let start = (edge.length - params.length) * 0.5;
+            let end = start + params.length;
+            let a = edge.at(start, 0.0);
+            let b = edge.at(end, 0.0);
+            let taper = 4.0_f64.min(params.length * 0.15);
+            let outer = [
+                a,
+                edge.at(start + taper, -params.depth),
+                edge.at(end - taper, -params.depth),
+                b,
+            ];
+
+            remove_cut_along_edge(doc, &edge, start, end);
+            add_polyline(doc, &outer, StrokeKind::Cut, false);
+            add_polyline(doc, &[a, b], StrokeKind::Fold, false);
+            Ok(format!(
+                "Pestaña de cierre ({:.1} × {:.1} mm) aplicada en «{}».",
+                params.length, params.depth, face.label
+            ))
+        }
+
+        PartKind::Handle => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró un área válida.")?;
+            let edge = find_part_edge(&planar, face, true, true)
+                .ok_or("No se encontró un borde de referencia en el área seleccionada.")?;
+
+            let span_u = if params.rotate90 { params.width } else { params.length };
+            let span_v = if params.rotate90 { params.length } else { params.width };
+            let r = params.radius.min(span_u * 0.5).min(span_v * 0.5).max(0.0);
+            let c = edge.length * 0.5;
+            let d = edge.depth * 0.5;
+
+            let corners = [
+                (c + span_u * 0.5 - r, d + span_v * 0.5 - r, 0.0),
+                (c - span_u * 0.5 + r, d + span_v * 0.5 - r, PI * 0.5),
+                (c - span_u * 0.5 + r, d - span_v * 0.5 + r, PI),
+                (c + span_u * 0.5 - r, d - span_v * 0.5 + r, PI * 1.5),
+            ];
+            let mut pts = Vec::with_capacity(36);
+            for (u, v, start_ang) in corners {
+                for i in 0..=8 {
+                    let ang = start_ang + (i as f64) * PI / 16.0;
+                    let pt = edge.at(u + ang.cos() * r, v + ang.sin() * r);
+                    pts.push(Vec2::new(pt.x + params.offset_x, pt.y + params.offset_y));
+                }
+            }
+            if !pts.iter().all(|&p| point_in_polygon(p, &face.polygon)) {
+                return Err(
+                    "El asa no cabe en esta posición o área. Reduce su tamaño o ajusta X/Y.".into(),
+                );
+            }
+            add_polyline(doc, &pts, StrokeKind::Cut, true);
+            Ok(format!(
+                "Asa ({:.1} × {:.1} mm) aplicada en «{}».",
+                params.length, params.width, face.label
+            ))
+        }
+
+        PartKind::TearStrip => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró un área válida.")?;
+            let w = face.bbox_max.x - face.bbox_min.x;
+            let h = face.bbox_max.y - face.bbox_min.y;
+            let is_horiz = w >= h;
+            let cx = (face.bbox_min.x + face.bbox_max.x) * 0.5;
+            let cy = (face.bbox_min.y + face.bbox_max.y) * 0.5;
+            let band_half = 5.5_f64.min((if is_horiz { h } else { w }) * 0.25);
+
+            if is_horiz {
+                let xl = face.bbox_min.x + 4.0;
+                let xr = face.bbox_max.x - 4.0;
+                if xr <= xl + 8.0 {
+                    return Err("El área seleccionada es demasiado estrecha para la tira de apertura.".into());
+                }
+                let dash_count = (((xr - xl) / 14.0).floor() as usize).max(6);
+                let step = (xr - xl) / (dash_count as f64);
+                for i in 0..dash_count {
+                    let sx = xl + (i as f64) * step + 1.5;
+                    let ex = sx + step * 0.68;
+                    add_polyline(
+                        doc,
+                        &[Vec2::new(sx, cy - band_half), Vec2::new(ex, cy - band_half)],
+                        StrokeKind::Cut,
+                        false,
+                    );
+                    add_polyline(
+                        doc,
+                        &[Vec2::new(sx, cy + band_half), Vec2::new(ex, cy + band_half)],
+                        StrokeKind::Cut,
+                        false,
+                    );
+                }
+                add_polyline(
+                    doc,
+                    &[
+                        Vec2::new(xl, cy - band_half),
+                        Vec2::new(xl + 8.0, cy),
+                        Vec2::new(xl, cy + band_half),
+                    ],
+                    StrokeKind::Cut,
+                    false,
+                );
+            } else {
+                let yb = face.bbox_min.y + 4.0;
+                let yt = face.bbox_max.y - 4.0;
+                if yt <= yb + 8.0 {
+                    return Err("El área seleccionada es demasiado corta para la tira de apertura.".into());
+                }
+                let dash_count = (((yt - yb) / 14.0).floor() as usize).max(6);
+                let step = (yt - yb) / (dash_count as f64);
+                for i in 0..dash_count {
+                    let sy = yb + (i as f64) * step + 1.5;
+                    let ey = sy + step * 0.68;
+                    add_polyline(
+                        doc,
+                        &[Vec2::new(cx - band_half, sy), Vec2::new(cx - band_half, ey)],
+                        StrokeKind::Cut,
+                        false,
+                    );
+                    add_polyline(
+                        doc,
+                        &[Vec2::new(cx + band_half, sy), Vec2::new(cx + band_half, ey)],
+                        StrokeKind::Cut,
+                        false,
+                    );
+                }
+                add_polyline(
+                    doc,
+                    &[
+                        Vec2::new(cx - band_half, yt),
+                        Vec2::new(cx, yt - 8.0),
+                        Vec2::new(cx + band_half, yt),
+                    ],
+                    StrokeKind::Cut,
+                    false,
+                );
+            }
+            Ok(format!("Tira de apertura aplicada en «{}».", face.label))
+        }
+
+        PartKind::SideLocks => {
+            let targets = find_side_locks_targets(&planar).ok_or(
+                "Esta variación requiere una caja o bandeja con solapas laterales a izquierda y derecha de la base.",
+            )?;
+
+            let min_y = targets.hl.bbox_min.y.max(targets.hr.bbox_min.y);
+            let max_y = targets.hl.bbox_max.y.min(targets.hr.bbox_max.y);
+            let mid_y = (min_y + max_y) * 0.5;
+            let count = params.count.clamp(1, 3);
+            let len = params.length;
+            let dist = params.distance;
+            let depth = params.depth;
+            let slot_w = 5.0_f64;
+            let r = params.radius.clamp(0.0, (slot_w * 0.5).min(len * 0.25));
+
+            let mut centers = match count {
+                1 => vec![mid_y],
+                2 => vec![mid_y - dist * 0.5, mid_y + dist * 0.5],
+                _ => vec![mid_y - dist, mid_y, mid_y + dist],
+            };
+            centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+            // 1. Machos on left flap (HL) outer edge (x = hl.bbox_min.x)
+            let x_hl_outer = targets.hl.bbox_min.x;
+            let x_hl_protrude = x_hl_outer - depth;
+            let taper = 1.5_f64.min(depth);
+            for &cy in &centers {
+                let yb = cy - len * 0.5;
+                let yt = cy + len * 0.5;
+                remove_vertical_segments(doc, x_hl_outer, yb - taper, yt + taper, Some(StrokeKind::Cut));
+                add_polyline(
+                    doc,
+                    &[
+                        Vec2::new(x_hl_outer, yb - taper),
+                        Vec2::new(x_hl_protrude, yb),
+                        Vec2::new(x_hl_protrude, yt),
+                        Vec2::new(x_hl_outer, yt + taper),
+                    ],
+                    StrokeKind::Cut,
+                    false,
+                );
+            }
+
+            // 2. Machos on right flap (HR) outer edge (x = hr.bbox_max.x)
+            let x_hr_outer = targets.hr.bbox_max.x;
+            let x_hr_protrude = x_hr_outer + depth;
+            for &cy in &centers {
+                let yb = cy - len * 0.5;
+                let yt = cy + len * 0.5;
+                remove_vertical_segments(doc, x_hr_outer, yb - taper, yt + taper, Some(StrokeKind::Cut));
+                add_polyline(
+                    doc,
+                    &[
+                        Vec2::new(x_hr_outer, yb - taper),
+                        Vec2::new(x_hr_protrude, yb),
+                        Vec2::new(x_hr_protrude, yt),
+                        Vec2::new(x_hr_outer, yt + taper),
+                    ],
+                    StrokeKind::Cut,
+                    false,
+                );
+            }
+
+            // 3. Female slots (hembras) on left & right fold edges of base
+            let make_slot = |cx: f64, cy: f64, inward_sign: f64| -> Vec<Vec2> {
+                let yt = cy + len * 0.5;
+                let yb = cy - len * 0.5;
+                let x_in = cx + inward_sign * slot_w;
+                if r < 0.2 {
+                    return vec![
+                        Vec2::new(cx, yt),
+                        Vec2::new(x_in, yt),
+                        Vec2::new(x_in, yb),
+                        Vec2::new(cx, yb),
+                    ];
+                }
+                let mut pts = vec![Vec2::new(cx, yt)];
+                for i in 0..=4 {
+                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                    pts.push(Vec2::new(
+                        x_in - inward_sign * r + inward_sign * a.sin() * r,
+                        yt - r + a.cos() * r,
+                    ));
+                }
+                pts.push(Vec2::new(x_in, yb + r));
+                for i in 0..=4 {
+                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                    pts.push(Vec2::new(
+                        x_in - inward_sign * r + inward_sign * a.cos() * r,
+                        yb + r - a.sin() * r,
+                    ));
+                }
+                pts.push(Vec2::new(cx, yb));
+                pts
+            };
+
+            let x_base_l = targets.base.bbox_min.x;
+            let x_base_r = targets.base.bbox_max.x;
+            for &cy in &centers {
+                let yb = cy - len * 0.5;
+                let yt = cy + len * 0.5;
+                remove_vertical_segments(doc, x_base_l, yb, yt, Some(StrokeKind::Fold));
+                let slot_l = make_slot(x_base_l, cy, 1.0);
+                add_polyline(doc, &slot_l, StrokeKind::Cut, true);
+
+                remove_vertical_segments(doc, x_base_r, yb, yt, Some(StrokeKind::Fold));
+                let slot_r = make_slot(x_base_r, cy, -1.0);
+                add_polyline(doc, &slot_r, StrokeKind::Cut, true);
+            }
+
+            Ok(format!(
+                "Machos y hembras ({} por lado, {:.1} mm) aplicados.",
+                count, len
+            ))
+        }
+
+        PartKind::Windows => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró un área válida.")?;
+            let edge = find_part_edge(&planar, face, true, true)
+                .ok_or("No se encontró un borde de referencia en el área seleccionada.")?;
+
+            let count = params.count.clamp(1, 3);
+            let w = params.length;
+            let h = params.width;
+            let r = params.radius.min(w * 0.5).min(h * 0.5).max(0.0);
+            let mid = edge.length * 0.5;
+            let d = edge.depth * 0.5;
+            let centers: Vec<f64> = match count {
+                1 => vec![mid],
+                2 => vec![mid - params.distance * 0.5, mid + params.distance * 0.5],
+                _ => vec![mid - params.distance, mid, mid + params.distance],
+            };
+
+            let mut polys: Vec<Vec<Vec2>> = Vec::with_capacity(count);
+            for c in centers {
+                let mut pts = Vec::new();
+                if r < 0.1 {
+                    for pt in [
+                        edge.at(c + w * 0.5, d + h * 0.5),
+                        edge.at(c - w * 0.5, d + h * 0.5),
+                        edge.at(c - w * 0.5, d - h * 0.5),
+                        edge.at(c + w * 0.5, d - h * 0.5),
+                    ] {
+                        pts.push(Vec2::new(pt.x + params.offset_x, pt.y + params.offset_y));
+                    }
+                } else {
+                    let corners = [
+                        (c + w * 0.5 - r, d + h * 0.5 - r, 0.0),
+                        (c - w * 0.5 + r, d + h * 0.5 - r, PI * 0.5),
+                        (c - w * 0.5 + r, d - h * 0.5 + r, PI),
+                        (c + w * 0.5 - r, d - h * 0.5 + r, PI * 1.5),
+                    ];
+                    for (u, v, start_ang) in corners {
+                        for i in 0..=8 {
+                            let ang = start_ang + (i as f64) * PI / 16.0;
+                            let pt = edge.at(u + ang.cos() * r, v + ang.sin() * r);
+                            pts.push(Vec2::new(pt.x + params.offset_x, pt.y + params.offset_y));
+                        }
+                    }
+                }
+                if !pts.iter().all(|&p| point_in_polygon(p, &face.polygon)) {
+                    return Err(
+                        "La ventana no cabe en esta posición o área. Reduce sus medidas o ajusta X/Y."
+                            .into(),
+                    );
+                }
+                polys.push(pts);
+            }
+
+            for pts in polys {
+                add_polyline(doc, &pts, StrokeKind::Cut, true);
+            }
+            Ok(format!(
+                "{} ventana(s) ({:.1} × {:.1} mm) aplicada(s) en «{}».",
+                count, w, h, face.label
+            ))
+        }
+
+        PartKind::Chamfer => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró una solapa válida.")?;
+            let edge = find_part_edge(&planar, face, false, false).ok_or(
+                "El área seleccionada no tiene borde exterior libre para chaflanar.",
+            )?;
+
+            let size = params.size.min(edge.length * 0.4).min(edge.depth * 0.8);
+            let dy = (size / params.angle.to_radians().tan()).min(edge.depth * 0.85);
+            if size < 1.0 || dy < 1.0 {
+                return Err("El chaflán es demasiado pequeño para esta solapa.".into());
+            }
+
+            // Replace outer edge and clip the two adjacent side cut edges near edge.a and edge.b
+            let a_in = edge.at(0.0, dy);
+            let a_top = edge.at(size, 0.0);
+            let b_top = edge.at(edge.length - size, 0.0);
+            let b_in = edge.at(edge.length, dy);
+
+            remove_cut_along_edge(doc, &edge, 0.0, edge.length);
+
+            // Also clip side cut segments meeting edge.a or edge.b along inward normal
+            let side_a = PartEdge {
+                face_id: face.id,
+                a: edge.a,
+                b: edge.at(0.0, edge.depth),
+                tx: edge.nx,
+                ty: edge.ny,
+                nx: edge.tx,
+                ny: edge.ty,
+                length: edge.depth,
+                depth: edge.length,
+                is_fold: false,
+            };
+            let side_b = PartEdge {
+                face_id: face.id,
+                a: edge.b,
+                b: edge.at(edge.length, edge.depth),
+                tx: edge.nx,
+                ty: edge.ny,
+                nx: -edge.tx,
+                ny: -edge.ty,
+                length: edge.depth,
+                depth: edge.length,
+                is_fold: false,
+            };
+            remove_cut_along_edge(doc, &side_a, 0.0, dy);
+            remove_cut_along_edge(doc, &side_b, 0.0, dy);
+
+            add_polyline(doc, &[a_in, a_top, b_top, b_in], StrokeKind::Cut, false);
+            Ok(format!(
+                "Chaflán ({:.1} mm, {:.0}°) aplicado en «{}».",
+                size, params.angle, face.label
+            ))
+        }
+
+        PartKind::DoubleFlaps => {
+            let face = resolve_target_face(&planar, op.target_face_centroid)
+                .ok_or("No se encontró una solapa válida.")?;
+            let (is_top, row) = find_b1_flap_row(&planar, face);
+            if row.len() < 2 {
+                return Err(
+                    "«Solapas dobles» requiere una caja con solapas superiores o inferiores (tipo B1)."
+                        .into(),
+                );
+            }
+            let dir_y = if is_top { 1.0 } else { -1.0 };
+            for f in &row {
+                let h = f.bbox_max.y - f.bbox_min.y;
+                let extra = (h - params.clearance).max(2.0);
+                let old_outer_y = if is_top { f.bbox_max.y } else { f.bbox_min.y };
+                let new_outer_y = old_outer_y + dir_y * extra;
+                let xl = f.bbox_min.x;
+                let xr = f.bbox_max.x;
+
+                // Remove old horizontal outer cut edge on this flap
+                let old_edge = PartEdge {
+                    face_id: f.id,
+                    a: Vec2::new(xl, old_outer_y),
+                    b: Vec2::new(xr, old_outer_y),
+                    tx: 1.0,
+                    ty: 0.0,
+                    nx: 0.0,
+                    ny: -dir_y,
+                    length: (xr - xl).max(1.0),
+                    depth: h,
+                    is_fold: false,
+                };
+                remove_cut_along_edge(doc, &old_edge, 0.0, old_edge.length);
+                add_polyline(
+                    doc,
+                    &[
+                        Vec2::new(xl, old_outer_y),
+                        Vec2::new(xl, new_outer_y),
+                        Vec2::new(xr, new_outer_y),
+                        Vec2::new(xr, old_outer_y),
+                    ],
+                    StrokeKind::Cut,
+                    false,
+                );
+            }
+            let side_lbl = if is_top { "superiores" } else { "inferiores" };
+            Ok(format!(
+                "Solapas dobles aplicadas a {} solapas {} (-{:.1} mm).",
+                row.len(),
+                side_lbl,
+                params.clearance
+            ))
+        }
+    }
+}
+
+/// Rebuilds `doc` from `parts.base_doc` + all `applied_ops` + optional `draft_op`.
+pub fn rebuild_doc_from_parts(
+    doc: &mut Document,
+    parts: &mut PartsState,
+    preferred_base_pt: Option<Vec2>,
+) {
+    let Some(base) = parts.base_doc.clone() else {
+        return;
+    };
+    // Keep undo/redo stacks intact while replacing geometry
+    doc.segments = base.segments;
+    doc.guides = base.guides;
+    doc.bezier_paths = base.bezier_paths;
+    doc.dimensions = base.dimensions;
+    doc.fills = base.fills;
+    doc.texts = base.texts;
+    doc.next_id = base.next_id;
+
+    let mut last_ok: Option<String> = None;
+    let mut last_err: Option<String> = None;
+
+    for op in &parts.applied_ops {
+        match apply_single_part(doc, preferred_base_pt, op) {
+            Ok(msg) => last_ok = Some(msg),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if let Some(draft) = &parts.draft_op {
+        match apply_single_part(doc, preferred_base_pt, draft) {
+            Ok(msg) => {
+                last_ok = Some(msg);
+                last_err = None;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    doc.mark_changed();
+    parts.last_applied_rev = doc.revision;
+    parts.status_msg = last_ok;
+    parts.error_msg = last_err;
+}
+
+/// Draws the crisp vector preview icon for a "Cambiar piezas" card, matching the original SVG icons.
+/// Virtual coordinate space: 160 × 55 (same as `viewBox="0 0 160 55"` in legacy `index.html`).
+pub fn draw_part_card_preview(painter: &Painter, rect: Rect, kind: PartKind) {
+    let sx = rect.width() / 160.0;
+    let sy = rect.height() / 55.0;
+    let s = sx.min(sy);
+    let ox = rect.center().x - 80.0 * s;
+    let oy = rect.center().y - 27.5 * s;
+
+    let pt = |x: f32, y: f32| -> Pos2 { Pos2::new(ox + x * s, oy + y * s) };
+
+    let cut = Stroke::new((1.8 * s).clamp(1.3, 2.4), Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let cut_thin = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let cut_faint = Stroke::new(
+        (1.1 * s).clamp(0.9, 1.5),
+        Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 120),
+    );
+    let fold = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let dash = (3.2 * s).max(2.5);
+    let gap = (2.2 * s).max(1.8);
+
+    match kind {
+        PartKind::Original => {
+            let r = Rect::from_min_max(pt(18.0, 14.0), pt(142.0, 42.0));
+            painter.rect_stroke(r, 7.0 * s, cut, egui::StrokeKind::Middle);
+            draw_dashed_line(painter, pt(20.0, 36.0), pt(140.0, 36.0), fold, dash, gap);
+        }
+
+        PartKind::ThumbNotch => {
+            // Rounded top-left corner, semicircle notch in center, rounded top-right corner
+            let mut pts = Vec::with_capacity(32);
+            pts.push(pt(18.0, 40.0));
+            pts.push(pt(18.0, 21.0));
+            // Top-left corner arc (center 25,21, r=7, PI..1.5*PI)
+            for i in 0..=6 {
+                let a = std::f32::consts::PI + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                pts.push(pt(25.0 + a.cos() * 7.0, 21.0 + a.sin() * 7.0));
+            }
+            pts.push(pt(72.0, 14.0));
+            // Semicircle notch dipping downward (center 80,14, r=8, PI..0 going downward +y)
+            for i in 0..=10 {
+                let a = std::f32::consts::PI * (1.0 - i as f32 / 10.0);
+                pts.push(pt(80.0 + a.cos() * 8.0, 14.0 + a.sin() * 8.0));
+            }
+            pts.push(pt(135.0, 14.0));
+            // Top-right corner arc (center 135,21, r=7, -PI/2..0)
+            for i in 0..=6 {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                pts.push(pt(135.0 + a.cos() * 7.0, 21.0 + a.sin() * 7.0));
+            }
+            pts.push(pt(142.0, 40.0));
+            painter.add(egui::Shape::line(pts, cut));
+            draw_dashed_line(painter, pt(20.0, 38.0), pt(140.0, 38.0), fold, dash, gap);
+        }
+
+        PartKind::TabLock => {
+            let mut pts = Vec::with_capacity(24);
+            pts.push(pt(18.0, 42.0));
+            pts.push(pt(18.0, 21.0));
+            for i in 0..=6 {
+                let a = std::f32::consts::PI + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                pts.push(pt(25.0 + a.cos() * 7.0, 21.0 + a.sin() * 7.0));
+            }
+            pts.push(pt(64.0, 14.0));
+            pts.push(pt(64.0, 8.0));
+            pts.push(pt(96.0, 8.0));
+            pts.push(pt(96.0, 14.0));
+            pts.push(pt(135.0, 14.0));
+            for i in 0..=6 {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                pts.push(pt(135.0 + a.cos() * 7.0, 21.0 + a.sin() * 7.0));
+            }
+            pts.push(pt(142.0, 42.0));
+            painter.add(egui::Shape::line(pts, cut));
+            draw_dashed_line(painter, pt(64.0, 14.0), pt(96.0, 14.0), fold, dash, gap);
+            draw_dashed_line(painter, pt(20.0, 40.0), pt(140.0, 40.0), fold, dash, gap);
+        }
+
+        PartKind::Handle => {
+            let outer = Rect::from_min_max(pt(18.0, 14.0), pt(142.0, 44.0));
+            painter.rect_stroke(outer, 7.0 * s, cut, egui::StrokeKind::Middle);
+            let slot = Rect::from_min_max(pt(56.0, 22.0), pt(104.0, 33.0));
+            painter.rect_stroke(slot, 5.5 * s, cut_thin, egui::StrokeKind::Middle);
+            draw_dashed_line(painter, pt(20.0, 39.0), pt(140.0, 39.0), fold, dash, gap);
+        }
+
+        PartKind::TearStrip => {
+            let outer = Rect::from_min_max(pt(18.0, 14.0), pt(142.0, 42.0));
+            painter.rect_stroke(outer, 4.0 * s, cut_thin, egui::StrokeKind::Middle);
+            draw_dashed_line(
+                painter,
+                pt(24.0, 23.0),
+                pt(136.0, 23.0),
+                cut_thin,
+                4.0 * s,
+                2.2 * s,
+            );
+            draw_dashed_line(
+                painter,
+                pt(24.0, 33.0),
+                pt(136.0, 33.0),
+                fold,
+                4.0 * s,
+                2.2 * s,
+            );
+        }
+
+        PartKind::SideLocks => {
+            // Left macho
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(22.0, 10.0),
+                    pt(22.0, 19.0),
+                    pt(16.0, 19.0),
+                    pt(16.0, 36.0),
+                    pt(22.0, 36.0),
+                    pt(22.0, 45.0),
+                ],
+                cut,
+            ));
+            draw_dashed_line(painter, pt(34.0, 10.0), pt(34.0, 45.0), fold, dash, gap);
+            // Left hembra
+            let slot_l = Rect::from_min_max(pt(44.0, 19.0), pt(50.0, 36.0));
+            painter.rect_stroke(slot_l, 3.0 * s, cut_thin, egui::StrokeKind::Middle);
+            draw_dashed_line(painter, pt(44.0, 10.0), pt(44.0, 19.0), fold, dash, gap);
+            draw_dashed_line(painter, pt(44.0, 36.0), pt(44.0, 45.0), fold, dash, gap);
+            // Right hembra
+            let slot_r = Rect::from_min_max(pt(110.0, 19.0), pt(116.0, 36.0));
+            painter.rect_stroke(slot_r, 3.0 * s, cut_thin, egui::StrokeKind::Middle);
+            draw_dashed_line(painter, pt(116.0, 10.0), pt(116.0, 19.0), fold, dash, gap);
+            draw_dashed_line(painter, pt(116.0, 36.0), pt(116.0, 45.0), fold, dash, gap);
+            // Right macho
+            draw_dashed_line(painter, pt(126.0, 10.0), pt(126.0, 45.0), fold, dash, gap);
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(138.0, 10.0),
+                    pt(138.0, 19.0),
+                    pt(144.0, 19.0),
+                    pt(144.0, 36.0),
+                    pt(138.0, 36.0),
+                    pt(138.0, 45.0),
+                ],
+                cut,
+            ));
+        }
+
+        PartKind::DoubleFlaps => {
+            for (x, w) in [(16.0, 29.0), (48.0, 31.0), (82.0, 29.0), (114.0, 31.0)] {
+                let r = Rect::from_min_max(pt(x, 7.0), pt(x + w, 42.0));
+                painter.rect_stroke(r, 0.0, cut_thin, egui::StrokeKind::Middle);
+            }
+            draw_dashed_line(painter, pt(16.0, 24.0), pt(145.0, 24.0), cut_faint, 2.5 * s, 3.0 * s);
+            draw_dashed_line(painter, pt(16.0, 42.0), pt(145.0, 42.0), fold, dash, gap);
+        }
+
+        PartKind::Windows => {
+            // Dashed magenta frame + blue inner rounded window + diagonal reflection lines
+            let x0 = 18.0;
+            let y0 = 10.0;
+            let x1 = 142.0;
+            let y1 = 45.0;
+            draw_dashed_line(painter, pt(x0, y0), pt(x1, y0), fold, dash, gap);
+            draw_dashed_line(painter, pt(x1, y0), pt(x1, y1), fold, dash, gap);
+            draw_dashed_line(painter, pt(x1, y1), pt(x0, y1), fold, dash, gap);
+            draw_dashed_line(painter, pt(x0, y1), pt(x0, y0), fold, dash, gap);
+            let win = Rect::from_min_max(pt(38.0, 16.0), pt(122.0, 39.0));
+            painter.rect_stroke(win, 4.0 * s, cut, egui::StrokeKind::Middle);
+            painter.line_segment([pt(48.0, 33.0), pt(60.0, 21.0)], cut_faint);
+            painter.line_segment([pt(57.0, 33.0), pt(66.0, 24.0)], cut_faint);
+        }
+
+        PartKind::Chamfer => {
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(18.0, 42.0),
+                    pt(18.0, 22.0),
+                    pt(30.0, 12.0),
+                    pt(130.0, 12.0),
+                    pt(142.0, 22.0),
+                    pt(142.0, 42.0),
+                ],
+                cut,
+            ));
+            draw_dashed_line(painter, pt(18.0, 22.0), pt(18.0, 12.0), cut_faint, 2.0 * s, 2.0 * s);
+            draw_dashed_line(painter, pt(18.0, 12.0), pt(30.0, 12.0), cut_faint, 2.0 * s, 2.0 * s);
+            draw_dashed_line(painter, pt(130.0, 12.0), pt(142.0, 12.0), cut_faint, 2.0 * s, 2.0 * s);
+            draw_dashed_line(painter, pt(142.0, 12.0), pt(142.0, 22.0), cut_faint, 2.0 * s, 2.0 * s);
+            draw_dashed_line(painter, pt(20.0, 42.0), pt(140.0, 42.0), fold, dash, gap);
+        }
+    }
+}
