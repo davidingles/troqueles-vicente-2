@@ -862,6 +862,33 @@ pub fn draw_cad_scene(
             p.circle_stroke(cs, r_px, Stroke::new(1.35_f32, base_col));
         }
     }
+
+    // 7. User Text annotations (Texto tool)
+    for txt in &doc.texts {
+        if txt.content.is_empty() {
+            continue;
+        }
+        let s_pos = cam.world_to_screen(canvas_rect, txt.pos);
+        let font_px = ((txt.size_mm as f64) * cam.zoom).clamp(4.0, 360.0) as f32;
+        let col = Color32::from_rgb(txt.color[0], txt.color[1], txt.color[2]);
+        let galley = p.layout_no_wrap(txt.content.clone(), FontId::proportional(font_px), col);
+        let rect = Rect::from_center_size(s_pos, galley.size());
+        if selected_ids.contains(&txt.id) {
+            let sel_rect = rect.expand(4.0);
+            p.rect_filled(
+                sel_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 36),
+            );
+            p.rect_stroke(
+                sel_rect,
+                3.0,
+                Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        p.galley(rect.min, galley, col);
+    }
 }
 
 pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, snap: SnapResult) {

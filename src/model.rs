@@ -271,12 +271,23 @@ pub struct RegionFill {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextItem {
+    pub id: u64,
+    pub pos: Vec2,
+    pub content: String,
+    pub size_mm: f32,
+    pub color: [u8; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentSnapshot {
     pub segments: Vec<Segment>,
     pub guides: Vec<Guide>,
     pub bezier_paths: Vec<BezierPath>,
     pub dimensions: Vec<Dimension>,
     pub fills: Vec<RegionFill>,
+    #[serde(default)]
+    pub texts: Vec<TextItem>,
     pub next_id: u64,
 }
 
@@ -287,6 +298,8 @@ pub struct Document {
     pub bezier_paths: Vec<BezierPath>,
     pub dimensions: Vec<Dimension>,
     pub fills: Vec<RegionFill>,
+    #[serde(default)]
+    pub texts: Vec<TextItem>,
     pub next_id: u64,
     #[serde(skip)]
     pub revision: u64,
@@ -310,6 +323,7 @@ impl Document {
             bezier_paths: Vec::new(),
             dimensions: Vec::new(),
             fills: Vec::new(),
+            texts: Vec::new(),
             next_id: 1,
             revision: 1,
             undo_stack: Vec::new(),
@@ -331,6 +345,7 @@ impl Document {
             bezier_paths: self.bezier_paths.clone(),
             dimensions: self.dimensions.clone(),
             fills: self.fills.clone(),
+            texts: self.texts.clone(),
             next_id: self.next_id,
         }
     }
@@ -381,6 +396,7 @@ impl Document {
         self.bezier_paths = snap.bezier_paths;
         self.dimensions = snap.dimensions;
         self.fills = snap.fills;
+        self.texts = snap.texts;
         self.next_id = snap.next_id;
         self.mark_changed();
     }
@@ -412,6 +428,19 @@ impl Document {
     pub fn add_guide(&mut self, orientation: GuideOrientation) -> u64 {
         let id = self.alloc_id();
         self.guides.push(Guide { id, orientation });
+        self.mark_changed();
+        id
+    }
+
+    pub fn add_text(&mut self, pos: Vec2, content: String, size_mm: f32, color: [u8; 3]) -> u64 {
+        let id = self.alloc_id();
+        self.texts.push(TextItem {
+            id,
+            pos,
+            content,
+            size_mm: size_mm.clamp(1.0, 500.0),
+            color,
+        });
         self.mark_changed();
         id
     }

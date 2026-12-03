@@ -406,6 +406,20 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([Pos2::new(rr.min.x + 2.0, rr.max.y - 2.0), Pos2::new(rr.max.x - 2.0, rr.min.y + 2.0)], thin);
             painter.line_segment([Pos2::new(rr.center().x, rr.max.y - 2.0), Pos2::new(rr.max.x - 2.0, rr.center().y)], thin);
         }
+        Tool::Text => {
+            // Classic CAD / Illustrator serif "T" text tool icon
+            let bold = Stroke::new(2.2_f32, col);
+            let serif = Stroke::new(1.6_f32, col);
+            let y_top = c.y - r * 0.72;
+            let y_bot = c.y + r * 0.76;
+            let x_l = c.x - r * 0.68;
+            let x_r = c.x + r * 0.68;
+            painter.line_segment([Pos2::new(x_l, y_top), Pos2::new(x_r, y_top)], bold);
+            painter.line_segment([Pos2::new(x_l, y_top), Pos2::new(x_l, y_top + r * 0.24)], serif);
+            painter.line_segment([Pos2::new(x_r, y_top), Pos2::new(x_r, y_top + r * 0.24)], serif);
+            painter.line_segment([Pos2::new(c.x, y_top), Pos2::new(c.x, y_bot)], bold);
+            painter.line_segment([Pos2::new(c.x - r * 0.34, y_bot), Pos2::new(c.x + r * 0.34, y_bot)], serif);
+        }
     }
 }
 

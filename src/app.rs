@@ -57,6 +57,7 @@ pub enum Tool {
     Tangent,
     Transform,
     Area,
+    Text,
 }
 
 impl Tool {
@@ -92,6 +93,7 @@ impl Tool {
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
+            Tool::Text => "Texto",
         }
     }
 
@@ -126,6 +128,7 @@ impl Tool {
                 | Tool::ErasePartial
                 | Tool::Scale
                 | Tool::Zoom
+                | Tool::Text
         )
     }
 
@@ -182,6 +185,7 @@ impl Tool {
             Tool::Tangent => Color32::from_rgb(0xe8, 0x79, 0xf9),
             Tool::Transform => Color32::from_rgb(0x06, 0xb6, 0xd4),
             Tool::Area => Color32::from_rgb(0x10, 0xb9, 0x81),
+            Tool::Text => Color32::from_rgb(0xf5, 0x9e, 0x0b),
         }
     }
 
@@ -217,6 +221,7 @@ impl Tool {
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
+            Tool::Text => "Texto",
         }
     }
 }
@@ -504,6 +509,18 @@ pub struct CadApp {
     pub light_canvas: bool,
     pub pencil_smooth_mm: f64,
     pub active_spline_drag: Option<(u64, PenDragTarget)>,
+    pub text_color: [u8; 3],
+    pub text_size_mm: f32,
+    pub text_apply_all: bool,
+    pub text_editing: Option<TextEditState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextEditState {
+    pub pos: Vec2,
+    pub existing_id: Option<u64>,
+    pub buffer: String,
+    pub focus_requested: bool,
 }
 
 impl Default for CadApp {
@@ -624,6 +641,10 @@ impl Default for CadApp {
             light_canvas: false,
             pencil_smooth_mm: 0.8,
             active_spline_drag: None,
+            text_color: [0xf5, 0x9e, 0x0b],
+            text_size_mm: 16.0,
+            text_apply_all: false,
+            text_editing: None,
         }
     }
 }
@@ -699,6 +720,9 @@ impl CadApp {
         self.move_repeat_armed = false;
         self.line_bezier_mode = false;
         self.transform_drag = None;
+        if next != Tool::Text && self.text_editing.is_some() {
+            self.commit_text_edit();
+        }
         if next == Tool::Array {
             self.array_mode = false;
             self.array_copies = 0;
@@ -1943,12 +1967,15 @@ impl CadApp {
             let before_s = self.doc.segments.len();
             let before_g = self.doc.guides.len();
             let before_d = self.doc.dimensions.len();
+            let before_t = self.doc.texts.len();
             self.doc.segments.retain(|s| !self.selected.contains(&s.id));
             self.doc.guides.retain(|g| !self.selected.contains(&g.id));
             self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+            self.doc.texts.retain(|t| !self.selected.contains(&t.id));
             let removed = (before_s - self.doc.segments.len())
                 + (before_g - self.doc.guides.len())
-                + (before_d - self.doc.dimensions.len());
+                + (before_d - self.doc.dimensions.len())
+                + (before_t - self.doc.texts.len());
             self.selected.clear();
             self.doc.mark_changed();
             self.status = format!("{removed} elemento(s) borrado(s).");
@@ -2377,12 +2404,15 @@ impl CadApp {
                 let before_s = self.doc.segments.len();
                 let before_g = self.doc.guides.len();
                 let before_d = self.doc.dimensions.len();
+                let before_t = self.doc.texts.len();
                 self.doc.segments.retain(|s| !self.selected.contains(&s.id));
                 self.doc.guides.retain(|g| !self.selected.contains(&g.id));
                 self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+                self.doc.texts.retain(|t| !self.selected.contains(&t.id));
                 let rem = (before_s - self.doc.segments.len())
                     + (before_g - self.doc.guides.len())
-                    + (before_d - self.doc.dimensions.len());
+                    + (before_d - self.doc.dimensions.len())
+                    + (before_t - self.doc.texts.len());
                 self.selected.clear();
                 self.last_f_seg = None;
                 self.doc.mark_changed();
@@ -2874,6 +2904,22 @@ impl CadApp {
         }
         match self.tool {
             Tool::Select => {
+                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
+                    if ctrl {
+                        if !self.selected.remove(&tid) {
+                            self.selected.insert(tid);
+                        }
+                    } else if shift {
+                        self.selected.insert(tid);
+                    } else if self.selected.len() == 1 && self.selected.contains(&tid) {
+                        self.selected.clear();
+                    } else {
+                        self.selected.clear();
+                        self.selected.insert(tid);
+                    }
+                    self.status = "Texto seleccionado (D/Supr: borrar · Herramienta Texto: editar).".into();
+                    return;
+                }
                 let hit = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, true);
                 if let Some((id, is_guide)) = hit {
                     if is_guide {
@@ -3370,6 +3416,36 @@ impl CadApp {
                             .into();
                 }
             }
+            Tool::Text => {
+                if self.text_editing.is_some() {
+                    self.commit_text_edit();
+                }
+                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.5) {
+                    if let Some(existing) = self.doc.texts.iter().find(|t| t.id == tid).cloned() {
+                        self.selected.clear();
+                        self.selected.insert(tid);
+                        if !self.text_apply_all {
+                            self.text_color = existing.color;
+                            self.text_size_mm = existing.size_mm;
+                        }
+                        self.text_editing = Some(TextEditState {
+                            pos: existing.pos,
+                            existing_id: Some(tid),
+                            buffer: existing.content,
+                            focus_requested: true,
+                        });
+                        self.status = "Texto: edita el texto y pulsa Enter para confirmar (Esc para cancelar).".into();
+                        return;
+                    }
+                }
+                self.text_editing = Some(TextEditState {
+                    pos: world_snap,
+                    existing_id: None,
+                    buffer: String::new(),
+                    focus_requested: true,
+                });
+                self.status = "Texto: escribe y pulsa Enter para colocar el texto (Esc para cancelar).".into();
+            }
             Tool::Parallel => {
                 match self.draft.clone() {
                     Some(Draft::ParallelContour {
@@ -3772,7 +3848,13 @@ impl CadApp {
                 }
             }
             Tool::Erase => {
-                if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, false) {
+                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.8) {
+                    self.doc.push_undo();
+                    self.doc.texts.retain(|t| t.id != tid);
+                    self.selected.remove(&tid);
+                    self.doc.mark_changed();
+                    self.status = "Delete: texto eliminado.".into();
+                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, false) {
                     self.delete_connected_or_guide(id, is_guide, "Delete");
                 }
             }
@@ -4188,6 +4270,25 @@ impl CadApp {
                         Color32::from_rgb(0xfb, 0x71, 0x85),
                     );
                 }
+                return;
+            }
+            Tool::Text if self.text_editing.is_none() => {
+                let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
+                let col = Color32::from_rgb(self.text_color[0], self.text_color[1], self.text_color[2]);
+                let font_px = ((self.text_size_mm as f64) * self.cam.zoom).clamp(8.0, 120.0) as f32;
+                let half = (font_px * 0.5).clamp(6.0, 28.0);
+                // Subtle I-beam cursor preview in the chosen text color & size
+                p.line_segment(
+                    [Pos2::new(s0.x, s0.y - half), Pos2::new(s0.x, s0.y + half)],
+                    Stroke::new(1.5_f32, col),
+                );
+                p.text(
+                    s0 + EguiVec2::new(6.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    "Texto",
+                    FontId::proportional(font_px),
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150),
+                );
                 return;
             }
             Tool::Mirror => {
@@ -6244,8 +6345,147 @@ impl CadApp {
         }
     }
 
+    fn nearest_text_item(&self, world_pt: Vec2, hit_tol: f64) -> Option<u64> {
+        let mut best: Option<(f64, u64)> = None;
+        for t in &self.doc.texts {
+            let half_h = (t.size_mm as f64 * 0.65).max(hit_tol);
+            let approx_w = (t.content.chars().count().max(1) as f64) * (t.size_mm as f64 * 0.58);
+            let half_w = (approx_w * 0.5).max(hit_tol);
+            let dx = (world_pt.x - t.pos.x).abs();
+            let dy = (world_pt.y - t.pos.y).abs();
+            if dx <= half_w + hit_tol && dy <= half_h + hit_tol {
+                let d = dx.hypot(dy);
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, t.id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(st) = self.text_editing.take() else {
+            return;
+        };
+        let trimmed = st.buffer.trim().to_string();
+        if let Some(existing_id) = st.existing_id {
+            if let Some(idx) = self.doc.texts.iter().position(|t| t.id == existing_id) {
+                self.doc.push_undo();
+                if trimmed.is_empty() {
+                    self.doc.texts.remove(idx);
+                    self.selected.remove(&existing_id);
+                    self.doc.mark_changed();
+                    self.status = "Texto vacío eliminado.".into();
+                } else {
+                    self.doc.texts[idx].content = trimmed;
+                    self.doc.texts[idx].color = self.text_color;
+                    self.doc.texts[idx].size_mm = self.text_size_mm;
+                    self.doc.mark_changed();
+                    self.status = "Texto actualizado.".into();
+                }
+            }
+        } else if !trimmed.is_empty() {
+            self.doc.push_undo();
+            let id = self
+                .doc
+                .add_text(st.pos, trimmed, self.text_size_mm, self.text_color);
+            self.selected.clear();
+            self.selected.insert(id);
+            self.status = "Texto añadido al lienzo.".into();
+        }
+    }
+
+    fn show_inline_text_editor(&mut self, ctx: &egui::Context) {
+        let Some(st) = self.text_editing.as_ref() else {
+            return;
+        };
+        let Some(canvas_rect) = self.last_canvas_rect else {
+            return;
+        };
+        let s_pos = self.cam.world_to_screen(canvas_rect, st.pos);
+        let anchor = Pos2::new(
+            (s_pos.x - 110.0).clamp(canvas_rect.min.x + 28.0, (canvas_rect.max.x - 270.0).max(canvas_rect.min.x + 28.0)),
+            (s_pos.y - 22.0).clamp(canvas_rect.min.y + 28.0, (canvas_rect.max.y - 54.0).max(canvas_rect.min.y + 28.0)),
+        );
+
+        let light = self.light_mode;
+        let bg = if light {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        } else {
+            Color32::from_rgb(0x13, 0x1b, 0x2e)
+        };
+        let accent = Tool::Text.accent();
+
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+
+        egui::Area::new(egui::Id::new("inline_text_editor_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(bg)
+                    .stroke(Stroke::new(1.6_f32, accent))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if let Some(edit) = self.text_editing.as_mut() {
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut edit.buffer)
+                                        .hint_text("Escribe el texto...")
+                                        .desired_width(185.0)
+                                        .font(FontId::proportional(14.0)),
+                                );
+                                if edit.focus_requested {
+                                    te.request_focus();
+                                    edit.focus_requested = false;
+                                }
+                                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    do_confirm = true;
+                                }
+                                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    do_cancel = true;
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("✓").size(13.5).strong().color(Color32::WHITE))
+                                        .fill(Color32::from_rgb(0x16, 0xa3, 0x4a))
+                                        .corner_radius(egui::CornerRadius::same(5)),
+                                )
+                                .on_hover_text("Confirmar texto (Enter)")
+                                .clicked()
+                            {
+                                do_confirm = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("✕").size(12.5).strong().color(Color32::WHITE))
+                                        .fill(Color32::from_rgb(0x64, 0x74, 0x8b))
+                                        .corner_radius(egui::CornerRadius::same(5)),
+                                )
+                                .on_hover_text("Cancelar (Esc)")
+                                .clicked()
+                            {
+                                do_cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if do_cancel {
+            self.text_editing = None;
+            self.status = "Edición de texto cancelada.".into();
+        } else if do_confirm {
+            self.commit_text_edit();
+        }
+    }
+
     fn show_fase4_modals(&mut self, ctx: &egui::Context) {
         self.show_quick_b1_modal(ctx);
+        self.show_inline_text_editor(ctx);
         // --- MODAL: NUEVA CAJA B1 (FEFCO 0201) ---
         if self.show_b1_modal {
             let mut open = self.show_b1_modal;
@@ -6859,7 +7099,7 @@ impl eframe::App for CadApp {
 
                 ui.add_space(4.0);
                 let all_tools = [
-                    Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Line,
+                    Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line,
                     Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
@@ -7405,6 +7645,7 @@ impl eframe::App for CadApp {
                     let hint = match self.tool {
                         Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido · Q: encuadrar todo.",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
+                        Tool::Text => "Texto: clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
@@ -8061,6 +8302,102 @@ impl eframe::App for CadApp {
                             }
                             opt_check_btn(ui, &mut self.parallel_use_dist, "Fijar distancia", Color32::from_rgb(0x4f, 0x46, 0xe5));
                             opt_check_btn(ui, &mut self.parallel_repeat, "Repetir", Color32::from_rgb(0x0d, 0x94, 0x88));
+                        }
+                        Tool::Text => {
+                            ui.label(
+                                RichText::new("Color")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if light {
+                                        Color32::from_rgb(0xb4, 0x53, 0x09)
+                                    } else {
+                                        Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                    }),
+                            );
+                            ui.scope(|ui| {
+                                ui.spacing_mut().interact_size = EguiVec2::new(36.0, 27.0);
+                                if ui
+                                    .color_edit_button_srgb(&mut self.text_color)
+                                    .on_hover_text("Elige el color del texto")
+                                    .changed()
+                                {
+                                    let edit_id = self.text_editing.as_ref().and_then(|e| e.existing_id);
+                                    let mut changed = false;
+                                    for t in &mut self.doc.texts {
+                                        if self.text_apply_all
+                                            || self.selected.contains(&t.id)
+                                            || edit_id == Some(t.id)
+                                        {
+                                            t.color = self.text_color;
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        self.doc.mark_changed();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Tamaño")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if light {
+                                        Color32::from_rgb(0x03, 0x69, 0xa1)
+                                    } else {
+                                        Color32::from_rgb(0x7d, 0xd3, 0xfc)
+                                    }),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.text_size_mm, 3.0..=120.0)
+                                        .step_by(0.5)
+                                        .show_value(true)
+                                        .suffix(" mm"),
+                                )
+                                .on_hover_text("Tamaño del texto en milímetros")
+                                .changed()
+                            {
+                                let edit_id = self.text_editing.as_ref().and_then(|e| e.existing_id);
+                                let mut changed = false;
+                                for t in &mut self.doc.texts {
+                                    if self.text_apply_all
+                                        || self.selected.contains(&t.id)
+                                        || edit_id == Some(t.id)
+                                    {
+                                        t.size_mm = self.text_size_mm;
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    self.doc.mark_changed();
+                                }
+                            }
+                            ui.separator();
+                            let chk = ui
+                                .checkbox(
+                                    &mut self.text_apply_all,
+                                    RichText::new("Cambiar todos los textos")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_primary),
+                                )
+                                .on_hover_text(
+                                    "Cuando está marcada, el color y el tamaño se aplican a todos los textos de la escena",
+                                );
+                            if chk.changed() && self.text_apply_all && !self.doc.texts.is_empty() {
+                                self.doc.push_undo();
+                                for t in &mut self.doc.texts {
+                                    t.color = self.text_color;
+                                    t.size_mm = self.text_size_mm;
+                                }
+                                self.doc.mark_changed();
+                                self.status = format!(
+                                    "Texto: color y tamaño ({:.1} mm) aplicados a los {} texto(s) de la escena.",
+                                    self.text_size_mm,
+                                    self.doc.texts.len()
+                                );
+                            }
                         }
                         Tool::Guide => {
                             if opt_mode_btn(ui, "— Horizontal", !self.guide_use_angle && self.guide_horizontal, Color32::from_rgb(0x0d, 0x94, 0x88)) {
