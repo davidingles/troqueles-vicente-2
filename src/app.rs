@@ -143,6 +143,7 @@ impl Tool {
             Tool::Circle => Some("C"),
             Tool::Mirror => Some("O"),
             Tool::Mediatriz => Some("W"),
+            Tool::Text => Some("A"),
             Tool::Array => Some("R"),
             Tool::SmartTrim => Some("T"),
             Tool::Intersect => Some("I"),
@@ -221,7 +222,7 @@ impl Tool {
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
-            Tool::Text => "Texto",
+            Tool::Text => "Texto (A)",
         }
     }
 }
@@ -2472,6 +2473,12 @@ impl CadApp {
                     }
                 }
             }
+            return;
+        }
+        // A: Texto
+        if !shift && ctx.input(|i| i.key_pressed(Key::A)) {
+            self.set_tool(Tool::Text);
+            self.status = "Texto (A): haz clic en el lienzo para escribir texto o sobre un texto existente para editarlo.".into();
             return;
         }
         // W: Mediatriz (W: guía · W×2: vector corte · W×3: vector hendido rojo)
@@ -7733,7 +7740,7 @@ impl eframe::App for CadApp {
                     let hint = match self.tool {
                         Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido · Q: encuadrar todo.",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
-                        Tool::Text => "Texto: clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
+                        Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
