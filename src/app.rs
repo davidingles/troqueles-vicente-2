@@ -671,7 +671,7 @@ impl Default for CadApp {
             tangent_use_radius: false,
             tangent_snap_active: false,
             select_same_color: false,
-            dim_mode: DimMode::PointToPoint,
+            dim_mode: DimMode::OrthoVectors,
             dim_axis_lock: DimAxisLock::Free,
             dim_scale: 1.0,
             dim_arrow_scale: 1.0,
@@ -830,6 +830,13 @@ impl CadApp {
         self.transform_drag = None;
         if next != Tool::Text && self.text_editing.is_some() {
             self.commit_text_edit();
+        }
+        if next == Tool::Dimension {
+            self.dim_mode = DimMode::OrthoVectors;
+            self.dim_axis_lock = DimAxisLock::Free;
+            self.live_corner_drag = None;
+            self.selected_live_corners.clear();
+            self.live_corner_input.clear();
         }
         if next == Tool::Array {
             self.array_mode = false;
@@ -2593,8 +2600,8 @@ impl CadApp {
 
         // Direct digit typing on canvas for active numeric tools (Live Corners, Mirror angle, Line length, etc.)
         if !ctrl && !alt {
-            let live_corner_typing =
-                self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty();
+            let live_corner_typing = self.tool != Tool::Dimension
+                && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty());
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 if let egui::Event::Text(txt) = ev {
@@ -2733,7 +2740,8 @@ impl CadApp {
 
         // Enter confirms typed numeric tools (Array, Line, Parallel, Pen)
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if !self.live_corner_input.is_empty()
+            if self.tool != Tool::Dimension
+                && !self.live_corner_input.is_empty()
                 && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty())
             {
                 if let Ok(val) = self.live_corner_input.replace(',', ".").parse::<f64>() {
@@ -2790,9 +2798,9 @@ impl CadApp {
         if !shift && ctx.input(|i| i.key_pressed(Key::M)) {
             if self.tool != Tool::Dimension {
                 self.set_tool(Tool::Dimension);
-                self.dim_mode = DimMode::PointToPoint;
+                self.dim_mode = DimMode::OrthoVectors;
                 self.dim_axis_lock = DimAxisLock::Free;
-                self.status = "Acotar (M): Punto a punto · M (×1): mover cota cercana en paralelo · M (×2): escalar fuente.".into();
+                self.status = "Acotar (M): Ortogonal vector-vector · M (×1): mover cota cercana en paralelo · M (×2): escalar fuente.".into();
             } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
                 self.draft = None;
                 // 2nd press of M -> restore offset and switch to live font scaling on that same dimension
@@ -9448,7 +9456,7 @@ impl eframe::App for CadApp {
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_bar")
             .resizable(false)
-            .exact_height(74.0)
+            .exact_height(98.0)
             .frame(
                 egui::Frame::NONE
                     .fill(bottom_bg)
@@ -9655,6 +9663,27 @@ impl eframe::App for CadApp {
                                             .strong()
                                             .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
                                     );
+                                });
+                            });
+
+                            // Tray Row 3: Mostrar nombres de áreas + slider de tamaño (fijo)
+                            ui.allocate_ui(EguiVec2::new(ui.available_width(), 22.0), |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add_enabled(
+                                        self.show_area_names,
+                                        egui::Slider::new(&mut self.area_name_size, 8.0..=24.0)
+                                            .show_value(true)
+                                            .max_decimals(0),
+                                    )
+                                    .on_hover_text("Tamaño del texto de los nombres de áreas");
+                                    ui.label(
+                                        RichText::new("Tamaño")
+                                            .size(11.0)
+                                            .color(if self.show_area_names { text_primary } else { text_muted }),
+                                    );
+                                    ui.checkbox(&mut self.show_area_names, "Mostrar nombres")
+                                        .on_hover_text("Mostrar nombres automáticos de cada área (BASE, A1, A2...)");
                                 });
                             });
                         });
@@ -10688,7 +10717,8 @@ impl eframe::App for CadApp {
                     self.doc.find_segment_index(c.seg1_id).is_some()
                         && self.doc.find_segment_index(c.seg2_id).is_some()
                 });
-                let hovered_live_corner = if self.live_corner_drag.is_none()
+                let hovered_live_corner = if self.tool != Tool::Dimension
+                    && self.live_corner_drag.is_none()
                     && self.mouse_over_canvas
                     && self.draft.is_none()
                     && !self.picking_base
@@ -11772,56 +11802,58 @@ impl eframe::App for CadApp {
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
                 }
-                if let Some(drag) = &self.live_corner_drag {
-                    if drag.is_dragging && drag.radius_mm >= 0.1 {
-                        self.draw_live_corners_preview_batch(
-                            &painter,
-                            canvas_rect,
-                            &drag.corners,
-                            &drag.anchor,
-                            drag.radius_mm,
-                        );
-                    } else {
-                        let draw_clip = Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
-                            canvas_rect.max,
-                        );
-                        let p = painter.with_clip_rect(draw_clip);
-                        for c in &drag.corners {
-                            self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
+                if self.tool != Tool::Dimension {
+                    if let Some(drag) = &self.live_corner_drag {
+                        if drag.is_dragging && drag.radius_mm >= 0.1 {
+                            self.draw_live_corners_preview_batch(
+                                &painter,
+                                canvas_rect,
+                                &drag.corners,
+                                &drag.anchor,
+                                drag.radius_mm,
+                            );
+                        } else {
+                            let draw_clip = Rect::from_min_max(
+                                Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+                                canvas_rect.max,
+                            );
+                            let p = painter.with_clip_rect(draw_clip);
+                            for c in &drag.corners {
+                                self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
+                            }
                         }
-                    }
-                } else {
-                    let typed_val = self
-                        .live_corner_input
-                        .replace(',', ".")
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| *v >= 0.1);
-                    if let (Some(val), Some(anchor)) = (typed_val, self.selected_live_corners.last()) {
-                        self.draw_live_corners_preview_batch(
-                            &painter,
-                            canvas_rect,
-                            &self.selected_live_corners,
-                            anchor,
-                            val,
-                        );
                     } else {
-                        let draw_clip = Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
-                            canvas_rect.max,
-                        );
-                        let p = painter.with_clip_rect(draw_clip);
-                        for (idx, c) in self.selected_live_corners.iter().enumerate() {
-                            let show_hint = idx + 1 == self.selected_live_corners.len() && hovered_live_corner.is_none();
-                            self.draw_single_corner_handle(&p, canvas_rect, c, true, show_hint);
-                        }
-                        if let Some(corner) = hovered_live_corner {
-                            let is_sel = self
-                                .selected_live_corners
-                                .iter()
-                                .any(|c| c.vertex.dist(corner.vertex) <= 0.2);
-                            self.draw_single_corner_handle(&p, canvas_rect, &corner, is_sel, true);
+                        let typed_val = self
+                            .live_corner_input
+                            .replace(',', ".")
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| *v >= 0.1);
+                        if let (Some(val), Some(anchor)) = (typed_val, self.selected_live_corners.last()) {
+                            self.draw_live_corners_preview_batch(
+                                &painter,
+                                canvas_rect,
+                                &self.selected_live_corners,
+                                anchor,
+                                val,
+                            );
+                        } else {
+                            let draw_clip = Rect::from_min_max(
+                                Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+                                canvas_rect.max,
+                            );
+                            let p = painter.with_clip_rect(draw_clip);
+                            for (idx, c) in self.selected_live_corners.iter().enumerate() {
+                                let show_hint = idx + 1 == self.selected_live_corners.len() && hovered_live_corner.is_none();
+                                self.draw_single_corner_handle(&p, canvas_rect, c, true, show_hint);
+                            }
+                            if let Some(corner) = hovered_live_corner {
+                                let is_sel = self
+                                    .selected_live_corners
+                                    .iter()
+                                    .any(|c| c.vertex.dist(corner.vertex) <= 0.2);
+                                self.draw_single_corner_handle(&p, canvas_rect, &corner, is_sel, true);
+                            }
                         }
                     }
                 }
