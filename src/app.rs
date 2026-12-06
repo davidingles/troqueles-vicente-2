@@ -9324,33 +9324,7 @@ impl eframe::App for CadApp {
                                 );
                             }
 
-                            // 6. Áreas (popup)
-                            {
-                                let popup_id = ui.make_persistent_id("special_areas_popup");
-                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                                let resp = special_pill(
-                                    ui,
-                                    "Áreas",
-                                    is_open || self.show_area_names,
-                                    "Mostrar nombres de áreas y ajustar tamaño de etiqueta",
-                                );
-                                if resp.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                }
-                                egui::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(185.0);
-                                        ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
-                                        ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).text("Tamaño"));
-                                    },
-                                );
-                            }
-
-                            // 7. Imagen overlay controls (only shown when an artwork image is loaded)
+                            // 6. Imagen overlay controls (only shown when an artwork image is loaded)
                             if self.artwork.is_some() {
                                 let popup_id = ui.make_persistent_id("special_artwork_popup");
                                 let is_open = ui.memory(|m| m.is_popup_open(popup_id));
