@@ -384,7 +384,7 @@ pub enum Draft {
     RulerGuideDrag { horizontal: bool, vertical: bool },
     ParallelRepeat(ParallelRepeatState),
     ClipboardPickRef { is_cut: bool },
-    ClipboardPaste,
+    ClipboardPaste { quadrant: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -1879,16 +1879,25 @@ impl CadApp {
         });
         if paste_triggered {
             if self.clipboard.is_some() {
-                self.draft = Some(Draft::ClipboardPaste);
-                self.status = "Pegar (Ctrl+V): haz clic cerca de un punto (o intersección) para pegar manteniendo la relación espacial. Esc: cancelar.".into();
+                self.draft = Some(Draft::ClipboardPaste { quadrant: 0 });
+                self.status = "Pegar (Ctrl+V): mueve cerca de un punto · Ctrl+Espacio: cambiar de cuadrante (1-4) · Clic: fijar · Esc: cancelar.".into();
             } else {
                 self.status = "Portapapeles vacío. Selecciona elementos y usa Ctrl+C o Ctrl+X primero.".into();
             }
             return;
         }
 
-        // Ctrl + Space: pivotar lo último pegado 90° alrededor del punto de pegado (4 cuadrantes)
+        // Ctrl + Space: cambiar de cuadrante cartesiano sobre el punto (antes o después de pegar)
         if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Space)) {
+            if let Some(Draft::ClipboardPaste { quadrant }) = &mut self.draft {
+                *quadrant = (*quadrant + 1) % 4;
+                let q = *quadrant;
+                self.status = format!(
+                    "Pegar (Ctrl+V): cuadrante {}/4 · Ctrl+Espacio: siguiente cuadrante · Clic: fijar · Esc: cancelar.",
+                    q + 1
+                );
+                return;
+            }
             self.pivot_last_paste_quadrant();
             return;
         }
@@ -3157,7 +3166,42 @@ impl CadApp {
         );
     }
 
-    fn paste_clipboard_at(&mut self, world_raw: Vec2) {
+    #[inline]
+    fn quadrant_signs(quadrant: u8) -> (f64, f64) {
+        match quadrant % 4 {
+            0 => (1.0, 1.0),
+            1 => (-1.0, 1.0),
+            2 => (-1.0, -1.0),
+            _ => (1.0, -1.0),
+        }
+    }
+
+    #[inline]
+    fn transform_point_quadrant(pt: Vec2, ref_pt: Vec2, target_pt: Vec2, quadrant: u8) -> Vec2 {
+        let (sx, sy) = Self::quadrant_signs(quadrant);
+        let d = pt.sub(ref_pt);
+        Vec2::new(target_pt.x + d.x * sx, target_pt.y + d.y * sy)
+    }
+
+    fn transform_guide_quadrant(ori: GuideOrientation, ref_pt: Vec2, target_pt: Vec2, quadrant: u8) -> GuideOrientation {
+        let (sx, sy) = Self::quadrant_signs(quadrant);
+        let g = Guide { id: 0, orientation: ori };
+        let (p0, v) = g.line_def();
+        let new_p0 = Self::transform_point_quadrant(p0, ref_pt, target_pt, quadrant);
+        let new_v = Vec2::new(v.x * sx, v.y * sy);
+        if new_v.y.abs() < 1e-6 {
+            GuideOrientation::Horizontal(new_p0.y)
+        } else if new_v.x.abs() < 1e-6 {
+            GuideOrientation::Vertical(new_p0.x)
+        } else {
+            GuideOrientation::Angled {
+                origin: new_p0,
+                angle_deg: new_v.y.atan2(new_v.x).to_degrees(),
+            }
+        }
+    }
+
+    fn paste_clipboard_at(&mut self, world_raw: Vec2, quadrant: u8) {
         let Some(clip) = self.clipboard.clone() else {
             self.draft = None;
             return;
@@ -3168,15 +3212,16 @@ impl CadApp {
             .map(|(p, k)| (p, Some(k)))
             .unwrap_or((world_raw, None));
 
-        let delta = target_pt.sub(clip.ref_point);
+        let ref_pt = clip.ref_point;
+        let (sx, sy) = Self::quadrant_signs(quadrant);
         self.doc.push_undo();
         let mut new_selected = HashSet::new();
         let mut group_remap: HashMap<u64, u64> = HashMap::new();
 
         for mut s in clip.segments {
             s.id = self.doc.alloc_id();
-            s.p1 = s.p1.add(delta);
-            s.p2 = s.p2.add(delta);
+            s.p1 = Self::transform_point_quadrant(s.p1, ref_pt, target_pt, quadrant);
+            s.p2 = Self::transform_point_quadrant(s.p2, ref_pt, target_pt, quadrant);
             if let Some(old_gid) = s.group_id {
                 let new_gid = *group_remap.entry(old_gid).or_insert_with(|| self.doc.alloc_id());
                 s.group_id = Some(new_gid);
@@ -3186,19 +3231,19 @@ impl CadApp {
         }
         for mut g in clip.guides {
             g.id = self.doc.alloc_id();
-            g.orientation = geometry::translate_guide(g.orientation, delta.x, delta.y);
+            g.orientation = Self::transform_guide_quadrant(g.orientation, ref_pt, target_pt, quadrant);
             new_selected.insert(g.id);
             self.doc.guides.push(g);
         }
         for mut bp in clip.bezier_paths {
             bp.id = self.doc.alloc_id();
             for n in &mut bp.nodes {
-                n.anchor = n.anchor.add(delta);
+                n.anchor = Self::transform_point_quadrant(n.anchor, ref_pt, target_pt, quadrant);
                 if let Some(hi) = &mut n.handle_in {
-                    *hi = hi.add(delta);
+                    *hi = Self::transform_point_quadrant(*hi, ref_pt, target_pt, quadrant);
                 }
                 if let Some(ho) = &mut n.handle_out {
-                    *ho = ho.add(delta);
+                    *ho = Self::transform_point_quadrant(*ho, ref_pt, target_pt, quadrant);
                 }
             }
             new_selected.insert(bp.id);
@@ -3206,20 +3251,35 @@ impl CadApp {
         }
         for mut d in clip.dimensions {
             d.id = self.doc.alloc_id();
-            d.p1 = d.p1.add(delta);
-            d.p2 = d.p2.add(delta);
+            d.p1 = Self::transform_point_quadrant(d.p1, ref_pt, target_pt, quadrant);
+            d.p2 = Self::transform_point_quadrant(d.p2, ref_pt, target_pt, quadrant);
+            d.offset = Vec2::new(d.offset.x * sx, d.offset.y * sy);
             if let Some(tp) = &mut d.text_pos {
-                *tp = tp.add(delta);
+                *tp = Self::transform_point_quadrant(*tp, ref_pt, target_pt, quadrant);
             }
-            if let DimensionKind::Angle { vertex, .. } = &mut d.kind {
-                *vertex = vertex.add(delta);
+            if let DimensionKind::Angle {
+                vertex,
+                start_angle,
+                sweep_angle,
+                ..
+            } = &mut d.kind
+            {
+                *vertex = Self::transform_point_quadrant(*vertex, ref_pt, target_pt, quadrant);
+                if sx < 0.0 {
+                    *start_angle = std::f64::consts::PI - *start_angle;
+                    *sweep_angle = -*sweep_angle;
+                }
+                if sy < 0.0 {
+                    *start_angle = -*start_angle;
+                    *sweep_angle = -*sweep_angle;
+                }
             }
             new_selected.insert(d.id);
             self.doc.dimensions.push(d);
         }
         for mut t in clip.texts {
             t.id = self.doc.alloc_id();
-            t.pos = t.pos.add(delta);
+            t.pos = Self::transform_point_quadrant(t.pos, ref_pt, target_pt, quadrant);
             new_selected.insert(t.id);
             self.doc.texts.push(t);
         }
@@ -3229,7 +3289,7 @@ impl CadApp {
         self.last_paste = Some(LastPasteState {
             pivot: target_pt,
             ids: new_selected,
-            quadrant: 0,
+            quadrant,
         });
         self.doc.mark_changed();
         self.draft = None;
@@ -3239,14 +3299,16 @@ impl CadApp {
             _ => "cursor",
         };
         self.status = format!(
-            "Pegados {pasted} elemento(s) en {kind_lbl} ({:.1}, {:.1}) · Ctrl+Espacio: pivotar en los 4 cuadrantes · Ctrl+V: pegar otro.",
-            target_pt.x, target_pt.y
+            "Pegados {pasted} elemento(s) en {kind_lbl} ({:.1}, {:.1}) · C{}/4 · Ctrl+Espacio: cambiar cuadrante · Ctrl+V: pegar otro.",
+            target_pt.x,
+            target_pt.y,
+            (quadrant % 4) + 1
         );
     }
 
     fn pivot_last_paste_quadrant(&mut self) {
         let Some(lp) = self.last_paste.clone() else {
-            self.status = "Ctrl+Espacio: pega primero con Ctrl+V para pivotar sobre el punto de pegado.".into();
+            self.status = "Ctrl+Espacio: usa Ctrl+V para pegar y cambiar entre los 4 cuadrantes.".into();
             return;
         };
         let has_any = self.doc.segments.iter().any(|s| lp.ids.contains(&s.id))
@@ -3260,54 +3322,89 @@ impl CadApp {
         }
 
         let pivot = lp.pivot;
-        let angle = std::f64::consts::FRAC_PI_2;
+        let old_q = lp.quadrant % 4;
+        let next_q = (old_q + 1) % 4;
+        let (osx, osy) = Self::quadrant_signs(old_q);
+        let (nsx, nsy) = Self::quadrant_signs(next_q);
+        // Relative flip from old_q to next_q around pivot:
+        let rel_sx = osx * nsx;
+        let rel_sy = osy * nsy;
+        let mirror_pt = |pt: Vec2| -> Vec2 {
+            let d = pt.sub(pivot);
+            Vec2::new(pivot.x + d.x * rel_sx, pivot.y + d.y * rel_sy)
+        };
+
         self.doc.push_undo();
 
         for s in &mut self.doc.segments {
             if lp.ids.contains(&s.id) {
-                s.p1 = s.p1.rotate_around(pivot, angle);
-                s.p2 = s.p2.rotate_around(pivot, angle);
+                s.p1 = mirror_pt(s.p1);
+                s.p2 = mirror_pt(s.p2);
             }
         }
         for g in &mut self.doc.guides {
             if lp.ids.contains(&g.id) {
-                g.orientation = geometry::rotate_guide_orientation(g.orientation, pivot, angle);
+                let (p0, v) = g.line_def();
+                let new_p0 = mirror_pt(p0);
+                let new_v = Vec2::new(v.x * rel_sx, v.y * rel_sy);
+                g.orientation = if new_v.y.abs() < 1e-6 {
+                    GuideOrientation::Horizontal(new_p0.y)
+                } else if new_v.x.abs() < 1e-6 {
+                    GuideOrientation::Vertical(new_p0.x)
+                } else {
+                    GuideOrientation::Angled {
+                        origin: new_p0,
+                        angle_deg: new_v.y.atan2(new_v.x).to_degrees(),
+                    }
+                };
             }
         }
         for bp in &mut self.doc.bezier_paths {
             if lp.ids.contains(&bp.id) {
                 for n in &mut bp.nodes {
-                    n.anchor = n.anchor.rotate_around(pivot, angle);
+                    n.anchor = mirror_pt(n.anchor);
                     if let Some(hi) = &mut n.handle_in {
-                        *hi = hi.rotate_around(pivot, angle);
+                        *hi = mirror_pt(*hi);
                     }
                     if let Some(ho) = &mut n.handle_out {
-                        *ho = ho.rotate_around(pivot, angle);
+                        *ho = mirror_pt(*ho);
                     }
                 }
             }
         }
         for d in &mut self.doc.dimensions {
             if lp.ids.contains(&d.id) {
-                d.p1 = d.p1.rotate_around(pivot, angle);
-                d.p2 = d.p2.rotate_around(pivot, angle);
-                d.offset = d.offset.rotate_around(Vec2::ZERO, angle);
+                d.p1 = mirror_pt(d.p1);
+                d.p2 = mirror_pt(d.p2);
+                d.offset = Vec2::new(d.offset.x * rel_sx, d.offset.y * rel_sy);
                 if let Some(tp) = &mut d.text_pos {
-                    *tp = tp.rotate_around(pivot, angle);
+                    *tp = mirror_pt(*tp);
                 }
-                if let DimensionKind::Angle { vertex, start_angle, .. } = &mut d.kind {
-                    *vertex = vertex.rotate_around(pivot, angle);
-                    *start_angle += angle;
+                if let DimensionKind::Angle {
+                    vertex,
+                    start_angle,
+                    sweep_angle,
+                    ..
+                } = &mut d.kind
+                {
+                    *vertex = mirror_pt(*vertex);
+                    if rel_sx < 0.0 {
+                        *start_angle = std::f64::consts::PI - *start_angle;
+                        *sweep_angle = -*sweep_angle;
+                    }
+                    if rel_sy < 0.0 {
+                        *start_angle = -*start_angle;
+                        *sweep_angle = -*sweep_angle;
+                    }
                 }
             }
         }
         for t in &mut self.doc.texts {
             if lp.ids.contains(&t.id) {
-                t.pos = t.pos.rotate_around(pivot, angle);
+                t.pos = mirror_pt(t.pos);
             }
         }
 
-        let next_q = (lp.quadrant + 1) % 4;
         self.selected = lp.ids.clone();
         self.last_paste = Some(LastPasteState {
             pivot,
@@ -3315,12 +3412,11 @@ impl CadApp {
             quadrant: next_q,
         });
         self.doc.mark_changed();
-        let deg = (next_q as u16) * 90;
         self.status = format!(
-            "Pegado pivotado sobre ({:.1}, {:.1}) → cuadrante {}/4 ({deg}°). Pulsa Ctrl+Espacio para el siguiente cuadrante.",
+            "Pegado en cuadrante {}/4 respecto a ({:.1}, {:.1}). Pulsa Ctrl+Espacio para el siguiente cuadrante.",
+            next_q + 1,
             pivot.x,
-            pivot.y,
-            next_q + 1
+            pivot.y
         );
     }
 
@@ -3332,8 +3428,8 @@ impl CadApp {
             self.commit_clipboard_at(world_raw, is_cut);
             return;
         }
-        if matches!(self.draft, Some(Draft::ClipboardPaste)) {
-            self.paste_clipboard_at(world_raw);
+        if let Some(Draft::ClipboardPaste { quadrant }) = self.draft {
+            self.paste_clipboard_at(world_raw, quadrant);
             return;
         }
         if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
@@ -6116,18 +6212,39 @@ impl CadApp {
                     accent,
                 );
             }
-            Draft::ClipboardPaste => {
+            Draft::ClipboardPaste { quadrant } => {
                 if let Some(clip) = &self.clipboard {
-                    let delta = world_cur.sub(clip.ref_point);
+                    let q = *quadrant;
+                    let ref_pt = clip.ref_point;
+                    let (sx, sy) = Self::quadrant_signs(q);
+                    let target_s = self.cam.world_to_screen(canvas_rect, world_cur);
+                    // Subtle Cartesian axes through the target point so the 4 quadrants are crystal clear
+                    let axis_col = Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 65);
+                    draw_dashed_line(
+                        &p,
+                        Pos2::new(canvas_rect.min.x, target_s.y),
+                        Pos2::new(canvas_rect.max.x, target_s.y),
+                        Stroke::new(1.0_f32, axis_col),
+                        6.0,
+                        6.0,
+                    );
+                    draw_dashed_line(
+                        &p,
+                        Pos2::new(target_s.x, canvas_rect.min.y),
+                        Pos2::new(target_s.x, canvas_rect.max.y),
+                        Stroke::new(1.0_f32, axis_col),
+                        6.0,
+                        6.0,
+                    );
                     for s in &clip.segments {
-                        let a = self.cam.world_to_screen(canvas_rect, s.p1.add(delta));
-                        let b = self.cam.world_to_screen(canvas_rect, s.p2.add(delta));
+                        let a = self.cam.world_to_screen(canvas_rect, Self::transform_point_quadrant(s.p1, ref_pt, world_cur, q));
+                        let b = self.cam.world_to_screen(canvas_rect, Self::transform_point_quadrant(s.p2, ref_pt, world_cur, q));
                         draw_dashed_line(&p, a, b, Stroke::new(1.8_f32, cyan), 6.0, 4.0);
                     }
                     for g in &clip.guides {
                         let shifted = Guide {
                             id: 0,
-                            orientation: geometry::translate_guide(g.orientation, delta.x, delta.y),
+                            orientation: Self::transform_guide_quadrant(g.orientation, ref_pt, world_cur, q),
                         };
                         let (p0, v) = shifted.line_def();
                         let s0 = self.cam.world_to_screen(canvas_rect, p0);
@@ -6135,17 +6252,19 @@ impl CadApp {
                         draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.5_f32, cyan), 7.0, 5.0);
                     }
                     for d in &clip.dimensions {
-                        let (a_w, b_w) = d.line_endpoints();
-                        let a = self.cam.world_to_screen(canvas_rect, a_w.add(delta));
-                        let b = self.cam.world_to_screen(canvas_rect, b_w.add(delta));
+                        let a_w = Self::transform_point_quadrant(d.p1, ref_pt, world_cur, q)
+                            .add(Vec2::new(d.offset.x * sx, d.offset.y * sy));
+                        let b_w = Self::transform_point_quadrant(d.p2, ref_pt, world_cur, q)
+                            .add(Vec2::new(d.offset.x * sx, d.offset.y * sy));
+                        let a = self.cam.world_to_screen(canvas_rect, a_w);
+                        let b = self.cam.world_to_screen(canvas_rect, b_w);
                         draw_dashed_line(&p, a, b, Stroke::new(1.5_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)), 5.0, 4.0);
                     }
                     for t in &clip.texts {
-                        let ts = self.cam.world_to_screen(canvas_rect, t.pos.add(delta));
+                        let ts = self.cam.world_to_screen(canvas_rect, Self::transform_point_quadrant(t.pos, ref_pt, world_cur, q));
                         p.text(ts, Align2::LEFT_BOTTOM, &t.content, FontId::proportional(12.0), cyan);
                     }
                     let cur_s = self.cam.world_to_screen(canvas_rect, self.last_world_mouse);
-                    let target_s = self.cam.world_to_screen(canvas_rect, world_cur);
                     draw_dashed_line(&p, cur_s, target_s, Stroke::new(1.4_f32, cyan), 5.0, 4.0);
                     p.circle_stroke(target_s, 10.0, Stroke::new(2.0_f32, cyan));
                     p.circle_filled(target_s, 3.8, Color32::WHITE);
@@ -6166,7 +6285,12 @@ impl CadApp {
                     p.text(
                         target_s + EguiVec2::new(14.0, -12.0),
                         Align2::LEFT_BOTTOM,
-                        format!("Pegar en {kind_txt} ({:.1}, {:.1}) · clic: fijar · Esc: cancelar", world_cur.x, world_cur.y),
+                        format!(
+                            "Pegar en {kind_txt} ({:.1}, {:.1}) · C{}/4 · Ctrl+Espacio: cuadrante · Clic: fijar",
+                            world_cur.x,
+                            world_cur.y,
+                            (q % 4) + 1
+                        ),
                         FontId::proportional(12.5),
                         cyan,
                     );
@@ -9516,7 +9640,7 @@ impl eframe::App for CadApp {
                 if let Some(sp) = self.last_screen_mouse {
                     let raw = self.cam.screen_to_world(canvas_rect, sp);
                     self.last_world_mouse = raw;
-                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)) {
+                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })) {
                         if let Some((pt, kind)) = self.spatial.nearest_reference_point(&self.doc, raw) {
                             self.last_snap = SnapResult { point: pt, kind: Some(kind) };
                         } else {
@@ -9988,7 +10112,7 @@ impl eframe::App for CadApp {
                 if self.tool == Tool::Transform
                     && !matches!(
                         self.draft,
-                        Some(Draft::RulerGuideDrag { .. } | Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)
+                        Some(Draft::RulerGuideDrag { .. } | Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })
                     )
                 {
                     if let Some((bmin, bmax)) = self.selected_segments_bbox() {
@@ -10051,7 +10175,7 @@ impl eframe::App for CadApp {
                 // Left-drag marquee for Select / Transform (outside box) / Erase / ErasePartial / Stretch / Zoom
                 let is_clipboard_modal = matches!(
                     self.draft,
-                    Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)
+                    Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })
                 );
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
@@ -10398,7 +10522,7 @@ impl eframe::App for CadApp {
                                 | Draft::RulerGuideDrag { .. }
                                 | Draft::ParallelRepeat(_)
                                 | Draft::ClipboardPickRef { .. }
-                                | Draft::ClipboardPaste
+                                | Draft::ClipboardPaste { .. }
                                 | Draft::PenBezier { .. }
                         )
                     )
