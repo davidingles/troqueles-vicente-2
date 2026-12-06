@@ -547,6 +547,7 @@ pub struct CadApp {
     pub library: LibraryState,
     pub clipboard: Option<CadClipboard>,
     pub last_paste: Option<LastPasteState>,
+    pub pending_os_clipboard_sync: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +692,7 @@ impl Default for CadApp {
             library: LibraryState::default(),
             clipboard: None,
             last_paste: None,
+            pending_os_clipboard_sync: false,
         }
     }
 }
@@ -3128,6 +3130,8 @@ impl CadApp {
             dimensions,
             texts,
         });
+        // Ensure OS clipboard has non-empty text so egui-winit always emits Event::Paste on Ctrl+V
+        self.pending_os_clipboard_sync = true;
 
         if is_cut {
             self.doc.push_undo();
@@ -7607,6 +7611,10 @@ impl eframe::App for CadApp {
             self.status = "Selección de área para piezas cancelada.".into();
         }
 
+        if self.pending_os_clipboard_sync {
+            ctx.copy_text("TROQUELES_VICENTE_CLIPBOARD".to_owned());
+            self.pending_os_clipboard_sync = false;
+        }
         self.handle_shortcuts(ctx);
 
         // ====================================================================
@@ -10307,6 +10315,10 @@ impl eframe::App for CadApp {
                         } else {
                             let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
                             self.handle_canvas_click(raw, snapped, hit_tol_mm, ctrl, shift);
+                            if self.pending_os_clipboard_sync {
+                                ctx.copy_text("TROQUELES_VICENTE_CLIPBOARD".to_owned());
+                                self.pending_os_clipboard_sync = false;
+                            }
                         }
                     }
                 }
