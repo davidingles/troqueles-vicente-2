@@ -3563,6 +3563,43 @@ impl CadApp {
             }
         }
 
+        // 2b. Single Bezier spline / fillet curve selected
+        if sel_segs.len() >= 2 && sel_guides.is_empty() && sel_texts.is_empty() && sel_dims.is_empty() {
+            if let Some(gid) = sel_segs[0].group_id {
+                if sel_segs.iter().all(|s| s.group_id == Some(gid)) {
+                    if let Some(bp) = self.doc.bezier_paths.iter().find(|b| b.id == gid) {
+                        let total_len: f64 = sel_segs.iter().map(|s| s.length()).sum();
+                        // If it's a 2-node arc spline (like a corner fillet), estimate its radius R
+                        if !bp.closed && bp.nodes.len() == 2 {
+                            let p0 = bp.nodes[0].anchor;
+                            let p3 = bp.nodes[1].anchor;
+                            let c1 = bp.nodes[0].handle_out.unwrap_or(p0);
+                            let c2 = bp.nodes[1].handle_in.unwrap_or(p3);
+                            // Cubic midpoint at t = 0.5: (p0 + 3*c1 + 3*c2 + p3) / 8
+                            let mid = Vec2::new(
+                                (p0.x + 3.0 * c1.x + 3.0 * c2.x + p3.x) * 0.125,
+                                (p0.y + 3.0 * c1.y + 3.0 * c2.y + p3.y) * 0.125,
+                            );
+                            let a = p0.dist(mid);
+                            let b = mid.dist(p3);
+                            let c = p0.dist(p3);
+                            let area2 = (mid.sub(p0).cross(p3.sub(p0))).abs();
+                            if area2 > 1e-4 {
+                                let radius = (a * b * c) / (2.0 * area2);
+                                return Some(format!(
+                                    "Curva (Spline): R {radius:.2} mm · Long. {total_len:.1} mm"
+                                ));
+                            }
+                        }
+                        return Some(format!(
+                            "Spline ({} nodos): Long. {total_len:.1} mm",
+                            bp.nodes.len()
+                        ));
+                    }
+                }
+            }
+        }
+
         // 3. Multiple segments (bounding box + total length)
         if !sel_segs.is_empty() {
             let mut min_x = f64::INFINITY;

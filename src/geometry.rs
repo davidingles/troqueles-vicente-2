@@ -742,30 +742,32 @@ pub fn corner_chamfer_or_fillet(
     if !rounded {
         doc.add_segment(p, q, s.kind, s.stroke_color, None);
     } else {
-        let bis = u.add(z).normalized().ok_or("Ángulo inválido.")?;
-        let d = value / (angle * 0.5).sin();
-        let c = vertex.add(bis.scale(d));
-        let start = (p.y - c.y).atan2(p.x - c.x);
-        let end = (q.y - c.y).atan2(q.x - c.x);
-        let mut sweep = end - start;
-        while sweep > std::f64::consts::PI {
-            sweep -= std::f64::consts::TAU;
-        }
-        while sweep < -std::f64::consts::PI {
-            sweep += std::f64::consts::TAU;
-        }
-        let steps = ((sweep.abs() / 0.08).ceil() as usize).clamp(8, 96);
-        let mut prev_pt = p;
-        for n in 1..=steps {
-            let next_pt = if n == steps {
-                q
-            } else {
-                let a = start + sweep * (n as f64 / steps as f64);
-                Vec2::new(c.x + value * a.cos(), c.y + value * a.sin())
-            };
-            doc.add_segment(prev_pt, next_pt, s.kind, s.stroke_color, None);
-            prev_pt = next_pt;
-        }
+        // Create a single persistent, selectable cubic Bézier spline matching the exact circular arc
+        // (kappa = 4/3 * tan(arc_sweep / 4) * R).
+        let arc_sweep = std::f64::consts::PI - angle;
+        let kappa = (4.0 / 3.0) * (arc_sweep * 0.25).tan() * value;
+        let h_p = p.sub(u.scale(kappa));
+        let h_q = q.sub(z.scale(kappa));
+        let bp_id = doc.alloc_id();
+        doc.bezier_paths.push(crate::model::BezierPath {
+            id: bp_id,
+            kind: s.kind,
+            stroke_color: s.stroke_color,
+            nodes: vec![
+                BezierNode {
+                    anchor: p,
+                    handle_in: None,
+                    handle_out: Some(h_p),
+                },
+                BezierNode {
+                    anchor: q,
+                    handle_in: Some(h_q),
+                    handle_out: None,
+                },
+            ],
+            closed: false,
+        });
+        rebuild_bezier_segments(doc, bp_id);
     }
     doc.mark_changed();
     Ok(())
