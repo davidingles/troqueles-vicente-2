@@ -150,19 +150,30 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.circle_filled(tip, 1.2, col);
         }
         Tool::Rect => {
-            let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.7, r * 1.3));
-            painter.rect_stroke(rr, 0.0, s, egui::StrokeKind::Middle);
-        }
-        Tool::Circle => {
-            // Combined Circle + Square icon (C = Circle, C×2 = Rect, C×3 = Star)
-            let cr = r * 0.48;
-            let cc = Pos2::new(c.x - r * 0.42, c.y);
-            painter.circle_stroke(cc, cr, thin);
+            // Composite "Formas" icon: Square (top-left), Circle (top-right), Triangle (bottom-center)
             let sq = Rect::from_center_size(
-                Pos2::new(c.x + r * 0.44, c.y),
-                EguiVec2::splat(r * 0.90),
+                Pos2::new(c.x - r * 0.44, c.y - r * 0.36),
+                EguiVec2::splat(r * 0.78),
             );
             painter.rect_stroke(sq, 0.0, thin, egui::StrokeKind::Middle);
+            painter.circle_stroke(Pos2::new(c.x + r * 0.46, c.y - r * 0.36), r * 0.40, thin);
+            let tri = vec![
+                Pos2::new(c.x, c.y + r * 0.02),
+                Pos2::new(c.x - r * 0.56, c.y + r * 0.86),
+                Pos2::new(c.x + r * 0.56, c.y + r * 0.86),
+            ];
+            painter.add(egui::Shape::closed_line(tri, thin));
+        }
+        Tool::Circle => {
+            painter.circle_stroke(c, r * 0.78, s);
+        }
+        Tool::Triangle => {
+            let tri = vec![
+                Pos2::new(c.x, c.y - r * 0.80),
+                Pos2::new(c.x - r * 0.82, c.y + r * 0.72),
+                Pos2::new(c.x + r * 0.82, c.y + r * 0.72),
+            ];
+            painter.add(egui::Shape::closed_line(tri, s));
         }
         Tool::Star => {
             // 5-point star icon

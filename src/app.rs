@@ -42,6 +42,7 @@ pub enum Tool {
     Pencil,
     Rect,
     Circle,
+    Triangle,
     Star,
     StrokeColor,
     Guide,
@@ -78,7 +79,8 @@ impl Tool {
             Tool::Pencil => "Lápiz",
             Tool::Rect => "Rectángulo",
             Tool::Circle => "Círculo",
-            Tool::Star => "Triángulo / Estrella",
+            Tool::Triangle => "Triángulo",
+            Tool::Star => "Estrella",
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
@@ -116,6 +118,7 @@ impl Tool {
                 | Tool::Pencil
                 | Tool::Rect
                 | Tool::Circle
+                | Tool::Triangle
                 | Tool::Star
                 | Tool::StrokeColor
                 | Tool::Parallel
@@ -145,7 +148,7 @@ impl Tool {
             Tool::Line => Some("L"),
             Tool::Pen => Some("P"),
             Tool::Pencil => Some("N"),
-            Tool::Circle => Some("C"),
+            Tool::Rect => Some("C"),
             Tool::Mirror => Some("O"),
             Tool::Mediatriz => Some("W"),
             Tool::Text => Some("A"),
@@ -172,6 +175,7 @@ impl Tool {
             Tool::Pencil => Color32::from_rgb(0xfa, 0xcc, 0x15),
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
             Tool::Circle => Color32::from_rgb(0xfb, 0x92, 0x3c),
+            Tool::Triangle => Color32::from_rgb(0x38, 0xbd, 0xf8),
             Tool::Star => Color32::from_rgb(0xfb, 0xbf, 0x24),
             Tool::StrokeColor => Color32::from_rgb(0xa7, 0x8b, 0xfa),
             Tool::Guide => Color32::from_rgb(0x2d, 0xd4, 0xbf),
@@ -206,9 +210,10 @@ impl Tool {
             Tool::Perpendicular => "Perpendicular (L→P · selecciona una línea base)",
             Tool::Pen => "Pluma (P)",
             Tool::Pencil => "Lápiz (N · N×2: suavizar spline · N×3: cerrar)",
-            Tool::Rect => "Rectángulo (C×2)",
-            Tool::Circle => "Círculo (C) / Rectángulo (C×2) / Triángulo-Estrella (C×3)",
-            Tool::Star => "Triángulo / Estrella (C×3)",
+            Tool::Rect => "Formas (C): Rectángulo → Círculo → Triángulo → Estrella",
+            Tool::Circle => "Círculo (C×2)",
+            Tool::Triangle => "Triángulo (C×3)",
+            Tool::Star => "Estrella (C×4)",
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
@@ -321,6 +326,7 @@ pub enum Draft {
         normal: Vec2,
     },
     RectStart(Vec2),
+    TriangleStart(Vec2),
     CircleCenter(Vec2),
     StarCenter(Vec2),
     StarInner {
@@ -2404,7 +2410,7 @@ impl CadApp {
                     if txt.len() == 1 && txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-') {
                         if matches!(
                             self.draft,
-                            Some(Draft::RectStart(_) | Draft::LineStart(_))
+                            Some(Draft::RectStart(_) | Draft::TriangleStart(_) | Draft::LineStart(_))
                         ) {
                             let ch = if txt == "," { "." } else { txt.as_str() };
                             self.xy_dim_input.push_str(ch);
@@ -2698,23 +2704,27 @@ impl CadApp {
             }
             return;
         }
-        // C: C×1 = Círculo, C×2 = Rectángulo, C×3 = Triángulo/Estrella (cicla)
+        // C: Formas — C×1 = Rectángulo/Cuadrado, C×2 = Círculo, C×3 = Triángulo, C×4 = Estrella
         if ctx.input(|i| i.key_pressed(Key::C)) {
             match self.tool {
-                Tool::Circle => {
-                    self.set_tool(Tool::Rect);
-                    self.status = "Rectángulo (C×2): 1º clic en una esquina; después escribe X Y (ej: 120 80) + Enter o haz 2º clic.".into();
-                }
                 Tool::Rect => {
+                    self.set_tool(Tool::Circle);
+                    self.status = "Formas · Círculo (C×2): clic en el centro, estira y escribe el radio + Enter (o 2º clic).".into();
+                }
+                Tool::Circle => {
+                    self.set_tool(Tool::Triangle);
+                    self.status = "Formas · Triángulo (C×3): 1º clic en esquina base; luego escribe X Y (ej: 100 80) + Enter o haz 2º clic (Shift: equilátero).".into();
+                }
+                Tool::Triangle => {
                     self.set_tool(Tool::Star);
                     self.status = format!(
-                        "Triángulo / Estrella (C×3 · {} puntas): 1º clic centro, rueda = puntas, 2º clic tamaño, mueve el hilo y 3º clic para fijar.",
+                        "Formas · Estrella (C×4 · {} puntas): 1º clic centro, rueda = puntas, 2º clic tamaño, mueve el hilo y 3º clic para fijar.",
                         self.star_points
                     );
                 }
                 _ => {
-                    self.set_tool(Tool::Circle);
-                    self.status = "Círculo (C): clic en el centro, estira y escribe el radio (o 2º clic). Pulsa C para Rectángulo / Triángulo.".into();
+                    self.set_tool(Tool::Rect);
+                    self.status = "Formas · Rectángulo / Cuadrado (C×1): 1º clic en una esquina; después escribe X Y (ej: 120 80) + Enter o haz 2º clic (Shift: cuadrado).".into();
                 }
             }
             return;
@@ -2948,7 +2958,7 @@ impl CadApp {
 
     fn confirm_active_draft_with_enter(&mut self) {
         match self.draft.clone() {
-            Some(Draft::RectStart(_)) => {
+            Some(Draft::RectStart(_) | Draft::TriangleStart(_)) => {
                 self.apply_xy_dim_from_input();
             }
             Some(Draft::StarInner { center, outer_r, base_angle, points }) => {
@@ -3991,6 +4001,40 @@ impl CadApp {
                 } else {
                     self.draft = Some(Draft::CircleCenter(world_snap));
                     self.status = "Centro del círculo fijado. Estira y escribe el radio + Enter (o 2º clic).".into();
+                }
+            }
+            Tool::Triangle => {
+                if let Some(Draft::TriangleStart(start)) = self.draft {
+                    let mut end = world_snap;
+                    if shift {
+                        let w = (end.x - start.x).abs();
+                        let h = w * (3.0_f64.sqrt() * 0.5);
+                        end.y = start.y + if end.y >= start.y { h } else { -h };
+                    }
+                    let w = (end.x - start.x).abs();
+                    let h = (end.y - start.y).abs();
+                    if w < 0.2 || h < 0.2 {
+                        self.status = "El triángulo es demasiado pequeño.".into();
+                    } else {
+                        let p_bl = start;
+                        let p_br = Vec2::new(end.x, start.y);
+                        let p_apex = Vec2::new(0.5 * (start.x + end.x), end.y);
+                        let col = self.current_stroke_color();
+                        self.doc.push_undo();
+                        self.doc.add_segment(p_bl, p_br, self.active_kind, col, None);
+                        self.doc.add_segment(p_br, p_apex, self.active_kind, col, None);
+                        self.doc.add_segment(p_apex, p_bl, self.active_kind, col, None);
+                        self.doc.mark_changed();
+                        self.draft = None;
+                        self.xy_dim_input.clear();
+                        self.xy_dim_focus = false;
+                        self.status = format!("Triángulo {w:.1} × {h:.1} mm creado.");
+                    }
+                } else {
+                    self.draft = Some(Draft::TriangleStart(world_snap));
+                    self.xy_dim_input.clear();
+                    self.xy_dim_focus = true;
+                    self.status = "1ª esquina del triángulo fijada. Escribe dimensiones X Y (ej: 100 80) + Enter o haz 2º clic (Shift: equilátero).".into();
                 }
             }
             Tool::Star => {
@@ -5501,6 +5545,34 @@ impl CadApp {
                 let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
                 p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), label_col);
             }
+            Draft::TriangleStart(start) => {
+                let mut end = if let Some((x, y)) = geometry::parse_xy_pair(&self.xy_dim_input) {
+                    self.compute_xy_rect_end(*start, x, y)
+                } else {
+                    world_cur
+                };
+                if shift && geometry::parse_xy_pair(&self.xy_dim_input).is_none() {
+                    let w = (end.x - start.x).abs();
+                    let h = w * (3.0_f64.sqrt() * 0.5);
+                    end.y = start.y + if end.y >= start.y { h } else { -h };
+                }
+                let p_bl = self.cam.world_to_screen(canvas_rect, *start);
+                let p_br = self.cam.world_to_screen(canvas_rect, Vec2::new(end.x, start.y));
+                let p_apex = self.cam.world_to_screen(canvas_rect, Vec2::new(0.5 * (start.x + end.x), end.y));
+                p.add(egui::Shape::closed_line(
+                    vec![p_bl, p_br, p_apex],
+                    Stroke::new(1.7_f32, active_col),
+                ));
+                let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
+                let b = self.cam.world_to_screen(canvas_rect, end);
+                p.text(
+                    b + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("△ {:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()),
+                    FontId::proportional(12.0),
+                    label_col,
+                );
+            }
             Draft::PencilStroke(pts) => {
                 if pts.len() >= 2 {
                     let screen_pts: Vec<Pos2> = pts
@@ -6548,7 +6620,7 @@ impl CadApp {
                         target_s + EguiVec2::new(14.0, -12.0),
                         Align2::LEFT_BOTTOM,
                         format!(
-                            "Pegar en {kind_txt} ({:.1}, {:.1}) · C{}/4 · Ctrl+Espacio: cuadrante · Clic: fijar",
+                            "Pegar en {kind_txt} ({:.1}, {:.1}) · C{}/4 · Ctrl+Espacio / clic rueda: cuadrante · Clic: fijar",
                             world_cur.x,
                             world_cur.y,
                             (q % 4) + 1
@@ -6846,6 +6918,34 @@ impl CadApp {
                         self.status = e;
                     }
                 }
+            }
+            Some(Draft::TriangleStart(start)) => {
+                let Some((raw_x, raw_y)) = geometry::parse_xy_pair(&self.xy_dim_input) else {
+                    self.status = "Introduce dimensiones X Y separadas por un espacio (ej: 100 80).".into();
+                    return;
+                };
+                if raw_x.abs() < 0.2 || raw_y.abs() < 0.2 {
+                    self.status = "Las dimensiones X e Y deben ser distintas de 0 (ej: 100 80).".into();
+                    return;
+                }
+                let end = self.compute_xy_rect_end(start, raw_x, raw_y);
+                let p_bl = start;
+                let p_br = Vec2::new(end.x, start.y);
+                let p_apex = Vec2::new(0.5 * (start.x + end.x), end.y);
+                let col = self.current_stroke_color();
+                self.doc.push_undo();
+                self.doc.add_segment(p_bl, p_br, self.active_kind, col, None);
+                self.doc.add_segment(p_br, p_apex, self.active_kind, col, None);
+                self.doc.add_segment(p_apex, p_bl, self.active_kind, col, None);
+                self.doc.mark_changed();
+                self.draft = None;
+                self.xy_dim_input.clear();
+                self.xy_dim_focus = false;
+                self.status = format!(
+                    "Triángulo {:.1} × {:.1} mm creado.",
+                    (end.x - start.x).abs(),
+                    (end.y - start.y).abs()
+                );
             }
             Some(Draft::LineStart(start)) => {
                 let end = if let Some((dx, dy)) = geometry::parse_xy_pair(&self.xy_dim_input) {
@@ -8679,7 +8779,7 @@ impl eframe::App for CadApp {
                 ui.add_space(4.0);
                 let all_tools = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line, Tool::Perpendicular,
-                    Tool::Pen, Tool::Pencil, Tool::Circle, Tool::StrokeColor, Tool::Parallel,
+                    Tool::Pen, Tool::Pencil, Tool::Rect, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
@@ -8692,7 +8792,7 @@ impl eframe::App for CadApp {
                     // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
                     for &t in &all_tools {
                         let is_active = self.tool == t
-                            || (t == Tool::Circle && matches!(self.tool, Tool::Rect | Tool::Star));
+                            || (t == Tool::Rect && matches!(self.tool, Tool::Circle | Tool::Triangle | Tool::Star));
                         let accent = t.accent();
                         let key_badge = t.shortcut_key();
                         let w = if key_badge.is_some() {
@@ -8749,11 +8849,12 @@ impl eframe::App for CadApp {
                         }
 
                         if resp.clicked() {
-                            if t == Tool::Circle {
+                            if t == Tool::Rect {
                                 match self.tool {
-                                    Tool::Circle => self.set_tool(Tool::Rect),
-                                    Tool::Rect => self.set_tool(Tool::Star),
-                                    _ => self.set_tool(Tool::Circle),
+                                    Tool::Rect => self.set_tool(Tool::Circle),
+                                    Tool::Circle => self.set_tool(Tool::Triangle),
+                                    Tool::Triangle => self.set_tool(Tool::Star),
+                                    _ => self.set_tool(Tool::Rect),
                                 }
                             } else {
                                 self.set_tool(t);
@@ -8893,7 +8994,8 @@ impl eframe::App for CadApp {
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
-                        Tool::Circle => "C: clic en centro, estira y escribe el radio directamente + Enter (paso 0,5 mm) o haz 2º clic · C×2: Rectángulo · C×3: Estrella.",
+                        Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
+                        Tool::Triangle => "Formas · Triángulo (C×3): 1º clic esquina base, escribe X Y + Enter o 2º clic (Shift: equilátero) · C: Estrella.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
                         Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L→P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
@@ -9472,13 +9574,16 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Circle => {
-                            if opt_mode_btn(ui, "Círculo (C×1)", true, Color32::from_rgb(0xea, 0x58, 0x0c)) {
-                                self.set_tool(Tool::Circle);
-                            }
-                            if opt_mode_btn(ui, "Rectángulo (C×2)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                            if opt_mode_btn(ui, "Rectángulo (C×1)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
                                 self.set_tool(Tool::Rect);
                             }
-                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                            if opt_mode_btn(ui, "Círculo (C×2)", true, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Triángulo (C×3)", false, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.set_tool(Tool::Triangle);
+                            }
+                            if opt_mode_btn(ui, "Estrella (C×4)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.set_tool(Tool::Star);
                             }
                             if wheel_f64(ui, "Radio (mm)", &mut self.circle_radius_mm, 1.0, 0.5, 5000.0) {
@@ -9487,13 +9592,16 @@ impl eframe::App for CadApp {
                             opt_check_btn(ui, &mut self.circle_use_radius, "Fijar radio", Color32::from_rgb(0xea, 0x58, 0x0c));
                         }
                         Tool::Rect => {
-                            if opt_mode_btn(ui, "Círculo (C×1)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
-                                self.set_tool(Tool::Circle);
-                            }
-                            if opt_mode_btn(ui, "Rectángulo (C×2)", true, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                            if opt_mode_btn(ui, "Rectángulo (C×1)", true, Color32::from_rgb(0x05, 0x96, 0x69)) {
                                 self.set_tool(Tool::Rect);
                             }
-                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                            if opt_mode_btn(ui, "Círculo (C×2)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Triángulo (C×3)", false, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.set_tool(Tool::Triangle);
+                            }
+                            if opt_mode_btn(ui, "Estrella (C×4)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.set_tool(Tool::Star);
                             }
                             if matches!(self.draft, Some(Draft::RectStart(_))) {
@@ -9532,14 +9640,66 @@ impl eframe::App for CadApp {
                                 );
                             }
                         }
-                        Tool::Star => {
-                            if opt_mode_btn(ui, "Círculo (C×1)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
-                                self.set_tool(Tool::Circle);
-                            }
-                            if opt_mode_btn(ui, "Rectángulo (C×2)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                        Tool::Triangle => {
+                            if opt_mode_btn(ui, "Rectángulo (C×1)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
                                 self.set_tool(Tool::Rect);
                             }
-                            if opt_mode_btn(ui, "Triángulo/Estrella (C×3)", true, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                            if opt_mode_btn(ui, "Círculo (C×2)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Triángulo (C×3)", true, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.set_tool(Tool::Triangle);
+                            }
+                            if opt_mode_btn(ui, "Estrella (C×4)", false, Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.set_tool(Tool::Star);
+                            }
+                            if matches!(self.draft, Some(Draft::TriangleStart(_))) {
+                                ui.label(
+                                    RichText::new("Base × Altura (mm):")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.xy_dim_input)
+                                        .desired_width(150.0)
+                                        .font(FontId::proportional(14.5))
+                                        .hint_text("ej: 100 80"),
+                                );
+                                if self.xy_dim_focus {
+                                    te.request_focus();
+                                    self.xy_dim_focus = false;
+                                }
+                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                    self.apply_xy_dim_from_input();
+                                }
+                                if esc_pressed || opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
+                                    self.draft = None;
+                                    self.xy_dim_input.clear();
+                                    self.xy_dim_focus = false;
+                                    self.status = "Triángulo cancelado.".into();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("1º clic en esquina base · luego escribe X Y (ej: 100 80) + Enter o haz 2º clic (Shift: equilátero)")
+                                        .size(13.5)
+                                        .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
+                                );
+                            }
+                        }
+                        Tool::Star => {
+                            if opt_mode_btn(ui, "Rectángulo (C×1)", false, Color32::from_rgb(0x05, 0x96, 0x69)) {
+                                self.set_tool(Tool::Rect);
+                            }
+                            if opt_mode_btn(ui, "Círculo (C×2)", false, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                self.set_tool(Tool::Circle);
+                            }
+                            if opt_mode_btn(ui, "Triángulo (C×3)", false, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.set_tool(Tool::Triangle);
+                            }
+                            if opt_mode_btn(ui, "Estrella (C×4)", true, Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.set_tool(Tool::Star);
                             }
                             ui.label(
@@ -10159,46 +10319,57 @@ impl eframe::App for CadApp {
                 // Middle-click during G/Move or Desplazar/Stretch:
                 // - In Draft::Move: toggles Parallel / Orthogonal mode (single or multi-selection!)
                 // - In Draft::StretchReady: toggles manual Orthogonal displacement without typing!
-                if response.clicked_by(egui::PointerButton::Middle) {
-                    match &mut self.draft {
-                        Some(Draft::Move { mode, ids, .. }) => {
-                            self.typed_buf.clear();
-        self.star_wheel_accum = 0.0;
-                            self.move_use_dist = false;
-                            if *mode == MoveMode::Parallel {
-                                *mode = MoveMode::Whole;
-                                self.move_repeat_armed = false;
-                                self.status = "Mover: modo desplazamiento libre.".into();
-                            } else {
-                                *mode = MoveMode::Parallel;
-                                self.status = if ids.len() > 1 {
-                                    "Mover múltiple → Ortogonal (clic rueda): desplaza H/V con cota · Ctrl+Shift+S: copiar.".into()
+                if !live_corner_active && response.clicked_by(egui::PointerButton::Middle) {
+                    if let Some(Draft::ClipboardPaste { quadrant }) = &mut self.draft {
+                        *quadrant = (*quadrant + 1) % 4;
+                        let q = *quadrant;
+                        self.status = format!(
+                            "Pegar (Ctrl+V): cuadrante {}/4 · Ctrl+Espacio / clic rueda: siguiente cuadrante · Clic: fijar · Esc: cancelar.",
+                            q + 1
+                        );
+                    } else if self.draft.is_none() && self.last_paste.is_some() {
+                        self.pivot_last_paste_quadrant();
+                    } else {
+                        match &mut self.draft {
+                            Some(Draft::Move { mode, ids, .. }) => {
+                                self.typed_buf.clear();
+                                self.star_wheel_accum = 0.0;
+                                self.move_use_dist = false;
+                                if *mode == MoveMode::Parallel {
+                                    *mode = MoveMode::Whole;
+                                    self.move_repeat_armed = false;
+                                    self.status = "Mover: modo desplazamiento libre.".into();
                                 } else {
-                                    "Mover → Paralelo (clic rueda): escribe distancia o haz clic · Ctrl+Shift+S: copiar/repetir.".into()
+                                    *mode = MoveMode::Parallel;
+                                    self.status = if ids.len() > 1 {
+                                        "Mover múltiple → Ortogonal (clic rueda): desplaza H/V con cota · Ctrl+Shift+S: copiar.".into()
+                                    } else {
+                                        "Mover → Paralelo (clic rueda): escribe distancia o haz clic · Ctrl+Shift+S: copiar/repetir.".into()
+                                    };
+                                }
+                            }
+                            Some(Draft::StretchReady { drag_origin, ortho_lock, .. }) => {
+                                if drag_origin.is_none() {
+                                    *drag_origin = Some(self.last_world_mouse);
+                                    *ortho_lock = true;
+                                } else {
+                                    *ortho_lock = !*ortho_lock;
+                                }
+                                self.status = if *ortho_lock {
+                                    "Desplazar manual ORTOGONAL (clic rueda): mueve el ratón y haz clic para soltar.".into()
+                                } else {
+                                    "Desplazar manual libre: mueve el ratón y haz clic para soltar.".into()
                                 };
                             }
-                        }
-                        Some(Draft::StretchReady { drag_origin, ortho_lock, .. }) => {
-                            if drag_origin.is_none() {
-                                *drag_origin = Some(self.last_world_mouse);
-                                *ortho_lock = true;
-                            } else {
-                                *ortho_lock = !*ortho_lock;
-                            }
-                            self.status = if *ortho_lock {
-                                "Desplazar manual ORTOGONAL (clic rueda): mueve el ratón y haz clic para soltar.".into()
-                            } else {
-                                "Desplazar manual libre: mueve el ratón y haz clic para soltar.".into()
-                            };
-                        }
-                        _ => {
-                            if self.tool == Tool::Line {
-                                self.ortho_mode = !self.ortho_mode;
-                                self.status = if self.ortho_mode {
-                                    "Línea: modo Ortogonal activado (clic rueda).".into()
-                                } else {
-                                    "Línea: modo libre (clic rueda).".into()
-                                };
+                            _ => {
+                                if self.tool == Tool::Line {
+                                    self.ortho_mode = !self.ortho_mode;
+                                    self.status = if self.ortho_mode {
+                                        "Línea: modo Ortogonal activado (clic rueda).".into()
+                                    } else {
+                                        "Línea: modo libre (clic rueda).".into()
+                                    };
+                                }
                             }
                         }
                     }
