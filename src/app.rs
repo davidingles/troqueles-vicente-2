@@ -397,6 +397,13 @@ pub struct CadClipboard {
     pub texts: Vec<TextItem>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LastPasteState {
+    pub pivot: Vec2,
+    pub ids: HashSet<u64>,
+    pub quadrant: u8,
+}
+
 const PALETTE: [([u8; 3], &str); 6] = [
     ([0xfa, 0xcc, 0x15], "Amarillo"),
     ([0x22, 0xc5, 0x5e], "Verde"),
@@ -539,6 +546,7 @@ pub struct CadApp {
     pub parts: PartsState,
     pub library: LibraryState,
     pub clipboard: Option<CadClipboard>,
+    pub last_paste: Option<LastPasteState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,6 +690,7 @@ impl Default for CadApp {
             parts: PartsState::default(),
             library: LibraryState::default(),
             clipboard: None,
+            last_paste: None,
         }
     }
 }
@@ -1818,11 +1827,13 @@ impl CadApp {
                 if self.doc.redo() {
                     self.selected.clear();
                     self.draft = None;
+                    self.last_paste = None;
                     self.status = "Rehacer aplicado.".into();
                 }
             } else if self.doc.undo() {
                 self.selected.clear();
                 self.draft = None;
+                self.last_paste = None;
                 self.status = "Deshacer aplicado.".into();
             }
             return;
@@ -1831,6 +1842,7 @@ impl CadApp {
             if self.doc.redo() {
                 self.selected.clear();
                 self.draft = None;
+                self.last_paste = None;
                 self.status = "Rehacer aplicado.".into();
             }
             return;
@@ -1866,10 +1878,16 @@ impl CadApp {
         if paste_triggered {
             if self.clipboard.is_some() {
                 self.draft = Some(Draft::ClipboardPaste);
-                self.status = "Pegar (Ctrl+V): haz clic en el punto destino para pegar (Esc / clic der: cancelar).".into();
+                self.status = "Pegar (Ctrl+V): haz clic cerca de un punto (o intersección) para pegar manteniendo la relación espacial. Esc: cancelar.".into();
             } else {
                 self.status = "Portapapeles vacío. Selecciona elementos y usa Ctrl+C o Ctrl+X primero.".into();
             }
+            return;
+        }
+
+        // Ctrl + Space: pivotar lo último pegado 90° alrededor del punto de pegado (4 cuadrantes)
+        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.pivot_last_paste_quadrant();
             return;
         }
 
@@ -1965,6 +1983,7 @@ impl CadApp {
             self.move_repeat_armed = false;
             self.line_bezier_mode = false;
             self.transform_drag = None;
+            self.last_paste = None;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
             return;
@@ -3134,11 +3153,17 @@ impl CadApp {
         );
     }
 
-    fn paste_clipboard_at(&mut self, target_pt: Vec2) {
+    fn paste_clipboard_at(&mut self, world_raw: Vec2) {
         let Some(clip) = self.clipboard.clone() else {
             self.draft = None;
             return;
         };
+        let (target_pt, kind) = self
+            .spatial
+            .nearest_reference_point(&self.doc, world_raw)
+            .map(|(p, k)| (p, Some(k)))
+            .unwrap_or((world_raw, None));
+
         let delta = target_pt.sub(clip.ref_point);
         self.doc.push_undo();
         let mut new_selected = HashSet::new();
@@ -3196,12 +3221,102 @@ impl CadApp {
         }
 
         let pasted = new_selected.len();
-        self.selected = new_selected;
+        self.selected = new_selected.clone();
+        self.last_paste = Some(LastPasteState {
+            pivot: target_pt,
+            ids: new_selected,
+            quadrant: 0,
+        });
         self.doc.mark_changed();
         self.draft = None;
+        let kind_lbl = match kind {
+            Some(SnapKind::Intersection) => "intersección",
+            Some(SnapKind::Endpoint) => "punto",
+            _ => "cursor",
+        };
         self.status = format!(
-            "Pegados {pasted} elemento(s) en ({:.1}, {:.1}). Pulsa Ctrl+V para pegar otra copia.",
+            "Pegados {pasted} elemento(s) en {kind_lbl} ({:.1}, {:.1}) · Ctrl+Espacio: pivotar en los 4 cuadrantes · Ctrl+V: pegar otro.",
             target_pt.x, target_pt.y
+        );
+    }
+
+    fn pivot_last_paste_quadrant(&mut self) {
+        let Some(lp) = self.last_paste.clone() else {
+            self.status = "Ctrl+Espacio: pega primero con Ctrl+V para pivotar sobre el punto de pegado.".into();
+            return;
+        };
+        let has_any = self.doc.segments.iter().any(|s| lp.ids.contains(&s.id))
+            || self.doc.guides.iter().any(|g| lp.ids.contains(&g.id))
+            || self.doc.bezier_paths.iter().any(|b| lp.ids.contains(&b.id))
+            || self.doc.dimensions.iter().any(|d| lp.ids.contains(&d.id))
+            || self.doc.texts.iter().any(|t| lp.ids.contains(&t.id));
+        if !has_any {
+            self.last_paste = None;
+            return;
+        }
+
+        let pivot = lp.pivot;
+        let angle = std::f64::consts::FRAC_PI_2;
+        self.doc.push_undo();
+
+        for s in &mut self.doc.segments {
+            if lp.ids.contains(&s.id) {
+                s.p1 = s.p1.rotate_around(pivot, angle);
+                s.p2 = s.p2.rotate_around(pivot, angle);
+            }
+        }
+        for g in &mut self.doc.guides {
+            if lp.ids.contains(&g.id) {
+                g.orientation = geometry::rotate_guide_orientation(g.orientation, pivot, angle);
+            }
+        }
+        for bp in &mut self.doc.bezier_paths {
+            if lp.ids.contains(&bp.id) {
+                for n in &mut bp.nodes {
+                    n.anchor = n.anchor.rotate_around(pivot, angle);
+                    if let Some(hi) = &mut n.handle_in {
+                        *hi = hi.rotate_around(pivot, angle);
+                    }
+                    if let Some(ho) = &mut n.handle_out {
+                        *ho = ho.rotate_around(pivot, angle);
+                    }
+                }
+            }
+        }
+        for d in &mut self.doc.dimensions {
+            if lp.ids.contains(&d.id) {
+                d.p1 = d.p1.rotate_around(pivot, angle);
+                d.p2 = d.p2.rotate_around(pivot, angle);
+                d.offset = d.offset.rotate_around(Vec2::ZERO, angle);
+                if let Some(tp) = &mut d.text_pos {
+                    *tp = tp.rotate_around(pivot, angle);
+                }
+                if let DimensionKind::Angle { vertex, start_angle, .. } = &mut d.kind {
+                    *vertex = vertex.rotate_around(pivot, angle);
+                    *start_angle += angle;
+                }
+            }
+        }
+        for t in &mut self.doc.texts {
+            if lp.ids.contains(&t.id) {
+                t.pos = t.pos.rotate_around(pivot, angle);
+            }
+        }
+
+        let next_q = (lp.quadrant + 1) % 4;
+        self.selected = lp.ids.clone();
+        self.last_paste = Some(LastPasteState {
+            pivot,
+            ids: lp.ids,
+            quadrant: next_q,
+        });
+        self.doc.mark_changed();
+        let deg = (next_q as u16) * 90;
+        self.status = format!(
+            "Pegado pivotado sobre ({:.1}, {:.1}) → cuadrante {}/4 ({deg}°). Pulsa Ctrl+Espacio para el siguiente cuadrante.",
+            pivot.x,
+            pivot.y,
+            next_q + 1
         );
     }
 
@@ -3214,7 +3329,7 @@ impl CadApp {
             return;
         }
         if matches!(self.draft, Some(Draft::ClipboardPaste)) {
-            self.paste_clipboard_at(world_snap);
+            self.paste_clipboard_at(world_raw);
             return;
         }
         if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
@@ -6025,13 +6140,29 @@ impl CadApp {
                         let ts = self.cam.world_to_screen(canvas_rect, t.pos.add(delta));
                         p.text(ts, Align2::LEFT_BOTTOM, &t.content, FontId::proportional(12.0), cyan);
                     }
+                    let cur_s = self.cam.world_to_screen(canvas_rect, self.last_world_mouse);
                     let target_s = self.cam.world_to_screen(canvas_rect, world_cur);
-                    p.circle_stroke(target_s, 7.0, Stroke::new(2.0_f32, cyan));
-                    p.circle_filled(target_s, 3.0, Color32::WHITE);
+                    draw_dashed_line(&p, cur_s, target_s, Stroke::new(1.4_f32, cyan), 5.0, 4.0);
+                    p.circle_stroke(target_s, 10.0, Stroke::new(2.0_f32, cyan));
+                    p.circle_filled(target_s, 3.8, Color32::WHITE);
+                    let ch = 14.0_f32;
+                    p.line_segment(
+                        [Pos2::new(target_s.x - ch, target_s.y), Pos2::new(target_s.x + ch, target_s.y)],
+                        Stroke::new(1.4_f32, cyan),
+                    );
+                    p.line_segment(
+                        [Pos2::new(target_s.x, target_s.y - ch), Pos2::new(target_s.x, target_s.y + ch)],
+                        Stroke::new(1.4_f32, cyan),
+                    );
+                    let kind_txt = match self.last_snap.kind {
+                        Some(SnapKind::Intersection) => "Intersección",
+                        Some(SnapKind::Endpoint) => "Punto",
+                        _ => "Cursor",
+                    };
                     p.text(
-                        target_s + EguiVec2::new(12.0, -10.0),
+                        target_s + EguiVec2::new(14.0, -12.0),
                         Align2::LEFT_BOTTOM,
-                        "Clic: pegar aquí · Esc: cancelar",
+                        format!("Pegar en {kind_txt} ({:.1}, {:.1}) · clic: fijar · Esc: cancelar", world_cur.x, world_cur.y),
                         FontId::proportional(12.5),
                         cyan,
                     );
@@ -7557,6 +7688,7 @@ impl eframe::App for CadApp {
                         self.doc = Document::new();
                         self.selected.clear();
                         self.draft = None;
+                        self.last_paste = None;
                         self.preferred_base_pt = None;
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
@@ -9376,7 +9508,7 @@ impl eframe::App for CadApp {
                 if let Some(sp) = self.last_screen_mouse {
                     let raw = self.cam.screen_to_world(canvas_rect, sp);
                     self.last_world_mouse = raw;
-                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. })) {
+                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)) {
                         if let Some((pt, kind)) = self.spatial.nearest_reference_point(&self.doc, raw) {
                             self.last_snap = SnapResult { point: pt, kind: Some(kind) };
                         } else {
@@ -10263,6 +10395,32 @@ impl eframe::App for CadApp {
                 }
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
+                }
+                if self.draft.is_none() {
+                    if let Some(lp) = &self.last_paste {
+                        if !self.selected.is_empty() && self.selected == lp.ids {
+                            let ps = self.cam.world_to_screen(canvas_rect, lp.pivot);
+                            let piv_col = Color32::from_rgb(0xfb, 0xbf, 0x24);
+                            let r = 9.0_f32;
+                            painter.circle_stroke(ps, r, Stroke::new(1.8_f32, piv_col));
+                            painter.circle_filled(ps, 3.0, Color32::WHITE);
+                            painter.line_segment(
+                                [Pos2::new(ps.x - 13.0, ps.y), Pos2::new(ps.x + 13.0, ps.y)],
+                                Stroke::new(1.3_f32, piv_col),
+                            );
+                            painter.line_segment(
+                                [Pos2::new(ps.x, ps.y - 13.0), Pos2::new(ps.x, ps.y + 13.0)],
+                                Stroke::new(1.3_f32, piv_col),
+                            );
+                            painter.text(
+                                ps + EguiVec2::new(12.0, -10.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Pivote · C{}/4 (Ctrl+Espacio)", lp.quadrant + 1),
+                                FontId::proportional(11.5),
+                                piv_col,
+                            );
+                        }
+                    }
                 }
                 let ruler_cur = if self.last_snap.kind.is_some() {
                     Some(self.cam.world_to_screen(canvas_rect, self.last_snap.point))
