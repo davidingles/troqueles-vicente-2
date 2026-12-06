@@ -424,10 +424,14 @@ pub struct LiveCornerCandidate {
     pub widget_screen: Pos2,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LiveCornerDrag {
-    pub corner: LiveCornerCandidate,
+    pub anchor: LiveCornerCandidate,
+    pub corners: Vec<LiveCornerCandidate>,
+    pub start_screen: Pos2,
+    pub is_dragging: bool,
     pub radius_mm: f64,
+    pub was_already_selected: bool,
 }
 
 const PALETTE: [([u8; 3], &str); 6] = [
@@ -575,6 +579,9 @@ pub struct CadApp {
     pub last_paste: Option<LastPasteState>,
     pub pending_os_clipboard_sync: bool,
     pub live_corner_drag: Option<LiveCornerDrag>,
+    pub selected_live_corners: Vec<LiveCornerCandidate>,
+    pub live_corner_chamfer: bool,
+    pub live_corner_input: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,6 +728,9 @@ impl Default for CadApp {
             last_paste: None,
             pending_os_clipboard_sync: false,
             live_corner_drag: None,
+            selected_live_corners: Vec::new(),
+            live_corner_chamfer: false,
+            live_corner_input: String::new(),
         }
     }
 }
@@ -1206,124 +1216,200 @@ impl CadApp {
         best.map(|(_, c)| c)
     }
 
-    /// Draws the Adobe Illustrator-style Live Corner bullseye widget when hovering near a corner vertex.
-    fn draw_live_corner_widget(
-        &self,
-        painter: &egui::Painter,
-        canvas_rect: Rect,
-        corner: LiveCornerCandidate,
-    ) {
-        let draw_clip = Rect::from_min_max(
-            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
-            canvas_rect.max,
-        );
-        let p = painter.with_clip_rect(draw_clip);
+    /// Computes the current screen position of a Live Corner widget from its world vertex & bisector.
+    fn live_corner_widget_pos(&self, canvas_rect: Rect, corner: &LiveCornerCandidate) -> Pos2 {
         let v_s = self.cam.world_to_screen(canvas_rect, corner.vertex);
-        let w_s = corner.widget_screen;
-        let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
-
-        // Subtle vertex indicator + tether
-        p.line_segment(
-            [v_s, w_s],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 120)),
-        );
-        p.circle_filled(v_s, 3.0, accent);
-
-        // Classic Illustrator bullseye live-corner handle
-        let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
-        p.circle_filled(w_s, 6.8, bg);
-        p.circle_stroke(w_s, 6.8, Stroke::new(1.8_f32, accent));
-        p.circle_filled(w_s, 2.3, accent);
-
-        p.text(
-            w_s + EguiVec2::new(11.0, -8.0),
-            Align2::LEFT_BOTTOM,
-            "Botón central + arrastrar: radio",
-            FontId::proportional(11.5),
-            accent,
-        );
+        let bis_s = EguiVec2::new(corner.bisector.x as f32, -(corner.bisector.y as f32)).normalized();
+        v_s + bis_s * 18.0
     }
 
-    /// Draws the live fillet arc, trimmed corner tails, bullseye handle, and radius label while dragging.
-    fn draw_live_corner_drag_preview(
+    /// Applies a Radio (fillet) or Chaflán (chamfer) to one or more selected corner vertices in a single undo step.
+    fn apply_live_corners(&mut self, corners: &[LiveCornerCandidate], value_mm: f64, chamfer: bool) {
+        if corners.is_empty() || !value_mm.is_finite() || value_mm < 0.1 {
+            return;
+        }
+        self.doc.push_undo();
+        let mut applied = 0usize;
+        for c in corners {
+            let v = value_mm.min(c.max_radius);
+            if v >= 0.1 {
+                if geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, v, !chamfer).is_ok() {
+                    applied += 1;
+                }
+            }
+        }
+        if applied == 0 {
+            self.doc.undo();
+            self.status = "No se pudo aplicar el ajuste (medida demasiado grande para las esquinas).".into();
+        } else {
+            let kind_lbl = if chamfer { "Chaflán" } else { "Radio" };
+            let sym = if chamfer { "Ch" } else { "R" };
+            self.status = format!(
+                "{kind_lbl} aplicado en {applied} vértice(s): {sym} {value_mm:.1} mm."
+            );
+        }
+    }
+
+    /// Draws a single Live Corner widget handle (circle bullseye for Radio, diamond bullseye for Chaflán).
+    fn draw_single_corner_handle(
+        &self,
+        p: &egui::Painter,
+        canvas_rect: Rect,
+        corner: &LiveCornerCandidate,
+        selected: bool,
+        show_hint: bool,
+    ) {
+        let v_s = self.cam.world_to_screen(canvas_rect, corner.vertex);
+        let w_s = self.live_corner_widget_pos(canvas_rect, corner);
+        let accent = if selected {
+            Color32::from_rgb(0xfb, 0xbf, 0x24)
+        } else {
+            Color32::from_rgb(0x38, 0xbd, 0xf8)
+        };
+        let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
+
+        p.line_segment(
+            [v_s, w_s],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 130)),
+        );
+        p.circle_filled(v_s, if selected { 3.5 } else { 3.0 }, accent);
+
+        if self.live_corner_chamfer {
+            // Diamond bullseye for Chaflán
+            let d = 7.4_f32;
+            let pts = vec![
+                Pos2::new(w_s.x, w_s.y - d),
+                Pos2::new(w_s.x + d, w_s.y),
+                Pos2::new(w_s.x, w_s.y + d),
+                Pos2::new(w_s.x - d, w_s.y),
+            ];
+            p.add(egui::Shape::convex_polygon(pts.clone(), bg, Stroke::NONE));
+            p.add(egui::Shape::closed_line(pts, Stroke::new(1.9_f32, accent)));
+            p.circle_filled(w_s, 2.2, accent);
+        } else {
+            // Classic Illustrator circular bullseye for Radio
+            p.circle_filled(w_s, 6.8, bg);
+            p.circle_stroke(w_s, 6.8, Stroke::new(1.9_f32, accent));
+            p.circle_filled(w_s, 2.3, accent);
+        }
+
+        if show_hint {
+            let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+            let typed_suffix = if !self.live_corner_input.is_empty() {
+                format!(" · Valor: {} mm (Enter)", self.live_corner_input)
+            } else {
+                String::new()
+            };
+            p.text(
+                w_s + EguiVec2::new(11.0, -8.0),
+                Align2::LEFT_BOTTOM,
+                format!("{mode_lbl} · Clic: sel. · Arrastrar/teclear: medida · Rueda: Radio/Chaflán{typed_suffix}"),
+                FontId::proportional(11.5),
+                accent,
+            );
+        }
+    }
+
+    /// Draws live Radio/Chaflán previews for a batch of corners at `value_mm`.
+    fn draw_live_corners_preview_batch(
         &self,
         painter: &egui::Painter,
         canvas_rect: Rect,
-        drag: LiveCornerDrag,
+        corners: &[LiveCornerCandidate],
+        anchor: &LiveCornerCandidate,
+        value_mm: f64,
     ) {
         let draw_clip = Rect::from_min_max(
             Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
             canvas_rect.max,
         );
         let p = painter.with_clip_rect(draw_clip);
-        let c = drag.corner;
-        let r = drag.radius_mm;
         let cyan = Color32::from_rgb(0x38, 0xbd, 0xf8);
         let amber = Color32::from_rgb(0xfb, 0xbf, 0x24);
         let trim_col = Color32::from_rgba_unmultiplied(0xf4, 0x3f, 0x5e, 150);
-        let v_s = self.cam.world_to_screen(canvas_rect, c.vertex);
+        let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
 
-        if r >= 0.5 {
-            let offset = r / c.half_angle.tan();
-            let d_center = r / c.half_angle.sin();
+        for c in corners {
+            let r = value_mm.min(c.max_radius);
+            let v_s = self.cam.world_to_screen(canvas_rect, c.vertex);
+            if r < 0.1 {
+                self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
+                continue;
+            }
+            let offset = if self.live_corner_chamfer {
+                r
+            } else {
+                r / c.half_angle.tan()
+            };
             let t1 = c.vertex.add(c.u1.scale(offset));
             let t2 = c.vertex.add(c.u2.scale(offset));
-            let center = c.vertex.add(c.bisector.scale(d_center));
-
             let t1_s = self.cam.world_to_screen(canvas_rect, t1);
             let t2_s = self.cam.world_to_screen(canvas_rect, t2);
-            let ctr_s = self.cam.world_to_screen(canvas_rect, center);
 
-            // Trimmed corner tails (dashed)
             draw_dashed_line(&p, t1_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
             draw_dashed_line(&p, t2_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
 
-            // Live circular fillet arc
-            let start = (t1.y - center.y).atan2(t1.x - center.x);
-            let end = (t2.y - center.y).atan2(t2.x - center.x);
-            let mut sweep = end - start;
-            while sweep > std::f64::consts::PI {
-                sweep -= std::f64::consts::TAU;
+            if self.live_corner_chamfer {
+                p.line_segment([t1_s, t2_s], Stroke::new(2.4_f32, cyan));
+            } else {
+                let d_center = r / c.half_angle.sin();
+                let center = c.vertex.add(c.bisector.scale(d_center));
+                let start = (t1.y - center.y).atan2(t1.x - center.x);
+                let end = (t2.y - center.y).atan2(t2.x - center.x);
+                let mut sweep = end - start;
+                while sweep > std::f64::consts::PI {
+                    sweep -= std::f64::consts::TAU;
+                }
+                while sweep < -std::f64::consts::PI {
+                    sweep += std::f64::consts::TAU;
+                }
+                let steps = ((sweep.abs() / 0.06).ceil() as usize).clamp(12, 72);
+                let mut arc_pts = Vec::with_capacity(steps + 1);
+                for n in 0..=steps {
+                    let a = start + sweep * (n as f64 / steps as f64);
+                    let wp = Vec2::new(center.x + r * a.cos(), center.y + r * a.sin());
+                    arc_pts.push(self.cam.world_to_screen(canvas_rect, wp));
+                }
+                p.add(egui::Shape::line(arc_pts, Stroke::new(2.4_f32, cyan)));
             }
-            while sweep < -std::f64::consts::PI {
-                sweep += std::f64::consts::TAU;
-            }
-            let steps = ((sweep.abs() / 0.06).ceil() as usize).clamp(12, 72);
-            let mut arc_pts = Vec::with_capacity(steps + 1);
-            for n in 0..=steps {
-                let a = start + sweep * (n as f64 / steps as f64);
-                let wp = Vec2::new(center.x + r * a.cos(), center.y + r * a.sin());
-                arc_pts.push(self.cam.world_to_screen(canvas_rect, wp));
-            }
-            p.add(egui::Shape::line(arc_pts, Stroke::new(2.4_f32, cyan)));
 
-            // Tangent points
             p.circle_filled(t1_s, 3.5, amber);
             p.circle_filled(t2_s, 3.5, amber);
-
-            // Bullseye handle at arc center + guide line from vertex
-            draw_dashed_line(&p, v_s, ctr_s, Stroke::new(1.1_f32, amber), 4.0, 4.0);
-            let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
-            p.circle_filled(ctr_s, 7.0, bg);
-            p.circle_stroke(ctr_s, 7.0, Stroke::new(2.0_f32, amber));
-            p.circle_filled(ctr_s, 2.5, amber);
-
-            let at_max = (c.max_radius - r).abs() < 0.05;
-            let lbl = if at_max {
-                format!("R {r:.1} mm (máx.)")
-            } else {
-                format!("R {r:.1} mm")
-            };
-            p.text(
-                ctr_s + EguiVec2::new(12.0, -10.0),
-                Align2::LEFT_BOTTOM,
-                lbl,
-                FontId::proportional(13.0),
-                amber,
-            );
-        } else {
-            self.draw_live_corner_widget(painter, canvas_rect, c);
         }
+
+        // Draw anchor handle + badge
+        let r_disp = value_mm.min(anchor.max_radius);
+        let d_handle = if self.live_corner_chamfer {
+            r_disp
+        } else {
+            r_disp / anchor.half_angle.sin()
+        };
+        let handle_w = anchor.vertex.add(anchor.bisector.scale(d_handle));
+        let v_s = self.cam.world_to_screen(canvas_rect, anchor.vertex);
+        let h_s = self.cam.world_to_screen(canvas_rect, handle_w);
+        draw_dashed_line(&p, v_s, h_s, Stroke::new(1.1_f32, amber), 4.0, 4.0);
+        p.circle_filled(h_s, 7.0, bg);
+        p.circle_stroke(h_s, 7.0, Stroke::new(2.0_f32, amber));
+        p.circle_filled(h_s, 2.5, amber);
+
+        let sym = if self.live_corner_chamfer { "Chaflán" } else { "R" };
+        let count_tag = if corners.len() > 1 {
+            format!(" ({} vértices)", corners.len())
+        } else {
+            String::new()
+        };
+        let typed_tag = if !self.live_corner_input.is_empty() {
+            format!(" [{} · Enter]", self.live_corner_input)
+        } else {
+            String::new()
+        };
+        p.text(
+            h_s + EguiVec2::new(12.0, -10.0),
+            Align2::LEFT_BOTTOM,
+            format!("{sym} {value_mm:.1} mm{count_tag}{typed_tag}"),
+            FontId::proportional(13.0),
+            amber,
+        );
     }
 
     /// Renders persistent Bezier spline handles & anchors when Tool::Line or Tool::Pen is active.
@@ -2258,8 +2344,21 @@ impl CadApp {
             self.transform_drag = None;
             self.last_paste = None;
             self.live_corner_drag = None;
+            self.selected_live_corners.clear();
+            self.live_corner_input.clear();
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
+            return;
+        }
+
+        // Backspace edits live-corner numeric input when active
+        if ctx.input(|i| i.key_pressed(Key::Backspace)) && !self.live_corner_input.is_empty() {
+            self.live_corner_input.pop();
+            if let Ok(val) = self.live_corner_input.replace(',', ".").parse::<f64>() {
+                if let Some(drag) = &mut self.live_corner_drag {
+                    drag.radius_mm = val.max(0.0);
+                }
+            }
             return;
         }
 
@@ -2402,12 +2501,33 @@ impl CadApp {
             return;
         }
 
-        // Direct digit typing on canvas for active numeric tools (Mirror angle, Line length, Parallel dist, Array angle, Tangent radius)
+        // Direct digit typing on canvas for active numeric tools (Live Corners, Mirror angle, Line length, etc.)
         if !ctrl && !alt {
+            let live_corner_typing =
+                self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty();
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 if let egui::Event::Text(txt) = ev {
                     if txt.len() == 1 && txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-') {
+                        if live_corner_typing && txt != "-" {
+                            let ch = if txt == "," { "." } else { txt.as_str() };
+                            if ch == "." && self.live_corner_input.contains('.') {
+                                continue;
+                            }
+                            self.live_corner_input.push_str(ch);
+                            if let Ok(val) = self.live_corner_input.parse::<f64>() {
+                                if let Some(drag) = &mut self.live_corner_drag {
+                                    drag.radius_mm = val.max(0.0);
+                                    drag.is_dragging = true;
+                                }
+                                let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+                                self.status = format!(
+                                    "{mode_lbl}: {} mm (Enter para aplicar · Esc para cancelar).",
+                                    self.live_corner_input
+                                );
+                            }
+                            continue;
+                        }
                         if matches!(
                             self.draft,
                             Some(Draft::RectStart(_) | Draft::TriangleStart(_) | Draft::LineStart(_))
@@ -2523,6 +2643,24 @@ impl CadApp {
 
         // Enter confirms typed numeric tools (Array, Line, Parallel, Pen)
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            if !self.live_corner_input.is_empty()
+                && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty())
+            {
+                if let Ok(val) = self.live_corner_input.replace(',', ".").parse::<f64>() {
+                    if val >= 0.1 {
+                        let corners = if let Some(drag) = self.live_corner_drag.take() {
+                            drag.corners
+                        } else {
+                            self.selected_live_corners.clone()
+                        };
+                        let chamfer = self.live_corner_chamfer;
+                        self.apply_live_corners(&corners, val, chamfer);
+                        self.selected_live_corners.clear();
+                        self.live_corner_input.clear();
+                        return;
+                    }
+                }
+            }
             self.confirm_active_draft_with_enter();
             self.typed_buf.clear();
         self.star_wheel_accum = 0.0;
@@ -10179,74 +10317,151 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Illustrator-style Live Corner Widget (hover near a corner vertex, middle-mouse drag inward to fillet)
+                // Illustrator-style Live Corner Widgets:
+                // - Hover near a vertex -> widget appears
+                // - Left-click widget -> select / multi-select vertex widgets
+                // - Left-drag widget -> pull all selected widgets simultaneously (or single hovered)
+                // - Middle-click visible widget -> toggle Radio (Fillet) <-> Chaflán (Chamfer)
+                // - Type number + Enter -> apply exact radius/chamfer to all selected widgets
+                self.selected_live_corners.retain(|c| {
+                    self.doc.find_segment_index(c.seg1_id).is_some()
+                        && self.doc.find_segment_index(c.seg2_id).is_some()
+                });
                 let hovered_live_corner = if self.live_corner_drag.is_none()
                     && self.mouse_over_canvas
                     && self.draft.is_none()
                     && !self.picking_base
                     && !self.parts.picking_face
                 {
-                    self.last_screen_mouse
-                        .and_then(|sp| self.find_hovered_live_corner(canvas_rect, sp))
+                    self.last_screen_mouse.and_then(|sp| {
+                        // First check if hovering any already-selected widget handle
+                        if let Some(sel_hit) = self
+                            .selected_live_corners
+                            .iter()
+                            .copied()
+                            .find(|c| sp.distance(self.live_corner_widget_pos(canvas_rect, c)) <= 14.0)
+                        {
+                            Some(sel_hit)
+                        } else {
+                            self.find_hovered_live_corner(canvas_rect, sp)
+                        }
+                    })
                 } else {
                     None
                 };
 
-                if self.live_corner_drag.is_none()
-                    && hovered_live_corner.is_some()
+                let pointer_on_widget = hovered_live_corner.is_some_and(|c| {
+                    self.last_screen_mouse
+                        .is_some_and(|sp| sp.distance(self.live_corner_widget_pos(canvas_rect, &c)) <= 14.0)
+                });
+                if pointer_on_widget && self.live_corner_drag.is_none() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Middle-click while a corner widget is visible (or while dragging) toggles Radio <-> Chaflán
+                let mut live_corner_middle_consumed = false;
+                if (hovered_live_corner.is_some() || self.live_corner_drag.is_some())
                     && response.hovered()
-                    && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle))
+                    && response.clicked_by(egui::PointerButton::Middle)
                 {
-                    if let Some(corner) = hovered_live_corner {
+                    self.live_corner_chamfer = !self.live_corner_chamfer;
+                    live_corner_middle_consumed = true;
+                    self.status = if self.live_corner_chamfer {
+                        "Esquina viva cambiada a CHAFLÁN (clic rueda para volver a Radio).".into()
+                    } else {
+                        "Esquina viva cambiada a RADIO (clic rueda para cambiar a Chaflán).".into()
+                    };
+                }
+
+                let mut live_corner_consumed = self.live_corner_drag.is_some();
+                if self.live_corner_drag.is_none()
+                    && pointer_on_widget
+                    && response.hovered()
+                    && ctx.input(|i| i.pointer.primary_pressed())
+                {
+                    if let (Some(corner), Some(sp)) = (hovered_live_corner, self.last_screen_mouse) {
+                        let already_sel = self
+                            .selected_live_corners
+                            .iter()
+                            .any(|c| c.vertex.dist(corner.vertex) <= 0.2);
+                        let mut corners = self.selected_live_corners.clone();
+                        if !already_sel {
+                            corners.push(corner);
+                        }
                         self.live_corner_drag = Some(LiveCornerDrag {
-                            corner,
+                            anchor: corner,
+                            corners,
+                            start_screen: sp,
+                            is_dragging: false,
                             radius_mm: 0.0,
+                            was_already_selected: already_sel,
                         });
+                        live_corner_consumed = true;
                     }
                 }
                 if let Some(drag) = &mut self.live_corner_drag {
-                    if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
-                        let d_bis = self
-                            .last_world_mouse
-                            .sub(drag.corner.vertex)
-                            .dot(drag.corner.bisector)
-                            .max(0.0);
-                        let raw_r = (d_bis * drag.corner.half_angle.sin()).clamp(0.0, drag.corner.max_radius);
-                        drag.radius_mm = if (drag.corner.max_radius - raw_r) < 0.25 {
-                            drag.corner.max_radius
-                        } else {
-                            ((raw_r * 2.0).round() * 0.5).min(drag.corner.max_radius)
-                        };
-                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    live_corner_consumed = true;
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        if let Some(sp) = self.last_screen_mouse {
+                            if !drag.is_dragging && sp.distance(drag.start_screen) >= 4.0 {
+                                drag.is_dragging = true;
+                                self.live_corner_input.clear();
+                            }
+                        }
+                        if drag.is_dragging && self.live_corner_input.is_empty() {
+                            let max_r = drag
+                                .corners
+                                .iter()
+                                .map(|c| c.max_radius)
+                                .fold(f64::INFINITY, f64::min)
+                                .max(0.0);
+                            let d_bis = self
+                                .last_world_mouse
+                                .sub(drag.anchor.vertex)
+                                .dot(drag.anchor.bisector)
+                                .max(0.0);
+                            let raw_r = if self.live_corner_chamfer {
+                                d_bis.clamp(0.0, max_r)
+                            } else {
+                                (d_bis * drag.anchor.half_angle.sin()).clamp(0.0, max_r)
+                            };
+                            drag.radius_mm = if (max_r - raw_r) < 0.25 {
+                                max_r
+                            } else {
+                                ((raw_r * 2.0).round() * 0.5).min(max_r)
+                            };
+                            ctx.set_cursor_icon(CursorIcon::Grabbing);
+                        }
                     }
-                    if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle)) {
-                        let finished = self.live_corner_drag.take();
-                        if let Some(fin) = finished {
-                            if fin.radius_mm >= 0.5 {
-                                self.doc.push_undo();
-                                match geometry::corner_chamfer_or_fillet(
-                                    &mut self.doc,
-                                    fin.corner.seg1_id,
-                                    fin.corner.seg2_id,
-                                    fin.radius_mm,
-                                    true,
-                                ) {
-                                    Ok(()) => {
-                                        self.status = format!(
-                                            "Radio de esquina aplicado: R {:.1} mm.",
-                                            fin.radius_mm
-                                        );
-                                    }
-                                    Err(e) => {
-                                        self.doc.undo();
-                                        self.status = e;
-                                    }
+                    if ctx.input(|i| i.pointer.primary_released()) {
+                        if let Some(fin) = self.live_corner_drag.take() {
+                            if !fin.is_dragging {
+                                // Click on widget -> toggle selection in selected_live_corners
+                                if fin.was_already_selected {
+                                    self.selected_live_corners
+                                        .retain(|c| c.vertex.dist(fin.anchor.vertex) > 0.2);
+                                } else {
+                                    self.selected_live_corners.push(fin.anchor);
                                 }
+                                let n = self.selected_live_corners.len();
+                                let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+                                self.status = if n == 0 {
+                                    "Vértice deseleccionado.".into()
+                                } else {
+                                    format!(
+                                        "{n} vértice(s) seleccionados ({mode_lbl}) · Arrastra un widget, escribe la medida + Enter, o clic rueda para Radio/Chaflán."
+                                    )
+                                };
+                            } else if fin.radius_mm >= 0.1 {
+                                let chamfer = self.live_corner_chamfer;
+                                self.apply_live_corners(&fin.corners, fin.radius_mm, chamfer);
+                                self.selected_live_corners.clear();
+                                self.live_corner_input.clear();
                             }
                         }
                     }
                 }
-                let live_corner_active = self.live_corner_drag.is_some();
+                let live_corner_active = live_corner_consumed || live_corner_middle_consumed;
 
                 // Middle-mouse or right-mouse pan (suppressed while dragging live corner widget)
                 if (!live_corner_active && response.dragged_by(egui::PointerButton::Middle))
@@ -10779,6 +10994,7 @@ impl eframe::App for CadApp {
                 );
                 let marquee_tool = !self.picking_base
                     && !self.parts.picking_face
+                    && !live_corner_consumed
                     && !is_clipboard_modal
                     && !is_ruler_drag
                     && !is_parallel_repeat
@@ -10900,6 +11116,7 @@ impl eframe::App for CadApp {
                 // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
                 let pencil_active = !self.picking_base
                     && !self.parts.picking_face
+                    && !live_corner_consumed
                     && !is_clipboard_modal
                     && self.tool == Tool::Pencil
                     && !is_ruler_drag
@@ -10967,13 +11184,15 @@ impl eframe::App for CadApp {
                 //   so tiny 2px mouse movements NEVER swallow a click!
                 // - Marquee tools fire on release (or tiny drag <= 3.5px).
                 let primary_pressed = response.hovered()
+                    && !live_corner_consumed
                     && !is_ruler_drag
                     && !transform_handle_active
                     && !spline_handle_active
                     && !is_pen_active
                     && !pencil_active
                     && ctx.input(|i| i.pointer.primary_pressed());
-                let fire_primary = if is_ruler_drag
+                let fire_primary = if live_corner_consumed
+                    || is_ruler_drag
                     || transform_handle_active
                     || spline_handle_active
                     || is_pen_active
@@ -11121,10 +11340,58 @@ impl eframe::App for CadApp {
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
                 }
-                if let Some(drag) = self.live_corner_drag {
-                    self.draw_live_corner_drag_preview(&painter, canvas_rect, drag);
-                } else if let Some(corner) = hovered_live_corner {
-                    self.draw_live_corner_widget(&painter, canvas_rect, corner);
+                if let Some(drag) = &self.live_corner_drag {
+                    if drag.is_dragging && drag.radius_mm >= 0.1 {
+                        self.draw_live_corners_preview_batch(
+                            &painter,
+                            canvas_rect,
+                            &drag.corners,
+                            &drag.anchor,
+                            drag.radius_mm,
+                        );
+                    } else {
+                        let draw_clip = Rect::from_min_max(
+                            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+                            canvas_rect.max,
+                        );
+                        let p = painter.with_clip_rect(draw_clip);
+                        for c in &drag.corners {
+                            self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
+                        }
+                    }
+                } else {
+                    let typed_val = self
+                        .live_corner_input
+                        .replace(',', ".")
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| *v >= 0.1);
+                    if let (Some(val), Some(anchor)) = (typed_val, self.selected_live_corners.last()) {
+                        self.draw_live_corners_preview_batch(
+                            &painter,
+                            canvas_rect,
+                            &self.selected_live_corners,
+                            anchor,
+                            val,
+                        );
+                    } else {
+                        let draw_clip = Rect::from_min_max(
+                            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+                            canvas_rect.max,
+                        );
+                        let p = painter.with_clip_rect(draw_clip);
+                        for (idx, c) in self.selected_live_corners.iter().enumerate() {
+                            let show_hint = idx + 1 == self.selected_live_corners.len() && hovered_live_corner.is_none();
+                            self.draw_single_corner_handle(&p, canvas_rect, c, true, show_hint);
+                        }
+                        if let Some(corner) = hovered_live_corner {
+                            let is_sel = self
+                                .selected_live_corners
+                                .iter()
+                                .any(|c| c.vertex.dist(corner.vertex) <= 0.2);
+                            self.draw_single_corner_handle(&p, canvas_rect, &corner, is_sel, true);
+                        }
+                    }
                 }
                 if self.draft.is_none() {
                     if let Some(lp) = &self.last_paste {
