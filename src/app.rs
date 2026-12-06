@@ -3496,6 +3496,116 @@ impl CadApp {
         }
     }
 
+    /// Builds a concise measurement summary for the currently selected entity/entities
+    /// (line length & angle, circle diameter/radius, bounding box & total length, guide, etc.).
+    fn selected_metrics_summary(&self) -> Option<String> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        let sel_segs: Vec<&Segment> = self
+            .doc
+            .segments
+            .iter()
+            .filter(|s| self.selected.contains(&s.id))
+            .collect();
+        let sel_guides: Vec<&Guide> = self
+            .doc
+            .guides
+            .iter()
+            .filter(|g| self.selected.contains(&g.id))
+            .collect();
+        let sel_texts: Vec<&TextItem> = self
+            .doc
+            .texts
+            .iter()
+            .filter(|t| self.selected.contains(&t.id))
+            .collect();
+        let sel_dims: Vec<&Dimension> = self
+            .doc
+            .dimensions
+            .iter()
+            .filter(|d| self.selected.contains(&d.id))
+            .collect();
+
+        // 1. Single line segment
+        if sel_segs.len() == 1 && sel_guides.is_empty() && sel_texts.is_empty() && sel_dims.is_empty() {
+            let s = sel_segs[0];
+            let len = s.length();
+            let dx = (s.p2.x - s.p1.x).abs();
+            let dy = (s.p2.y - s.p1.y).abs();
+            let mut deg = (s.p2.y - s.p1.y).atan2(s.p2.x - s.p1.x).to_degrees();
+            if deg < 0.0 {
+                deg += 180.0;
+            }
+            if (deg - 180.0).abs() < 0.05 {
+                deg = 0.0;
+            }
+            return Some(if dx < 0.05 || dy < 0.05 {
+                format!("Línea: {len:.2} mm ({deg:.1}°)")
+            } else {
+                format!("Línea: {len:.2} mm (ΔX {dx:.1} · ΔY {dy:.1} · {deg:.1}°)")
+            });
+        }
+
+        // 2. Circle detection (all selected segments belong to one circle)
+        if sel_segs.len() >= 8 && sel_guides.is_empty() && sel_texts.is_empty() && sel_dims.is_empty() {
+            let sel_ids: HashSet<u64> = sel_segs.iter().map(|s| s.id).collect();
+            let circles = geometry::detect_circles(&self.doc);
+            if let Some(c) = circles.iter().find(|c| {
+                c.seg_ids.len() == sel_ids.len() && c.seg_ids.iter().all(|id| sel_ids.contains(id))
+            }) {
+                let diam = c.radius * 2.0;
+                let perim = std::f64::consts::TAU * c.radius;
+                return Some(format!(
+                    "Círculo: Ø {diam:.2} mm · R {:.2} mm · Perím. {perim:.1} mm",
+                    c.radius
+                ));
+            }
+        }
+
+        // 3. Multiple segments (bounding box + total length)
+        if !sel_segs.is_empty() {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut total_len = 0.0;
+            for s in &sel_segs {
+                for p in [s.p1, s.p2] {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+                total_len += s.length();
+            }
+            let w = (max_x - min_x).max(0.0);
+            let h = (max_y - min_y).max(0.0);
+            return Some(format!(
+                "Selección ({} trazos): {w:.1} × {h:.1} mm · Long. {total_len:.1} mm",
+                sel_segs.len()
+            ));
+        }
+
+        // 4. Single guide / text / dimension
+        if sel_guides.len() == 1 && self.selected.len() == 1 {
+            return Some(match sel_guides[0].orientation {
+                GuideOrientation::Horizontal(y) => format!("Guía H: Y = {y:.1} mm"),
+                GuideOrientation::Vertical(x) => format!("Guía V: X = {x:.1} mm"),
+                GuideOrientation::Angled { angle_deg, .. } => format!("Guía: {angle_deg:.1}°"),
+            });
+        }
+        if sel_texts.len() == 1 && self.selected.len() == 1 {
+            let t = sel_texts[0];
+            return Some(format!("Texto: \"{}\" ({:.1} mm)", t.content, t.size_mm));
+        }
+        if sel_dims.len() == 1 && self.selected.len() == 1 {
+            return Some(format!("Cota: {}", sel_dims[0].label));
+        }
+
+        Some(format!("Selección: {} elemento(s)", self.selected.len()))
+    }
+
     fn select_all(&mut self) {
         self.selected.clear();
         for s in &self.doc.segments {
@@ -11501,6 +11611,8 @@ impl eframe::App for CadApp {
                         .bbox
                         .map(|(a, b)| (b.x - a.x, b.y - a.y))
                         .unwrap_or((0.0, 0.0));
+                    let cut_len = self.doc.total_cut_length_mm().max(0.0);
+                    let fold_len = self.doc.total_fold_length_mm().max(0.0);
                     let metrics_txt = format!(
                         "Caras: {} · Bisagras: {} · Pliego: {:.1} × {:.1} mm · {} trazos · Corte {:.0} mm · Hendido {:.0} mm",
                         self.planar.faces.len(),
@@ -11508,8 +11620,8 @@ impl eframe::App for CadApp {
                         w_mm,
                         h_mm,
                         self.doc.segments.len(),
-                        self.doc.total_cut_length_mm(),
-                        self.doc.total_fold_length_mm()
+                        cut_len,
+                        fold_len
                     );
                     let hud_col = if self.light_canvas {
                         Color32::from_rgba_unmultiplied(0x33, 0x41, 0x55, 210)
@@ -11517,13 +11629,27 @@ impl eframe::App for CadApp {
                         Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 200)
                     };
                     let hud_pos = Pos2::new(canvas_rect.min.x + RULER_SIZE + 10.0, canvas_rect.max.y - 6.0);
-                    painter.text(
+                    let metrics_galley_rect = painter.text(
                         hud_pos,
                         Align2::LEFT_BOTTOM,
                         metrics_txt,
                         FontId::proportional(11.5),
                         hud_col,
                     );
+                    if let Some(sel_txt) = self.selected_metrics_summary() {
+                        let sel_col = if self.light_canvas {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                        } else {
+                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                        };
+                        painter.text(
+                            Pos2::new(metrics_galley_rect.max.x + 10.0, canvas_rect.max.y - 6.0),
+                            Align2::LEFT_BOTTOM,
+                            format!("|  {sel_txt}"),
+                            FontId::proportional(11.8),
+                            sel_col,
+                        );
+                    }
                 }
             });
 
