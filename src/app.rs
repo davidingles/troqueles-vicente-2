@@ -7947,21 +7947,26 @@ impl CadApp {
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_CENTER)
             .fixed_pos(canvas_rect.center())
+            .constrain(true)
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
-                    ui.set_min_width(460.0);
+                    const MODAL_W: f32 = 480.0;
+                    ui.set_width(MODAL_W);
+                    ui.set_max_width(MODAL_W);
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Caja B1 Americana (sin retranqueos)")
-                                    .strong()
-                                    .size(16.5)
-                                    .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) }),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add_sized([28.0, 26.0], egui::Button::new("✕")).on_hover_text("Cancelar (Esc)").clicked() {
-                                    do_cancel = true;
-                                }
+                        ui.allocate_ui(EguiVec2::new(MODAL_W, 28.0), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Caja B1 Americana (sin retranqueos)")
+                                        .strong()
+                                        .size(16.5)
+                                        .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) }),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add_sized([28.0, 26.0], egui::Button::new("X")).on_hover_text("Cancelar (Esc)").clicked() {
+                                        do_cancel = true;
+                                    }
+                                });
                             });
                         });
                         ui.add_space(6.0);
@@ -7975,7 +7980,7 @@ impl CadApp {
                         let input_id = egui::Id::new("quick_b1_triple_input");
                         let out = egui::TextEdit::singleline(&mut self.quick_b1_ancho)
                             .id(input_id)
-                            .desired_width(440.0)
+                            .desired_width(MODAL_W - 24.0)
                             .font(FontId::proportional(20.0))
                             .margin(egui::Margin::symmetric(12, 10))
                             .hint_text("ej: 200 300 150")
@@ -8002,7 +8007,7 @@ impl CadApp {
                             let total_h = h + w;
                             ui.label(
                                 RichText::new(format!(
-                                    "Anchura: {w:.1} mm  ·  Largura: {l:.1} mm  ·  Altura: {h:.1} mm   →   Pliego: {total_w:.1} × {total_h:.1} mm"
+                                    "Anchura: {w:.1} mm  ·  Largura: {l:.1} mm  ·  Altura: {h:.1} mm  |  Pliego: {total_w:.1} × {total_h:.1} mm"
                                 ))
                                 .size(12.5)
                                 .strong()
@@ -8017,18 +8022,20 @@ impl CadApp {
                         }
 
                         ui.add_space(14.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ok_btn = egui::Button::new(
-                                RichText::new("Crear caja (Enter)").size(13.5).strong().color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
-                            .corner_radius(6.0);
-                            if ui.add_enabled(parsed.is_some(), ok_btn).clicked() {
-                                do_confirm = true;
-                            }
-                            if ui.add_sized([92.0, 30.0], egui::Button::new("Cancelar")).clicked() {
-                                do_cancel = true;
-                            }
+                        ui.allocate_ui(EguiVec2::new(MODAL_W, 32.0), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ok_btn = egui::Button::new(
+                                    RichText::new("Crear caja (Enter)").size(13.5).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                                .corner_radius(6.0);
+                                if ui.add_enabled(parsed.is_some(), ok_btn).clicked() {
+                                    do_confirm = true;
+                                }
+                                if ui.add_sized([92.0, 30.0], egui::Button::new("Cancelar")).clicked() {
+                                    do_cancel = true;
+                                }
+                            });
                         });
                     });
                 });
@@ -9575,54 +9582,7 @@ impl eframe::App for CadApp {
                                         }
                                     }
 
-                                    // 3. Calc. área button
-                                    {
-                                        let is_active = self.tool == Tool::Area;
-                                        let accent = Tool::Area.accent();
-                                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            EguiVec2::new(92.0, 26.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let hovered = resp.hovered();
-                                        let a_bg = if is_active {
-                                            if light {
-                                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
-                                            }
-                                        } else if hovered {
-                                            btn_hover
-                                        } else {
-                                            btn_bg
-                                        };
-                                        let a_border = if is_active {
-                                            Stroke::new(1.5_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                                        } else if hovered {
-                                            Stroke::new(1.0_f32, disp_accent)
-                                        } else {
-                                            Stroke::new(1.0_f32, btn_border)
-                                        };
-                                        let p = ui.painter();
-                                        p.rect_filled(rect, 5.0, a_bg);
-                                        p.rect_stroke(rect, 5.0, a_border, egui::StrokeKind::Inside);
-                                        let icon_rect = Rect::from_center_size(
-                                            Pos2::new(rect.min.x + 14.0, rect.center().y),
-                                            EguiVec2::splat(16.0),
-                                        );
-                                        let fg = if is_active { Color32::WHITE } else { disp_accent };
-                                        icons::draw_tool_icon(p, icon_rect, Tool::Area, fg);
-                                        p.text(
-                                            Pos2::new(rect.min.x + 26.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            "Calc. área",
-                                            FontId::proportional(11.5),
-                                            if is_active { Color32::WHITE } else { text_primary },
-                                        );
-                                        if resp.on_hover_text("Calc. área").clicked() {
-                                            self.set_tool(Tool::Area);
-                                        }
-                                    }
+                                    // 3. Mostrar rejilla + Mostrar caras (Calc. área eliminado)
 
                                     ui.scope(|ui| {
                                         let accent = Color32::from_rgb(0xa7, 0x8b, 0xfa);
@@ -12165,16 +12125,27 @@ impl CadApp {
         }
 
         self.parts.active_kind = kind;
+        let selected_chamfer_faces = if kind == PartKind::Chamfer {
+            parts::find_faces_with_selected_exterior_edges(&self.doc, &self.planar, &self.selected)
+        } else {
+            Vec::new()
+        };
+        let target_centroid = if !selected_chamfer_faces.is_empty() {
+            Some(selected_chamfer_faces[0])
+        } else {
+            self.parts.selected_face_centroid
+        };
         let saved = self.parts.last_params.get(&kind);
         let (params, _) = parts::compute_part_settings(
             &self.planar,
             kind,
             saved,
-            self.parts.selected_face_centroid,
+            target_centroid,
         );
         let op = AppliedPartOp {
             kind,
-            target_face_centroid: self.parts.selected_face_centroid,
+            target_face_centroid: target_centroid,
+            target_face_centroids: selected_chamfer_faces,
             params,
         };
 

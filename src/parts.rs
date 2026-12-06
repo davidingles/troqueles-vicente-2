@@ -136,7 +136,57 @@ impl Default for PartLimits {
 pub struct AppliedPartOp {
     pub kind: PartKind,
     pub target_face_centroid: Option<Vec2>,
+    pub target_face_centroids: Vec<Vec2>,
     pub params: PartParams,
+}
+
+/// Returns the centroids of all faces whose exterior free cut edge overlaps any selected cut segment.
+pub fn find_faces_with_selected_exterior_edges(
+    doc: &Document,
+    planar: &PlanarGraph,
+    selected_ids: &std::collections::HashSet<u64>,
+) -> Vec<Vec2> {
+    if selected_ids.is_empty() || planar.faces.is_empty() {
+        return Vec::new();
+    }
+    let sel_segs: Vec<&crate::model::Segment> = doc
+        .segments
+        .iter()
+        .filter(|s| s.kind == StrokeKind::Cut && selected_ids.contains(&s.id))
+        .collect();
+    if sel_segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    for face in &planar.faces {
+        let Some(edge) = find_part_edge(planar, face, false, false) else {
+            continue;
+        };
+        if edge.length < 1e-3 {
+            continue;
+        }
+        let matched = sel_segs.iter().any(|seg| {
+            let d1 = seg.p1.sub(edge.a);
+            let d2 = seg.p2.sub(edge.a);
+            let perp1 = (d1.x * edge.nx + d1.y * edge.ny).abs();
+            let perp2 = (d2.x * edge.nx + d2.y * edge.ny).abs();
+            if perp1 > 1.5 || perp2 > 1.5 {
+                return false;
+            }
+            let u1 = d1.x * edge.tx + d1.y * edge.ty;
+            let u2 = d2.x * edge.tx + d2.y * edge.ty;
+            let smin = u1.min(u2);
+            let smax = u1.max(u2);
+            let ov = (smax.min(edge.length) - smin.max(0.0)).max(0.0);
+            let seg_len = (smax - smin).max(1e-6);
+            ov >= 2.0 && ov >= seg_len.min(edge.length) * 0.4
+        });
+        if matched {
+            result.push(face.centroid);
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -1234,59 +1284,101 @@ pub fn apply_single_part(
         }
 
         PartKind::Chamfer => {
-            let face = resolve_target_face(&planar, op.target_face_centroid)
-                .ok_or("No se encontró una solapa válida.")?;
-            let edge = find_part_edge(&planar, face, false, false).ok_or(
-                "El área seleccionada no tiene borde exterior libre para chaflanar.",
-            )?;
+            let target_faces: Vec<&PlanarFace> = if !op.target_face_centroids.is_empty() {
+                let mut list = Vec::new();
+                for &c in &op.target_face_centroids {
+                    if let Some(f) = resolve_target_face(&planar, Some(c)) {
+                        if !list.iter().any(|existing: &&PlanarFace| existing.id == f.id) {
+                            list.push(f);
+                        }
+                    }
+                }
+                list
+            } else {
+                match resolve_target_face(&planar, op.target_face_centroid) {
+                    Some(f) => vec![f],
+                    None => Vec::new(),
+                }
+            };
 
-            let size = params.size.min(edge.length * 0.4).min(edge.depth * 0.8);
-            let dy = (size / params.angle.to_radians().tan()).min(edge.depth * 0.85);
-            if size < 1.0 || dy < 1.0 {
-                return Err("El chaflán es demasiado pequeño para esta solapa.".into());
+            if target_faces.is_empty() {
+                return Err("No se encontró una solapa válida.".into());
             }
 
-            // Replace outer edge and clip the two adjacent side cut edges near edge.a and edge.b
-            let a_in = edge.at(0.0, dy);
-            let a_top = edge.at(size, 0.0);
-            let b_top = edge.at(edge.length - size, 0.0);
-            let b_in = edge.at(edge.length, dy);
+            let mut applied_labels: Vec<String> = Vec::new();
+            let mut last_size = params.size;
 
-            remove_cut_along_edge(doc, &edge, 0.0, edge.length);
+            for face in target_faces {
+                let Some(edge) = find_part_edge(&planar, face, false, false) else {
+                    continue;
+                };
+                let size = params.size.min(edge.length * 0.4).min(edge.depth * 0.8);
+                let dy = (size / params.angle.to_radians().tan()).min(edge.depth * 0.85);
+                if size < 1.0 || dy < 1.0 {
+                    continue;
+                }
 
-            // Also clip side cut segments meeting edge.a or edge.b along inward normal
-            let side_a = PartEdge {
-                face_id: face.id,
-                a: edge.a,
-                b: edge.at(0.0, edge.depth),
-                tx: edge.nx,
-                ty: edge.ny,
-                nx: edge.tx,
-                ny: edge.ty,
-                length: edge.depth,
-                depth: edge.length,
-                is_fold: false,
-            };
-            let side_b = PartEdge {
-                face_id: face.id,
-                a: edge.b,
-                b: edge.at(edge.length, edge.depth),
-                tx: edge.nx,
-                ty: edge.ny,
-                nx: -edge.tx,
-                ny: -edge.ty,
-                length: edge.depth,
-                depth: edge.length,
-                is_fold: false,
-            };
-            remove_cut_along_edge(doc, &side_a, 0.0, dy);
-            remove_cut_along_edge(doc, &side_b, 0.0, dy);
+                // Replace outer edge and clip the two adjacent side cut edges near edge.a and edge.b
+                let a_in = edge.at(0.0, dy);
+                let a_top = edge.at(size, 0.0);
+                let b_top = edge.at(edge.length - size, 0.0);
+                let b_in = edge.at(edge.length, dy);
 
-            add_polyline(doc, &[a_in, a_top, b_top, b_in], StrokeKind::Cut, false);
-            Ok(format!(
-                "Chaflán ({:.1} mm, {:.0}°) aplicado en «{}».",
-                size, params.angle, face.label
-            ))
+                remove_cut_along_edge(doc, &edge, 0.0, edge.length);
+
+                // Also clip side cut segments meeting edge.a or edge.b along inward normal
+                let side_a = PartEdge {
+                    face_id: face.id,
+                    a: edge.a,
+                    b: edge.at(0.0, edge.depth),
+                    tx: edge.nx,
+                    ty: edge.ny,
+                    nx: edge.tx,
+                    ny: edge.ty,
+                    length: edge.depth,
+                    depth: edge.length,
+                    is_fold: false,
+                };
+                let side_b = PartEdge {
+                    face_id: face.id,
+                    a: edge.b,
+                    b: edge.at(edge.length, edge.depth),
+                    tx: edge.nx,
+                    ty: edge.ny,
+                    nx: -edge.tx,
+                    ny: -edge.ty,
+                    length: edge.depth,
+                    depth: edge.length,
+                    is_fold: false,
+                };
+                remove_cut_along_edge(doc, &side_a, 0.0, dy);
+                remove_cut_along_edge(doc, &side_b, 0.0, dy);
+
+                add_polyline(doc, &[a_in, a_top, b_top, b_in], StrokeKind::Cut, false);
+                last_size = size;
+                applied_labels.push(face.label.clone());
+            }
+
+            if applied_labels.is_empty() {
+                return Err(
+                    "El área seleccionada no tiene borde exterior libre para chaflanar.".into(),
+                );
+            }
+
+            if applied_labels.len() == 1 {
+                Ok(format!(
+                    "Chaflán ({:.1} mm, {:.0}°) aplicado en «{}».",
+                    last_size, params.angle, applied_labels[0]
+                ))
+            } else {
+                Ok(format!(
+                    "Chaflán ({:.1} mm, {:.0}°) aplicado en {} solapas: {}.",
+                    last_size,
+                    params.angle,
+                    applied_labels.len(),
+                    applied_labels.join(", ")
+                ))
+            }
         }
 
         PartKind::DoubleFlaps => {
