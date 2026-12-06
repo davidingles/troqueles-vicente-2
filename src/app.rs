@@ -12533,6 +12533,7 @@ impl CadApp {
 
     fn commit_draft_part(&mut self) {
         if let Some(draft) = self.parts.draft_op.take() {
+            self.parts.pre_draft_planar = None;
             self.parts.last_params.insert(draft.kind, draft.params.clone());
             if self.parts.error_msg.is_none() && draft.kind != PartKind::Original {
                 self.parts.applied_ops.push(draft);
@@ -12543,6 +12544,7 @@ impl CadApp {
 
     fn cancel_draft_part(&mut self) {
         if self.parts.draft_op.take().is_some() {
+            self.parts.pre_draft_planar = None;
             if self.parts.applied_ops.is_empty() {
                 if let Some(base) = self.parts.base_doc.take() {
                     self.doc.segments = base.segments;
@@ -12649,8 +12651,10 @@ impl CadApp {
         if kind == PartKind::TearStrip {
             self.parts.applied_ops.push(op);
             self.parts.draft_op = None;
+            self.parts.pre_draft_planar = None;
             self.apply_parts_rebuild();
         } else {
+            self.parts.pre_draft_planar = Some(self.planar.clone());
             self.parts.draft_op = Some(op);
             self.apply_parts_rebuild();
         }
@@ -13419,8 +13423,9 @@ impl CadApp {
             return;
         }
 
+        let ref_planar = self.parts.pre_draft_planar.as_ref().unwrap_or(&self.planar);
         let (_, limits) = parts::compute_part_settings(
-            &self.planar,
+            ref_planar,
             draft_snapshot.kind,
             Some(&draft_snapshot.params),
             draft_snapshot.target_face_centroid,
@@ -13637,6 +13642,15 @@ impl CadApp {
                     }
 
                     PartKind::DoubleFlaps => {
+                        ui.horizontal(|ui| {
+                            ui.label("Solapas:");
+                            for (mode, lbl) in [(1usize, "Arriba"), (2, "Abajo"), (0, "Ambas")] {
+                                if ui.selectable_label(params.count == mode, lbl).clicked() {
+                                    params.count = mode;
+                                    changed = true;
+                                }
+                            }
+                        });
                         if ui
                             .add(
                                 egui::Slider::new(

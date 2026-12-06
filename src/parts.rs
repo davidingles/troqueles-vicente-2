@@ -198,6 +198,7 @@ pub struct PartsState {
     pub active_kind: PartKind,
     pub selected_face_centroid: Option<Vec2>,
     pub selected_face_centroids: Vec<Vec2>,
+    pub pre_draft_planar: Option<PlanarGraph>,
     pub picking_face: bool,
     pub hover_kind: Option<PartKind>,
     pub last_params: HashMap<PartKind, PartParams>,
@@ -215,6 +216,7 @@ impl Default for PartsState {
             active_kind: PartKind::Original,
             selected_face_centroid: None,
             selected_face_centroids: Vec::new(),
+            pre_draft_planar: None,
             picking_face: false,
             hover_kind: None,
             last_params: HashMap::new(),
@@ -234,6 +236,7 @@ impl PartsState {
         self.active_kind = PartKind::Original;
         self.selected_face_centroid = None;
         self.selected_face_centroids.clear();
+        self.pre_draft_planar = None;
         self.picking_face = false;
         self.hover_kind = None;
         self.status_msg = None;
@@ -547,16 +550,25 @@ pub fn compute_part_settings(
             lim.clearance = (0.0, 10.0);
             if raw.is_none() {
                 p.clearance = 2.0;
+                p.count = 0; // 0 = Ambas, 1 = Solo arriba, 2 = Solo abajo
+            }
+            if p.count > 2 {
+                p.count = 0;
             }
             p.clearance = round_half(clamp_f64(p.clearance, lim.clearance.0, lim.clearance.1));
             return (p, lim);
         }
         PartKind::Chamfer => {
-            let min_span = resolve_target_face(planar, target_centroid)
-                .map(|f| (f.bbox_max.x - f.bbox_min.x).min(f.bbox_max.y - f.bbox_min.y))
-                .unwrap_or(60.0);
-            lim.angle = (15.0, 75.0);
-            lim.size = (2.0, (min_span * 0.4).clamp(4.0, 80.0));
+            let max_size = resolve_target_face(planar, target_centroid)
+                .and_then(|f| find_part_edge(planar, f, false, false).map(|e| e.length * 0.49))
+                .or_else(|| {
+                    resolve_target_face(planar, target_centroid)
+                        .map(|f| (f.bbox_max.x - f.bbox_min.x).max(f.bbox_max.y - f.bbox_min.y) * 0.49)
+                })
+                .unwrap_or(100.0)
+                .max(10.0);
+            lim.angle = (5.0, 85.0);
+            lim.size = (2.0, max_size);
             if raw.is_none() {
                 p.angle = 45.0;
                 p.size = 12.0;
@@ -591,7 +603,7 @@ pub fn compute_part_settings(
             }
             p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
             let min_d = p.radius * 2.0 + 2.0;
-            let max_d = (edge.length - p.radius * 2.0 - 8.0).max(min_d);
+            let max_d = (edge.length - p.radius * 2.0 - 2.0).max(min_d);
             lim.distance = (min_d, max_d);
             if raw.is_none() {
                 p.distance = edge.length * 0.35;
@@ -609,21 +621,23 @@ pub fn compute_part_settings(
             p.depth = round_half(clamp_f64(p.depth, lim.depth.0, lim.depth.1));
         }
         PartKind::Handle => {
+            let fw = (face.bbox_max.x - face.bbox_min.x).max(12.0);
+            let fh = (face.bbox_max.y - face.bbox_min.y).max(12.0);
             let max_len = if p.rotate90 {
-                (edge.depth - 8.0).max(6.0)
+                (fh - 8.0).max(6.0)
             } else {
-                (edge.length - 8.0).max(6.0)
+                (fw - 8.0).max(6.0)
             };
             let max_wid = if p.rotate90 {
-                (edge.length - 8.0).max(4.0)
+                (fw - 8.0).max(4.0)
             } else {
-                (edge.depth - 8.0).max(4.0)
+                (fh - 8.0).max(4.0)
             };
             lim.length = (6.0, max_len);
             lim.width = (4.0, max_wid);
             if raw.is_none() {
-                p.length = 86.0;
-                p.width = 22.0;
+                p.length = (max_len * 0.45).clamp(24.0, 86.0);
+                p.width = (max_wid * 0.22).clamp(12.0, 24.0);
                 p.radius = 8.0;
                 p.offset_x = 0.0;
                 p.offset_y = 0.0;
@@ -632,23 +646,10 @@ pub fn compute_part_settings(
             p.width = round_half(clamp_f64(p.width, lim.width.0, lim.width.1));
             lim.radius = (0.0, (p.width.min(p.length) * 0.5).max(0.5));
             p.radius = round_half(clamp_f64(p.radius, lim.radius.0, lim.radius.1));
-            let is_horiz = edge.tx.abs() >= edge.ty.abs();
-            let span_x = if p.rotate90 {
-                if is_horiz { p.width } else { p.length }
-            } else if is_horiz {
-                p.length
-            } else {
-                p.width
-            };
-            let span_y = if p.rotate90 {
-                if is_horiz { p.length } else { p.width }
-            } else if is_horiz {
-                p.width
-            } else {
-                p.length
-            };
-            let max_ox = ((face_w - span_x) * 0.5 - 4.0).max(0.0).floor();
-            let max_oy = ((face_h - span_y) * 0.5 - 4.0).max(0.0).floor();
+            let span_x = if p.rotate90 { p.width } else { p.length };
+            let span_y = if p.rotate90 { p.length } else { p.width };
+            let max_ox = ((fw - span_x) * 0.5 - 4.0).max(0.0).floor();
+            let max_oy = ((fh - span_y) * 0.5 - 4.0).max(0.0).floor();
             lim.offset_x = (-max_ox, max_ox);
             lim.offset_y = (-max_oy, max_oy);
             p.offset_x = round_half(clamp_f64(p.offset_x, lim.offset_x.0, lim.offset_x.1));
@@ -1315,8 +1316,8 @@ pub fn apply_single_part(
                 let Some(edge) = find_part_edge(&planar, face, false, false) else {
                     continue;
                 };
-                let size = params.size.min(edge.length * 0.4).min(edge.depth * 0.8);
-                let dy = (size / params.angle.to_radians().tan()).min(edge.depth * 0.85);
+                let size = params.size.min(edge.length * 0.49);
+                let dy = (size / params.angle.to_radians().tan()).min(edge.depth);
                 if size < 1.0 || dy < 1.0 {
                     continue;
                 }
@@ -1329,7 +1330,12 @@ pub fn apply_single_part(
 
                 remove_cut_along_edge(doc, &edge, 0.0, edge.length);
 
-                // Also clip side cut segments meeting edge.a or edge.b along inward normal
+                // Also clip side cut segments meeting edge.a or edge.b along inward normal (all the way to crease when dy == edge.depth)
+                let clip_dy = if dy >= edge.depth - 0.15 {
+                    edge.depth + 0.1
+                } else {
+                    dy
+                };
                 let side_a = PartEdge {
                     face_id: face.id,
                     a: edge.a,
@@ -1354,8 +1360,8 @@ pub fn apply_single_part(
                     depth: edge.length,
                     is_fold: false,
                 };
-                remove_cut_along_edge(doc, &side_a, 0.0, dy);
-                remove_cut_along_edge(doc, &side_b, 0.0, dy);
+                remove_cut_along_edge(doc, &side_a, 0.0, clip_dy);
+                remove_cut_along_edge(doc, &side_b, 0.0, clip_dy);
 
                 add_polyline(doc, &[a_in, a_top, b_top, b_in], StrokeKind::Cut, false);
                 last_size = size;
@@ -1385,55 +1391,175 @@ pub fn apply_single_part(
         }
 
         PartKind::DoubleFlaps => {
-            let face = resolve_target_face(&planar, op.target_face_centroid)
-                .ok_or("No se encontró una solapa válida.")?;
-            let (is_top, row) = find_b1_flap_row(&planar, face);
-            if row.len() < 2 {
-                return Err(
-                    "«Solapas dobles» requiere una caja con solapas superiores o inferiores (tipo B1)."
-                        .into(),
-                );
+            // Auto-detect B1 American box geometry (works with ZERO selection required!)
+            if planar.faces.len() < 4 {
+                return Err("«Solapas dobles» requiere una caja tipo B1 americana con solapas.".into());
             }
-            let dir_y = if is_top { 1.0 } else { -1.0 };
-            for f in &row {
-                let h = f.bbox_max.y - f.bbox_min.y;
-                let extra = (h - params.clearance).max(2.0);
-                let old_outer_y = if is_top { f.bbox_max.y } else { f.bbox_min.y };
-                let new_outer_y = old_outer_y + dir_y * extra;
-                let xl = f.bbox_min.x;
-                let xr = f.bbox_max.x;
+            let base_ref = planar
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == planar.base_face_id)
+                .or_else(|| {
+                    planar
+                        .faces
+                        .iter()
+                        .max_by(|a, b| a.area_mm2.partial_cmp(&b.area_mm2).unwrap_or(std::cmp::Ordering::Equal))
+                })
+                .ok_or("No se encontró el cuerpo principal de la caja B1.")?;
 
-                // Remove old horizontal outer cut edge on this flap
-                let old_edge = PartEdge {
-                    face_id: f.id,
-                    a: Vec2::new(xl, old_outer_y),
-                    b: Vec2::new(xr, old_outer_y),
-                    tx: 1.0,
-                    ty: 0.0,
-                    nx: 0.0,
-                    ny: -dir_y,
-                    length: (xr - xl).max(1.0),
-                    depth: h,
-                    is_fold: false,
-                };
-                remove_cut_along_edge(doc, &old_edge, 0.0, old_edge.length);
-                add_polyline(
-                    doc,
-                    &[
-                        Vec2::new(xl, old_outer_y),
-                        Vec2::new(xl, new_outer_y),
-                        Vec2::new(xr, new_outer_y),
-                        Vec2::new(xr, old_outer_y),
-                    ],
-                    StrokeKind::Cut,
-                    false,
+            let body_min_y = base_ref.bbox_min.y;
+            let body_max_y = base_ref.bbox_max.y;
+            let body_h = (body_max_y - body_min_y).max(1.0);
+
+            // Collect main body panels in the same horizontal band as BASE (ignoring tiny inner holes & narrow glue tabs)
+            let mut body_panels: Vec<&PlanarFace> = planar
+                .faces
+                .iter()
+                .filter(|f| {
+                    let fh = f.bbox_max.y - f.bbox_min.y;
+                    (f.bbox_min.y - body_min_y).abs() < body_h * 0.25
+                        && (f.bbox_max.y - body_max_y).abs() < body_h * 0.25
+                        && fh > body_h * 0.6
+                })
+                .collect();
+            body_panels.sort_by(|a, b| {
+                a.centroid
+                    .x
+                    .partial_cmp(&b.centroid.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let mut panel_widths: Vec<f64> = body_panels
+                .iter()
+                .map(|f| f.bbox_max.x - f.bbox_min.x)
+                .collect();
+            if panel_widths.is_empty() {
+                return Err("No se detectaron paneles principales de caja B1.".into());
+            }
+            panel_widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med_w = panel_widths[panel_widths.len() / 2];
+            let main_widths: Vec<f64> = body_panels
+                .iter()
+                .map(|f| f.bbox_max.x - f.bbox_min.x)
+                .filter(|&w| w >= med_w * 0.45)
+                .collect();
+
+            if main_widths.len() < 2 {
+                return Err("«Solapas dobles» solo aplica a cajas B1 americanas.".into());
+            }
+            // Box Width (W) is the smaller of the alternating panel widths (W, L, W, L)
+            let box_width = main_widths
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let target_h = (box_width - params.clearance).max(10.0);
+
+            // Collect top flap faces (above body_max_y) and bottom flap faces (below body_min_y)
+            let top_flaps: Vec<&PlanarFace> = planar
+                .faces
+                .iter()
+                .filter(|f| {
+                    let fh = f.bbox_max.y - f.bbox_min.y;
+                    let fw = f.bbox_max.x - f.bbox_min.x;
+                    f.bbox_min.y >= body_max_y - 2.0 && fh > 5.0 && fw >= med_w * 0.45
+                })
+                .collect();
+            let bot_flaps: Vec<&PlanarFace> = planar
+                .faces
+                .iter()
+                .filter(|f| {
+                    let fh = f.bbox_max.y - f.bbox_min.y;
+                    let fw = f.bbox_max.x - f.bbox_min.x;
+                    f.bbox_max.y <= body_min_y + 2.0 && fh > 5.0 && fw >= med_w * 0.45
+                })
+                .collect();
+
+            let do_top = params.count == 0 || params.count == 1;
+            let do_bot = params.count == 0 || params.count == 2;
+
+            let mut extended_count = 0usize;
+            let mut stretch_row = |flaps: &[&PlanarFace], is_top: bool| {
+                for f in flaps {
+                    let cur_h = f.bbox_max.y - f.bbox_min.y;
+                    let delta = target_h - cur_h;
+                    if delta.abs() < 0.1 {
+                        continue;
+                    }
+                    let shift_y = if is_top { delta } else { -delta };
+                    let fold_y = if is_top { f.bbox_min.y } else { f.bbox_max.y };
+                    let xl = f.bbox_min.x - 0.5;
+                    let xr = f.bbox_max.x + 0.5;
+
+                    let in_flap_zone = |p: Vec2| -> bool {
+                        let in_x = p.x >= xl && p.x <= xr;
+                        let in_y = if is_top {
+                            p.y >= fold_y - 0.5
+                        } else {
+                            p.y <= fold_y + 0.5
+                        };
+                        in_x && in_y
+                    };
+
+                    // Shift all non-fold endpoints inside this flap vertically by `shift_y`.
+                    // This preserves chamfers, thumb notches, lock tabs, etc. 100% intact!
+                    for seg in &mut doc.segments {
+                        if seg.kind == StrokeKind::Fold
+                            && (seg.p1.y - fold_y).abs() <= 0.5
+                            && (seg.p2.y - fold_y).abs() <= 0.5
+                        {
+                            continue;
+                        }
+                        if in_flap_zone(seg.p1) && in_flap_zone(seg.p2) {
+                            if (seg.p1.y - fold_y).abs() > 0.5 {
+                                seg.p1.y += shift_y;
+                            }
+                            if (seg.p2.y - fold_y).abs() > 0.5 {
+                                seg.p2.y += shift_y;
+                            }
+                        }
+                    }
+                    for bp in &mut doc.bezier_paths {
+                        if bp.nodes.iter().all(|n| in_flap_zone(n.anchor)) {
+                            for n in &mut bp.nodes {
+                                if (n.anchor.y - fold_y).abs() > 0.5 {
+                                    n.anchor.y += shift_y;
+                                }
+                                if let Some(h) = &mut n.handle_in {
+                                    if (h.y - fold_y).abs() > 0.5 {
+                                        h.y += shift_y;
+                                    }
+                                }
+                                if let Some(h) = &mut n.handle_out {
+                                    if (h.y - fold_y).abs() > 0.5 {
+                                        h.y += shift_y;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    extended_count += 1;
+                }
+            };
+
+            if do_top {
+                stretch_row(&top_flaps, true);
+            }
+            if do_bot {
+                stretch_row(&bot_flaps, false);
+            }
+
+            if extended_count == 0 {
+                return Err(
+                    "No se encontraron solapas de caja B1 para prolongar.".into(),
                 );
             }
-            let side_lbl = if is_top { "superiores" } else { "inferiores" };
+            let side_lbl = match params.count {
+                1 => "superiores",
+                2 => "inferiores",
+                _ => "superiores e inferiores",
+            };
             Ok(format!(
-                "Solapas dobles aplicadas a {} solapas {} (-{:.1} mm).",
-                row.len(),
-                side_lbl,
+                "Solapas dobles ({side_lbl}): {extended_count} solapas prolongadas a {target_h:.1} mm (ancho {box_width:.0} - {:.1} mm).",
                 params.clearance
             ))
         }
@@ -1446,7 +1572,7 @@ fn apply_part_op_multi(
     preferred_base_pt: Option<Vec2>,
     op: &AppliedPartOp,
 ) -> Result<String, String> {
-    if op.target_face_centroids.len() <= 1 || op.kind == PartKind::Chamfer {
+    if op.target_face_centroids.len() <= 1 || matches!(op.kind, PartKind::Chamfer | PartKind::DoubleFlaps) {
         return apply_single_part(doc, preferred_base_pt, op);
     }
     let mut ok_count = 0usize;
