@@ -502,6 +502,9 @@ pub struct CadApp {
     pub dim_mode: DimMode,
     pub dim_axis_lock: DimAxisLock,
     pub dim_scale: f32,
+    pub dim_arrow_scale: f32,
+    pub dim_ext_scale: f32,
+    pub dim_apply_existing: bool,
     pub dim_color: [u8; 3],
     pub transform_drag: Option<TransformDragState>,
     pub measured_areas: Vec<MeasuredArea>,
@@ -658,6 +661,9 @@ impl Default for CadApp {
             dim_mode: DimMode::PointToPoint,
             dim_axis_lock: DimAxisLock::Free,
             dim_scale: 1.0,
+            dim_arrow_scale: 1.0,
+            dim_ext_scale: 1.0,
+            dim_apply_existing: false,
             dim_color: crate::model::default_dim_color(),
             transform_drag: None,
             measured_areas: Vec::new(),
@@ -1545,6 +1551,8 @@ impl CadApp {
                 text_pos: None,
                 color: col,
                 kind: DimensionKind::Linear,
+                arrow_scale: self.dim_arrow_scale,
+                ext_scale: self.dim_ext_scale,
             });
         }
         self.doc.mark_changed();
@@ -1587,6 +1595,8 @@ impl CadApp {
             text_pos,
             color: self.dim_color,
             kind,
+            arrow_scale: self.dim_arrow_scale,
+            ext_scale: self.dim_ext_scale,
         });
         self.doc.mark_changed();
         self.draft = None;
@@ -1624,6 +1634,8 @@ impl CadApp {
                 sweep_angle,
                 arc_radius,
             },
+            arrow_scale: self.dim_arrow_scale,
+            ext_scale: self.dim_ext_scale,
         });
         self.doc.mark_changed();
         self.draft = None;
@@ -2985,14 +2997,17 @@ impl CadApp {
                 self.doc.push_undo();
                 let before_s = self.doc.segments.len();
                 let before_g = self.doc.guides.len();
+                let before_b = self.doc.bezier_paths.len();
                 let before_d = self.doc.dimensions.len();
                 let before_t = self.doc.texts.len();
                 self.doc.segments.retain(|s| !self.selected.contains(&s.id));
                 self.doc.guides.retain(|g| !self.selected.contains(&g.id));
+                self.doc.bezier_paths.retain(|b| !self.selected.contains(&b.id));
                 self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
                 self.doc.texts.retain(|t| !self.selected.contains(&t.id));
                 let rem = (before_s - self.doc.segments.len())
                     + (before_g - self.doc.guides.len())
+                    + (before_b - self.doc.bezier_paths.len())
                     + (before_d - self.doc.dimensions.len())
                     + (before_t - self.doc.texts.len());
                 self.selected.clear();
@@ -3643,6 +3658,43 @@ impl CadApp {
         Some(format!("Selección: {} elemento(s)", self.selected.len()))
     }
 
+    /// Hit-tests user dimensions (line segment, extension lines, label, or angle arc).
+    fn nearest_dimension(&self, pt: Vec2, max_dist: f64) -> Option<u64> {
+        let mut best: Option<(u64, f64)> = None;
+        for dim in &self.doc.dimensions {
+            let mut d = f64::INFINITY;
+            let lbl_pt = dim.text_pos.unwrap_or_else(|| dim.line_midpoint());
+            d = d.min(pt.dist(lbl_pt));
+            match dim.kind {
+                DimensionKind::Angle {
+                    vertex,
+                    start_angle,
+                    sweep_angle,
+                    arc_radius,
+                } => {
+                    let steps = 16usize;
+                    for k in 0..=steps {
+                        let a = start_angle + sweep_angle * (k as f64) / (steps as f64);
+                        let ap = Vec2::new(vertex.x + a.cos() * arc_radius, vertex.y + a.sin() * arc_radius);
+                        d = d.min(pt.dist(ap));
+                    }
+                }
+                _ => {
+                    let (a, b) = dim.line_endpoints();
+                    d = d.min(geometry::dist_point_to_segment(pt, a, b));
+                    if dim.offset.len() > 0.15 {
+                        d = d.min(geometry::dist_point_to_segment(pt, dim.p1, a));
+                        d = d.min(geometry::dist_point_to_segment(pt, dim.p2, b));
+                    }
+                }
+            }
+            if d <= max_dist && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((dim.id, d));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
     fn select_all(&mut self) {
         self.selected.clear();
         for s in &self.doc.segments {
@@ -4100,6 +4152,27 @@ impl CadApp {
                         self.selected.insert(tid);
                     }
                     self.status = "Texto seleccionado (D/Supr: borrar · Herramienta Texto: editar).".into();
+                    return;
+                }
+                if let Some(did) = self.nearest_dimension(world_raw, hit_tol * 1.5) {
+                    if ctrl {
+                        if !self.selected.remove(&did) {
+                            self.selected.insert(did);
+                        }
+                    } else if shift {
+                        self.selected.insert(did);
+                    } else if self.selected.len() == 1 && self.selected.contains(&did) {
+                        self.selected.clear();
+                    } else {
+                        self.selected.clear();
+                        self.selected.insert(did);
+                    }
+                    self.last_anchor = None;
+                    self.status = if self.selected.is_empty() {
+                        "Selección limpiada.".into()
+                    } else {
+                        "Cota seleccionada (D/Supr: borrar · Shift+N: mover número).".into()
+                    };
                     return;
                 }
                 let hit = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, true);
@@ -7177,7 +7250,7 @@ impl CadApp {
         let h_mm = (max.y - min.y).max(10.0);
         let avail_w = (canvas_rect.width() - RULER_SIZE - 80.0).max(120.0) as f64;
         let avail_h = (canvas_rect.height() - RULER_SIZE - 80.0).max(120.0) as f64;
-        let zoom = (avail_w / w_mm).min(avail_h / h_mm).clamp(0.05, 80.0);
+        let zoom = ((avail_w / w_mm).min(avail_h / h_mm) * 0.80).clamp(0.05, 80.0);
         self.cam.center = Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
         self.cam.zoom = zoom;
     }
@@ -9361,10 +9434,10 @@ impl eframe::App for CadApp {
                     .inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }),
             )
             .show(ctx, |ui| {
-                // Right: 2-row program & view controls tray (Theme + Calc. área / Mostrar caras + Mostrar rejilla)
+                // Right: 2-row program & view controls tray (Theme + Calc. área / Auto-cotas + Mostrar caras + Mostrar rejilla)
                 egui::SidePanel::right("cad_bottom_program_icons")
                     .resizable(false)
-                    .exact_width(276.0)
+                    .exact_width(430.0)
                     .frame(
                         egui::Frame::NONE
                             .fill(card_bg)
@@ -9375,7 +9448,7 @@ impl eframe::App for CadApp {
                     .show_inside(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            // Tray Row 1: Theme icons + Calc. área
+                            // Tray Row 1: Mostrar caras + Mostrar rejilla + Calc. área + Theme icons
                             ui.allocate_ui(EguiVec2::new(ui.available_width(), 26.0), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -9503,15 +9576,59 @@ impl eframe::App for CadApp {
                                             self.set_tool(Tool::Area);
                                         }
                                     }
+
+                                    ui.checkbox(&mut self.show_grid, "Mostrar rejilla");
+                                    ui.checkbox(&mut self.show_faces, "Mostrar caras");
                                 });
                             });
 
-                            // Tray Row 2: Mostrar caras + Mostrar rejilla (next to Theme)
-                            ui.allocate_ui(EguiVec2::new(ui.available_width(), 22.0), |ui| {
+                            // Tray Row 2: Auto-cotas (Ocultas / Principales / Todas) — ALWAYS VISIBLE
+                            ui.allocate_ui(EguiVec2::new(ui.available_width(), 24.0), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    ui.checkbox(&mut self.show_grid, "Mostrar rejilla");
-                                    ui.checkbox(&mut self.show_faces, "Mostrar caras");
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if self.dims_mode != DimsMode::Hidden {
+                                        ui.add(
+                                            egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
+                                                .show_value(false),
+                                        )
+                                        .on_hover_text("Tamaño de texto de auto-cotas");
+                                    }
+                                    for (mode, label) in [
+                                        (DimsMode::Todas, "Todas"),
+                                        (DimsMode::Principales, "Principales"),
+                                        (DimsMode::Hidden, "Ocultas"),
+                                    ] {
+                                        let active = self.dims_mode == mode;
+                                        let fill = if active {
+                                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                                        } else {
+                                            btn_bg
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.3_f32, Color32::WHITE)
+                                        } else {
+                                            Stroke::new(1.0_f32, btn_border)
+                                        };
+                                        let prefix = if active { "☑ " } else { "☐ " };
+                                        let btn = egui::Button::new(
+                                            RichText::new(format!("{prefix}{label}"))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(if active { Color32::WHITE } else { text_primary }),
+                                        )
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .min_size(EguiVec2::new(0.0, 22.0));
+                                        if ui.add(btn).clicked() {
+                                            self.dims_mode = mode;
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new("Auto-cotas")
+                                            .size(11.8)
+                                            .strong()
+                                            .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                                    );
                                 });
                             });
                         });
@@ -9779,22 +9896,38 @@ impl eframe::App for CadApp {
                                     .suffix("×"),
                             );
                             ui.separator();
-                            ui.label(RichText::new("Auto-cotas").size(13.5).strong().color(Color32::from_rgb(0x38, 0xbd, 0xf8)));
-                            for (mode, label) in [
-                                (DimsMode::Hidden, "Ocultas"),
-                                (DimsMode::Principales, "Principales"),
-                                (DimsMode::Todas, "Todas"),
-                            ] {
-                                if opt_mode_btn(ui, label, self.dims_mode == mode, Color32::from_rgb(0x02, 0x84, 0xc7)) {
-                                    self.dims_mode = mode;
-                                }
-                            }
-                            if self.dims_mode != DimsMode::Hidden {
-                                ui.add(
-                                    egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
-                                        .show_value(false),
+                            ui.label(RichText::new("Flechas").size(13.0).strong().color(Color32::from_rgb(0x86, 0xef, 0xac)));
+                            let arrow_changed = ui
+                                .add(
+                                    egui::Slider::new(&mut self.dim_arrow_scale, 0.3..=3.0)
+                                        .step_by(0.1)
+                                        .show_value(true)
+                                        .suffix("×"),
                                 )
-                                .on_hover_text("Tamaño de texto de auto-cotas");
+                                .on_hover_text("Tamaño de las flechas de cota")
+                                .changed();
+                            ui.label(RichText::new("Extensión").size(13.0).strong().color(Color32::from_rgb(0x86, 0xef, 0xac)));
+                            let ext_changed = ui
+                                .add(
+                                    egui::Slider::new(&mut self.dim_ext_scale, 0.0..=3.0)
+                                        .step_by(0.1)
+                                        .show_value(true)
+                                        .suffix("×"),
+                                )
+                                .on_hover_text("Longitud de las líneas de extensión (0 = ocultas)")
+                                .changed();
+                            let toggled_apply = opt_check_btn(
+                                ui,
+                                &mut self.dim_apply_existing,
+                                "Aplicar a existentes",
+                                Color32::from_rgb(0x16, 0xa3, 0x4a),
+                            );
+                            if self.dim_apply_existing && (arrow_changed || ext_changed || toggled_apply) {
+                                for d in &mut self.doc.dimensions {
+                                    d.arrow_scale = self.dim_arrow_scale;
+                                    d.ext_scale = self.dim_ext_scale;
+                                }
+                                self.doc.mark_changed();
                             }
                         }
                         Tool::Pen => {
@@ -11239,16 +11372,34 @@ impl eframe::App for CadApp {
                                     } else {
                                         self.spatial.guides_in_box(&self.doc, min, max)
                                     };
+                                    let dim_ids: Vec<u64> = if self.tool == Tool::Transform {
+                                        Vec::new()
+                                    } else {
+                                        self.doc
+                                            .dimensions
+                                            .iter()
+                                            .filter(|d| {
+                                                let (a, b) = d.line_endpoints();
+                                                let mid = d.text_pos.unwrap_or_else(|| d.line_midpoint());
+                                                geometry::segment_intersects_box(a, b, min, max)
+                                                    || (mid.x >= min.x && mid.x <= max.x && mid.y >= min.y && mid.y <= max.y)
+                                            })
+                                            .map(|d| d.id)
+                                            .collect()
+                                    };
                                     let n_s = seg_ids.len();
                                     let n_g = guide_ids.len();
-                                    self.selected = seg_ids.into_iter().chain(guide_ids).collect();
+                                    let n_d = dim_ids.len();
+                                    self.selected = seg_ids.into_iter().chain(guide_ids).chain(dim_ids).collect();
                                     self.status = if self.tool == Tool::Transform {
                                         format!(
                                             "Transformar ({n_s} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar."
                                         )
-                                    } else if n_g > 0 {
+                                    } else if n_d > 0 && n_s == 0 && n_g == 0 {
+                                        format!("{n_d} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas.")
+                                    } else if n_g > 0 || n_d > 0 {
                                         format!(
-                                            "{n_s} trazo(s) y {n_g} guía(s) seleccionados. Pulsa G para mover o D/Supr para borrar."
+                                            "{n_s} trazo(s), {n_g} guía(s) y {n_d} cota(s) seleccionados. Pulsa G para mover o D/Supr para borrar."
                                         )
                                     } else {
                                         format!(

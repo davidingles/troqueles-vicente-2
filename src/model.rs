@@ -193,6 +193,10 @@ pub fn default_dim_color() -> [u8; 3] {
     [0x22, 0xc5, 0x5e] // #22c55e Verde por defecto para cotas
 }
 
+pub fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DimensionKind {
     Linear,
@@ -226,6 +230,10 @@ pub struct Dimension {
     pub color: [u8; 3],
     #[serde(default)]
     pub kind: DimensionKind,
+    #[serde(default = "default_one_f32")]
+    pub arrow_scale: f32,
+    #[serde(default = "default_one_f32")]
+    pub ext_scale: f32,
 }
 
 impl Default for Vec2 {

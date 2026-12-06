@@ -300,6 +300,36 @@ pub fn draw_dimension_item(
     rgb: [u8; 3],
     dim_scale: f32,
 ) {
+    draw_dimension_item_styled(
+        p,
+        canvas_rect,
+        cam,
+        p1,
+        p2,
+        offset,
+        text_pos,
+        label,
+        rgb,
+        dim_scale,
+        1.0,
+        1.0,
+    );
+}
+
+pub fn draw_dimension_item_styled(
+    p: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    p1: Vec2,
+    p2: Vec2,
+    offset: Vec2,
+    text_pos: Option<Vec2>,
+    label: &str,
+    rgb: [u8; 3],
+    dim_scale: f32,
+    arrow_scale: f32,
+    ext_scale: f32,
+) {
     let d1 = p1.add(offset);
     let d2 = p2.add(offset);
     let sa = cam.world_to_screen(canvas_rect, d1);
@@ -314,23 +344,40 @@ pub fn draw_dimension_item(
     let stroke_w = (1.3 * dim_scale.sqrt()).clamp(1.0, 3.0);
     let dim_stroke = Stroke::new(stroke_w, col);
 
-    // Extension lines from anchor points to displaced dimension line
-    if offset.len() > 0.15 {
+    // Extension lines from anchor points to displaced dimension line (scaled by ext_scale)
+    if offset.len() > 0.15 && ext_scale > 0.01 {
         let a0 = cam.world_to_screen(canvas_rect, p1);
         let b0 = cam.world_to_screen(canvas_rect, p2);
         let ext_s = Stroke::new(0.95_f32, ext_col);
-        p.line_segment([a0, sa], ext_s);
-        p.line_segment([b0, sb], ext_s);
+        let frac = ext_scale.min(1.0);
+        let overshoot_px = (ext_scale - 1.0).max(0.0) * 10.0 * dim_scale;
+        let va = sa - a0;
+        let vb = sb - b0;
+        let a_start = sa - va * frac;
+        let b_start = sb - vb * frac;
+        let a_end = if va.length() > 1e-3 {
+            sa + va.normalized() * overshoot_px
+        } else {
+            sa
+        };
+        let b_end = if vb.length() > 1e-3 {
+            sb + vb.normalized() * overshoot_px
+        } else {
+            sb
+        };
+        p.line_segment([a_start, a_end], ext_s);
+        p.line_segment([b_start, b_end], ext_s);
     }
 
     // Main dimension line
     p.line_segment([sa, sb], dim_stroke);
 
-    // Arrowheads at both ends scaled by `dim_scale`
+    // Arrowheads at both ends scaled by `dim_scale * arrow_scale`
     let delta = sb - sa;
     let len_px = delta.length();
-    let arrow_len = (9.0 * dim_scale).clamp(4.0, 32.0);
-    let arrow_w = (3.4 * dim_scale).clamp(1.6, 12.0);
+    let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+    let arrow_len = (9.0 * eff_arrow).clamp(2.5, 48.0);
+    let arrow_w = (3.4 * eff_arrow).clamp(1.0, 18.0);
     if len_px > 2.0 {
         let u = delta / len_px;
         let perp = EguiVec2::new(-u.y, u.x);
@@ -407,9 +454,54 @@ pub fn draw_dimension_typed(
     dim_scale: f32,
     kind: &DimensionKind,
 ) {
+    draw_dimension_typed_styled(
+        p,
+        canvas_rect,
+        cam,
+        p1,
+        p2,
+        offset,
+        text_pos,
+        label,
+        rgb,
+        dim_scale,
+        1.0,
+        1.0,
+        kind,
+    );
+}
+
+pub fn draw_dimension_typed_styled(
+    p: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    p1: Vec2,
+    p2: Vec2,
+    offset: Vec2,
+    text_pos: Option<Vec2>,
+    label: &str,
+    rgb: [u8; 3],
+    dim_scale: f32,
+    arrow_scale: f32,
+    ext_scale: f32,
+    kind: &DimensionKind,
+) {
     match kind {
         DimensionKind::Linear => {
-            draw_dimension_item(p, canvas_rect, cam, p1, p2, offset, text_pos, label, rgb, dim_scale);
+            draw_dimension_item_styled(
+                p,
+                canvas_rect,
+                cam,
+                p1,
+                p2,
+                offset,
+                text_pos,
+                label,
+                rgb,
+                dim_scale,
+                arrow_scale,
+                ext_scale,
+            );
         }
         DimensionKind::Radius => {
             let sa = cam.world_to_screen(canvas_rect, p1);
@@ -437,8 +529,9 @@ pub fn draw_dimension_typed(
             // Single arrowhead at circumference `sb`
             let delta = sb - sa;
             let len_px = delta.length();
-            let arrow_len = (9.0 * dim_scale).clamp(4.0, 32.0);
-            let arrow_w = (3.4 * dim_scale).clamp(1.6, 12.0);
+            let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+            let arrow_len = (9.0 * eff_arrow).clamp(2.5, 48.0);
+            let arrow_w = (3.4 * eff_arrow).clamp(1.0, 18.0);
             if len_px > 2.0 {
                 let u = delta / len_px;
                 let perp = EguiVec2::new(-u.y, u.x);
@@ -479,7 +572,20 @@ pub fn draw_dimension_typed(
             }
         }
         DimensionKind::Diameter => {
-            draw_dimension_item(p, canvas_rect, cam, p1, p2, Vec2::ZERO, text_pos, label, rgb, dim_scale);
+            draw_dimension_item_styled(
+                p,
+                canvas_rect,
+                cam,
+                p1,
+                p2,
+                Vec2::ZERO,
+                text_pos,
+                label,
+                rgb,
+                dim_scale,
+                arrow_scale,
+                ext_scale,
+            );
             // Subtle center cross at midpoint
             let mid_w = p1.mid(p2);
             let sm = cam.world_to_screen(canvas_rect, mid_w);
@@ -527,8 +633,9 @@ pub fn draw_dimension_typed(
                 p.add(egui::Shape::line(arc_pts.clone(), dim_stroke));
 
                 // Arrowheads tangent to both arc ends
-                let arrow_len = (8.5 * dim_scale).clamp(4.0, 28.0);
-                let arrow_w = (3.2 * dim_scale).clamp(1.6, 11.0);
+                let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+                let arrow_len = (8.5 * eff_arrow).clamp(2.5, 42.0);
+                let arrow_w = (3.2 * eff_arrow).clamp(1.0, 16.0);
                 // Start arrowhead pointing toward arc_pts[0]
                 let d0 = arc_pts[1] - arc_pts[0];
                 if d0.length() > 0.5 {
@@ -775,7 +882,7 @@ pub fn draw_cad_scene(
                 }
             }
         }
-        draw_dimension_typed(
+        draw_dimension_typed_styled(
             &p,
             canvas_rect,
             cam,
@@ -786,6 +893,8 @@ pub fn draw_cad_scene(
             &dim.label,
             col,
             dim_scale,
+            dim.arrow_scale,
+            dim.ext_scale,
             &dim.kind,
         );
     }
@@ -1164,62 +1273,250 @@ pub fn draw_planar_overlay(
 
     // 3. Automatic Dimensions (Principales / Todas)
     if dims_mode != DimsMode::Hidden {
-        let principal_stroke = Stroke::new(1.2_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
-        let principal_ext = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 130));
-        let principal_col = Color32::from_rgb(0x7d, 0xd3, 0xfc);
-        let detail_col = Color32::from_rgba_unmultiplied(0xe2, 0xe8, 0xf0, 215);
+        let green_line = Color32::from_rgb(0x22, 0xc5, 0x5e);
+        let green_ext = Color32::from_rgba_unmultiplied(0x22, 0xc5, 0x5e, 185);
+        let green_text = Color32::from_rgb(0x4a, 0xde, 0x80);
+        let dim_stroke = Stroke::new(1.25_f32, green_line);
+        let ext_stroke = Stroke::new(1.0_f32, green_ext);
+        let arrow_len = 8.0_f32;
+        let arrow_w = 3.0_f32;
 
-        for dim in &planar.auto_dims {
-            if dim.is_principal {
-                let a = cam.world_to_screen(canvas_rect, dim.p1);
-                let b = cam.world_to_screen(canvas_rect, dim.p2);
-                let is_horiz = (dim.p2.y - dim.p1.y).abs() < 1e-3;
-                let off_px = 22.0_f32;
-                let (da, db, mid) = if is_horiz {
-                    let y = a.y + off_px;
-                    (
-                        Pos2::new(a.x, y),
-                        Pos2::new(b.x, y),
-                        Pos2::new((a.x + b.x) * 0.5, y + 3.0),
-                    )
-                } else {
-                    let x = a.x - off_px;
-                    (
-                        Pos2::new(x, a.y),
-                        Pos2::new(x, b.y),
-                        Pos2::new(x - 4.0, (a.y + b.y) * 0.5),
-                    )
-                };
-                p.line_segment([a, da], principal_ext);
-                p.line_segment([b, db], principal_ext);
-                p.line_segment([da, db], principal_stroke);
-                p.circle_filled(da, 2.5, principal_col);
-                p.circle_filled(db, 2.5, principal_col);
-                let align = if is_horiz { Align2::CENTER_TOP } else { Align2::RIGHT_CENTER };
-                p.text(
-                    mid,
-                    align,
-                    format!("{:.1} mm", dim.value_mm),
-                    FontId::proportional(dims_size),
-                    principal_col,
-                );
-            } else if dims_mode == DimsMode::Todas {
-                let a = cam.world_to_screen(canvas_rect, dim.p1);
-                let b = cam.world_to_screen(canvas_rect, dim.p2);
-                if a.distance(b) < 28.0 {
-                    continue; // Avoid visual clutter when zoomed far out
-                }
-                let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                if !draw_rect.contains(mid) {
-                    continue;
-                }
-                p.text(
-                    Pos2::new(mid.x, mid.y - 2.0),
+        // Helper: draws a green CAD dimension arrow between two screen points `sa` and `sb`
+        // with optional extension lines from `ext_a -> sa` and `ext_b -> sb`, and a label.
+        let draw_green_dim = |sa: Pos2, sb: Pos2, ext_a: Option<Pos2>, ext_b: Option<Pos2>, label: String, label_pos: Pos2, align: Align2| {
+            if let Some(ea) = ext_a {
+                p.line_segment([ea, sa], ext_stroke);
+            }
+            if let Some(eb) = ext_b {
+                p.line_segment([eb, sb], ext_stroke);
+            }
+            p.line_segment([sa, sb], dim_stroke);
+            let delta = sb - sa;
+            let len_px = delta.length();
+            if len_px > arrow_len * 2.2 {
+                let u = delta / len_px;
+                let perp = EguiVec2::new(-u.y, u.x);
+                let a_base = sa + u * arrow_len;
+                p.add(egui::Shape::convex_polygon(
+                    vec![sa, a_base + perp * arrow_w, a_base - perp * arrow_w],
+                    green_line,
+                    Stroke::NONE,
+                ));
+                let b_base = sb - u * arrow_len;
+                p.add(egui::Shape::convex_polygon(
+                    vec![sb, b_base + perp * arrow_w, b_base - perp * arrow_w],
+                    green_line,
+                    Stroke::NONE,
+                ));
+            }
+            p.text(
+                label_pos,
+                align,
+                label,
+                FontId::proportional(dims_size),
+                green_text,
+            );
+        };
+
+        // 3a. External overall Pliego (sheet) dimensions: Bottom width + Right height
+        if let Some((bmin, bmax)) = planar.bbox {
+            let total_w = bmax.x - bmin.x;
+            let total_h = bmax.y - bmin.y;
+            let ext_px = 34.0_f32;
+
+            // Bottom horizontal overall dimension
+            if total_w > 1.0 {
+                let a_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmin.x, bmin.y));
+                let b_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
+                let y_dim = a_ref.y.max(b_ref.y) + ext_px;
+                let sa = Pos2::new(a_ref.x, y_dim);
+                let sb = Pos2::new(b_ref.x, y_dim);
+                draw_green_dim(
+                    sa,
+                    sb,
+                    Some(a_ref),
+                    Some(b_ref),
+                    format!("{total_w:.1} mm"),
+                    Pos2::new((sa.x + sb.x) * 0.5, y_dim - 3.0),
                     Align2::CENTER_BOTTOM,
-                    format!("{:.1}", dim.value_mm),
-                    FontId::proportional((dims_size - 1.0).max(8.0)),
-                    detail_col,
                 );
+            }
+
+            // Right vertical overall dimension
+            if total_h > 1.0 {
+                let top_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmax.y));
+                let bot_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
+                let x_dim = top_ref.x.max(bot_ref.x) + ext_px;
+                let sa = Pos2::new(x_dim, top_ref.y);
+                let sb = Pos2::new(x_dim, bot_ref.y);
+                draw_green_dim(
+                    sa,
+                    sb,
+                    Some(top_ref),
+                    Some(bot_ref),
+                    format!("{total_h:.1} mm"),
+                    Pos2::new(x_dim, (sa.y + sb.y) * 0.5),
+                    Align2::CENTER_CENTER,
+                );
+            }
+        }
+
+        // Helper: compute axis-aligned bounding box of a face polygon
+        let face_bounds = |poly: &[Vec2]| -> Option<(Vec2, Vec2)> {
+            if poly.len() < 3 {
+                return None;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for pt in poly {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            Some((Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)))
+        };
+
+        // 3b. Internal AREA dimensions (measuring faces/areas slightly off-center like CAD standard)
+        if !planar.faces.is_empty() {
+            // Find BASE face (or largest face if no explicit base)
+            let base_face = planar
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == planar.base_face_id)
+                .or_else(|| {
+                    planar
+                        .faces
+                        .iter()
+                        .max_by(|a, b| a.area_mm2.partial_cmp(&b.area_mm2).unwrap_or(std::cmp::Ordering::Equal))
+                });
+
+            if let Some(base) = base_face {
+                if let Some((bf_min, bf_max)) = face_bounds(&base.polygon) {
+                    let bw = bf_max.x - bf_min.x;
+                    let bh = bf_max.y - bf_min.y;
+                    // Horizontal width of BASE at ~26% height from bottom (slightly off-center)
+                    if bw > 2.0 {
+                        let y_h = bf_min.y + bh * 0.26;
+                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(bf_min.x, y_h));
+                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(bf_max.x, y_h));
+                        if sa.distance(sb) >= 24.0 {
+                            draw_green_dim(
+                                sa,
+                                sb,
+                                None,
+                                None,
+                                format!("{bw:.1} mm"),
+                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
+                                Align2::CENTER_BOTTOM,
+                            );
+                        }
+                    }
+                    // Vertical height of BASE at ~22% width from left (slightly off-center)
+                    if bh > 2.0 {
+                        let x_v = bf_min.x + bw * 0.22;
+                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(x_v, bf_min.y));
+                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(x_v, bf_max.y));
+                        if sa.distance(sb) >= 24.0 {
+                            draw_green_dim(
+                                sa,
+                                sb,
+                                None,
+                                None,
+                                format!("{bh:.1} mm"),
+                                Pos2::new(sa.x, (sa.y + sb.y) * 0.5),
+                                Align2::CENTER_CENTER,
+                            );
+                        }
+                    }
+
+                    // Adjacent principal panel (e.g. side panel next to BASE with distinct width & similar height)
+                    let mut best_adj: Option<(f64, Vec2, Vec2)> = None;
+                    for f in &planar.faces {
+                        if f.id == base.id {
+                            continue;
+                        }
+                        let Some((fmin, fmax)) = face_bounds(&f.polygon) else {
+                            continue;
+                        };
+                        let fw = fmax.x - fmin.x;
+                        let fh = fmax.y - fmin.y;
+                        let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
+                            && (fmax.y - bf_max.y).abs() < bh * 0.25
+                            && (fw - bw).abs() > 1.5
+                            && fw > bw * 0.18;
+                        if same_band {
+                            if best_adj.map_or(true, |(ba, _, _)| f.area_mm2 > ba) {
+                                best_adj = Some((f.area_mm2, fmin, fmax));
+                            }
+                        }
+                    }
+                    if let Some((_, amin, amax)) = best_adj {
+                        let aw = amax.x - amin.x;
+                        let y_h = bf_min.y + bh * 0.26;
+                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(amin.x, y_h));
+                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(amax.x, y_h));
+                        if sa.distance(sb) >= 24.0 {
+                            draw_green_dim(
+                                sa,
+                                sb,
+                                None,
+                                None,
+                                format!("{aw:.1} mm"),
+                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
+                                Align2::CENTER_BOTTOM,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // In `Todas` mode, also show internal width/height for all remaining faces
+            if dims_mode == DimsMode::Todas {
+                for f in &planar.faces {
+                    if Some(f.id) == planar.base_face_id {
+                        continue;
+                    }
+                    let Some((fmin, fmax)) = face_bounds(&f.polygon) else {
+                        continue;
+                    };
+                    let fw = fmax.x - fmin.x;
+                    let fh = fmax.y - fmin.y;
+                    if fw > 2.0 {
+                        let y_h = fmin.y + fh * 0.26;
+                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(fmin.x, y_h));
+                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(fmax.x, y_h));
+                        if sa.distance(sb) >= 32.0 {
+                            draw_green_dim(
+                                sa,
+                                sb,
+                                None,
+                                None,
+                                format!("{fw:.1} mm"),
+                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
+                                Align2::CENTER_BOTTOM,
+                            );
+                        }
+                    }
+                    if fh > 2.0 {
+                        let x_v = fmin.x + fw * 0.22;
+                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmin.y));
+                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmax.y));
+                        if sa.distance(sb) >= 32.0 {
+                            draw_green_dim(
+                                sa,
+                                sb,
+                                None,
+                                None,
+                                format!("{fh:.1} mm"),
+                                Pos2::new(sa.x, (sa.y + sb.y) * 0.5),
+                                Align2::CENTER_CENTER,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
