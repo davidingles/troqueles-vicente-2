@@ -2406,14 +2406,18 @@ impl CadApp {
 
         // Escape
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
-                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                    d.offset = orig_offset;
+            match self.draft.take() {
+                Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) => {
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.offset = orig_offset;
+                    }
                 }
-            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
-                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                    d.text_scale = orig_text_scale;
+                Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) => {
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.text_scale = orig_text_scale;
+                    }
                 }
+                _ => {}
             }
             self.draft = None;
             self.selected.clear();
@@ -2789,7 +2793,8 @@ impl CadApp {
                 self.dim_mode = DimMode::PointToPoint;
                 self.dim_axis_lock = DimAxisLock::Free;
                 self.status = "Acotar (M): Punto a punto · M (×1): mover cota cercana en paralelo · M (×2): escalar fuente.".into();
-            } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+            } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
+                self.draft = None;
                 // 2nd press of M -> restore offset and switch to live font scaling on that same dimension
                 let mut orig_ts = 1.0_f32;
                 if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
@@ -2803,7 +2808,8 @@ impl CadApp {
                     start_screen,
                 });
                 self.status = "Acotar (M×2): mueve el ratón para escalar el tamaño de fuente de la cota · Clic/Enter: fijar · Esc: cancelar.".into();
-            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft {
+                self.draft = None;
                 if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
                     d.text_scale = orig_text_scale;
                 }
@@ -4178,7 +4184,8 @@ impl CadApp {
             self.paste_clipboard_at(world_raw, quadrant);
             return;
         }
-        if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+        if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
+            self.draft = None;
             if let Some(cur_off) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.offset) {
                 if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
                     d.offset = orig_offset;
@@ -4192,7 +4199,8 @@ impl CadApp {
             }
             return;
         }
-        if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+        if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft {
+            self.draft = None;
             if let Some(cur_ts) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.text_scale) {
                 if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
                     d.text_scale = orig_text_scale;
@@ -7861,20 +7869,14 @@ impl CadApp {
                 format!("{:.1}", v)
             }
         };
-        if !self.quick_b1_active {
-            self.quick_b1_prev_doc = Some(self.doc.clone());
-        }
-        self.quick_b1_ancho = fmt_mm(self.b1_params.width_mm);
-        self.quick_b1_largo = fmt_mm(self.b1_params.length_mm);
-        self.quick_b1_alto = fmt_mm(self.b1_params.height_mm);
+        self.quick_b1_ancho = format!(
+            "{} {} {}",
+            fmt_mm(self.b1_params.width_mm),
+            fmt_mm(self.b1_params.length_mm),
+            fmt_mm(self.b1_params.height_mm)
+        );
         self.quick_b1_active = true;
         self.quick_b1_focus_first = true;
-        let doc = templates::generate_b1_box(&self.b1_params);
-        let lbl = format!(
-            "Caja B1 {:.0}×{:.0}×{:.0} mm",
-            self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
-        );
-        self.load_template_doc(doc, &lbl);
     }
 
     fn show_quick_b1_modal(&mut self, ctx: &egui::Context) {
@@ -7882,206 +7884,144 @@ impl CadApp {
             return;
         }
 
-        let parse_dim = |s: &str| -> Option<f64> {
-            let trimmed = s.trim().replace(',', ".");
-            trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 10.0 && *v <= 5000.0)
-        };
-
-        // Compute screen position directly below the B1 box on the canvas
-        let screen_rect = ctx.screen_rect();
-        let canvas_rect = self.last_canvas_rect.unwrap_or(screen_rect);
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        for s in &self.doc.segments {
-            min_x = min_x.min(s.p1.x).min(s.p2.x);
-            min_y = min_y.min(s.p1.y).min(s.p2.y);
-            max_x = max_x.max(s.p1.x).max(s.p2.x);
-        }
-        let (cx, top_y) = if min_x.is_finite() {
-            let bl = self.cam.world_to_screen(canvas_rect, Vec2::new(min_x, min_y));
-            let br = self.cam.world_to_screen(canvas_rect, Vec2::new(max_x, min_y));
-            let center_x = (0.5 * (bl.x + br.x))
-                .clamp(canvas_rect.min.x + 230.0, (canvas_rect.max.x - 230.0).max(canvas_rect.min.x + 230.0));
-            let box_bot_y = bl.y.max(br.y);
-            let y = (box_bot_y + 14.0)
-                .clamp(canvas_rect.min.y + 40.0, (canvas_rect.max.y - 118.0).max(canvas_rect.min.y + 40.0));
-            (center_x, y)
-        } else {
-            (
-                canvas_rect.center().x,
-                (canvas_rect.center().y + 120.0).min(canvas_rect.max.y - 118.0),
-            )
+        let parse_triple = |s: &str| -> Option<(f64, f64, f64)> {
+            let nums: Vec<f64> = s
+                .split_whitespace()
+                .filter_map(|tok| tok.replace(',', ".").parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 10.0 && *v <= 5000.0)
+                .collect();
+            if nums.len() == 3 {
+                Some((nums[0], nums[1], nums[2]))
+            } else {
+                None
+            }
         };
 
         let mut do_confirm = false;
         let mut do_cancel = false;
-        let mut dims_changed = false;
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             do_cancel = true;
         }
 
         let light = self.light_mode;
+        let parsed = parse_triple(&self.quick_b1_ancho);
+        let screen_rect = ctx.screen_rect();
+        let canvas_rect = self.last_canvas_rect.unwrap_or(screen_rect);
+
         let frame = egui::Frame::window(&ctx.style())
             .fill(if light { Color32::from_rgb(0xf8, 0xfa, 0xfc) } else { Color32::from_rgb(0x11, 0x18, 0x27) })
             .stroke(Stroke::new(
-                1.5_f32,
+                1.8_f32,
                 if light { Color32::from_rgb(0x02, 0x84, 0xc7) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) },
             ))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(14, 10));
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(24, 18));
 
         egui::Area::new(egui::Id::new("quick_b1_modal_area"))
             .order(egui::Order::Foreground)
-            .pivot(Align2::CENTER_TOP)
-            .fixed_pos(Pos2::new(cx, top_y))
+            .pivot(Align2::CENTER_CENTER)
+            .fixed_pos(canvas_rect.center())
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_min_width(460.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Caja B1 Americana (sin retranqueos)")
+                                    .strong()
+                                    .size(16.5)
+                                    .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) }),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_sized([28.0, 26.0], egui::Button::new("✕")).on_hover_text("Cancelar (Esc)").clicked() {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Caja B1")
-                                .strong()
-                                .size(13.5)
-                                .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) }),
-                        );
-                        let total_w = 2.0 * self.b1_params.length_mm + 2.0 * self.b1_params.width_mm + self.b1_params.glue_tab_mm;
-                        let total_h = self.b1_params.height_mm + self.b1_params.width_mm;
-                        ui.label(
-                            RichText::new(format!("· Pliego {:.0} × {:.0} mm", total_w, total_h))
-                                .size(11.5)
+                            RichText::new("Introduce las 3 medidas separadas por un espacio: Anchura  Largura  Altura (mm)")
+                                .size(12.5)
                                 .color(if light { Color32::from_rgb(0x47, 0x55, 0x69) } else { Color32::from_rgb(0x94, 0xa3, 0xb8) }),
                         );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 0.0);
+                        ui.add_space(10.0);
 
-                        // Ancho
-                        ui.label(RichText::new("Ancho").strong().size(12.5));
-                        let ancho_id = egui::Id::new("quick_b1_ancho_input");
-                        let ancho_out = egui::TextEdit::singleline(&mut self.quick_b1_ancho)
-                            .id(ancho_id)
-                            .desired_width(64.0)
-                            .hint_text("mm")
+                        let input_id = egui::Id::new("quick_b1_triple_input");
+                        let out = egui::TextEdit::singleline(&mut self.quick_b1_ancho)
+                            .id(input_id)
+                            .desired_width(440.0)
+                            .font(FontId::proportional(20.0))
+                            .margin(egui::Margin::symmetric(12, 10))
+                            .hint_text("ej: 200 300 150")
                             .show(ui);
                         if self.quick_b1_focus_first {
-                            ancho_out.response.request_focus();
-                            let mut state = ancho_out.state;
+                            out.response.request_focus();
+                            let mut state = out.state;
                             let end = egui::text::CCursor::new(self.quick_b1_ancho.chars().count());
                             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                                 egui::text::CCursor::new(0),
                                 end,
                             )));
-                            state.store(ctx, ancho_id);
+                            state.store(ctx, input_id);
                             self.quick_b1_focus_first = false;
                         }
-                        if ancho_out.response.changed() {
-                            dims_changed = true;
-                        }
-                        if ancho_out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             do_confirm = true;
                         }
 
-                        // Largo
-                        ui.label(RichText::new("Largo").strong().size(12.5));
-                        let largo_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.quick_b1_largo)
-                                .id(egui::Id::new("quick_b1_largo_input"))
-                                .desired_width(64.0)
-                                .hint_text("mm"),
-                        );
-                        if largo_resp.changed() {
-                            dims_changed = true;
-                        }
-                        if largo_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            do_confirm = true;
-                        }
-
-                        // Alto
-                        ui.label(RichText::new("Alto").strong().size(12.5));
-                        let alto_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.quick_b1_alto)
-                                .id(egui::Id::new("quick_b1_alto_input"))
-                                .desired_width(64.0)
-                                .hint_text("mm"),
-                        );
-                        if alto_resp.changed() {
-                            dims_changed = true;
-                        }
-                        if alto_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            do_confirm = true;
+                        ui.add_space(10.0);
+                        if let Some((w, l, h)) = parsed {
+                            let glue = (w * 0.16).clamp(12.0, 35.0);
+                            let total_w = 2.0 * w + 2.0 * l + glue;
+                            let total_h = h + w;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Anchura: {w:.1} mm  ·  Largura: {l:.1} mm  ·  Altura: {h:.1} mm   →   Pliego: {total_w:.1} × {total_h:.1} mm"
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x4a, 0xde, 0x80) }),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Escribe exactamente 3 números separados por espacio (Anchura Largura Altura, ej: 200 300 150)")
+                                    .size(12.0)
+                                    .color(if light { Color32::from_rgb(0xb4, 0x53, 0x09) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) }),
+                            );
                         }
 
-                        let ok_btn = egui::Button::new(RichText::new("Crear").strong().color(Color32::WHITE))
-                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7));
-                        if ui.add_sized([68.0, 24.0], ok_btn).clicked() {
-                            do_confirm = true;
-                        }
-                        if ui.add_sized([26.0, 24.0], egui::Button::new("✕")).on_hover_text("Cancelar (Esc)").clicked() {
-                            do_cancel = true;
-                        }
+                        ui.add_space(14.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ok_btn = egui::Button::new(
+                                RichText::new("Crear caja (Enter)").size(13.5).strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                            .corner_radius(6.0);
+                            if ui.add_enabled(parsed.is_some(), ok_btn).clicked() {
+                                do_confirm = true;
+                            }
+                            if ui.add_sized([92.0, 30.0], egui::Button::new("Cancelar")).clicked() {
+                                do_cancel = true;
+                            }
+                        });
                     });
                 });
             });
 
-        if dims_changed {
-            let mut updated = false;
-            if let Some(w) = parse_dim(&self.quick_b1_ancho) {
-                if (w - self.b1_params.width_mm).abs() > 1e-6 {
-                    self.b1_params.width_mm = w;
-                    updated = true;
-                }
-            }
-            if let Some(l) = parse_dim(&self.quick_b1_largo) {
-                if (l - self.b1_params.length_mm).abs() > 1e-6 {
-                    self.b1_params.length_mm = l;
-                    updated = true;
-                }
-            }
-            if let Some(h) = parse_dim(&self.quick_b1_alto) {
-                if (h - self.b1_params.height_mm).abs() > 1e-6 {
-                    self.b1_params.height_mm = h;
-                    updated = true;
-                }
-            }
-            if updated {
-                let doc = templates::generate_b1_box(&self.b1_params);
-                let lbl = format!(
-                    "Caja B1 {:.0}×{:.0}×{:.0} mm",
-                    self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
-                );
-                self.load_template_doc(doc, &lbl);
-            }
-        }
-
         if do_cancel {
-            if let Some(prev) = self.quick_b1_prev_doc.take() {
-                self.doc = prev;
-                self.selected.clear();
-                self.pending_fit = true;
-                self.cam_3d.auto_fitted = false;
-                self.status = "Creación rápida de Caja B1 cancelada.".into();
-            }
             self.quick_b1_active = false;
+            self.status = "Creación rápida de Caja B1 cancelada.".into();
         } else if do_confirm {
-            if let Some(w) = parse_dim(&self.quick_b1_ancho) {
+            if let Some((w, l, h)) = parsed {
                 self.b1_params.width_mm = w;
-            }
-            if let Some(l) = parse_dim(&self.quick_b1_largo) {
                 self.b1_params.length_mm = l;
-            }
-            if let Some(h) = parse_dim(&self.quick_b1_alto) {
                 self.b1_params.height_mm = h;
+                let doc = templates::generate_b1_sin_retranqueos(w, l, h);
+                let lbl = format!("Caja B1 sin retranqueos {w:.0}×{l:.0}×{h:.0} mm");
+                self.load_template_doc(doc, &lbl);
+                self.quick_b1_active = false;
             }
-            let doc = templates::generate_b1_box(&self.b1_params);
-            let lbl = format!(
-                "Caja B1 {:.0}×{:.0}×{:.0} mm",
-                self.b1_params.width_mm, self.b1_params.length_mm, self.b1_params.height_mm
-            );
-            self.load_template_doc(doc, &lbl);
-            self.quick_b1_prev_doc = None;
-            self.quick_b1_active = false;
         }
     }
 
@@ -10917,47 +10857,55 @@ impl eframe::App for CadApp {
                     } else if self.parts.picking_face {
                         self.parts.picking_face = false;
                         self.status = "Selección de área para piezas cancelada.".into();
-                    } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
-                        if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                            d.offset = orig_offset;
-                        }
-                        self.status = "Movimiento paralelo de cota cancelado.".into();
-                    } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
-                        if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                            d.text_scale = orig_text_scale;
-                        }
-                        self.status = "Escalado de fuente de cota cancelado.".into();
-                    } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
-                        // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
-                        self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
-                    } else if let Some(Draft::DimCirclePlace { center, radius, is_diameter }) = self.draft.take() {
-                        self.commit_circle_dimension(center, radius, is_diameter, self.last_world_mouse);
-                    } else if let Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) = self.draft.take() {
-                        self.commit_angle_dimension(vertex, dir1, dir2, self.last_world_mouse);
-                    } else if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.take() {
-                        if nodes.len() >= 2 {
-                            self.commit_pen_bezier(&nodes, closed);
-                            if self.tool == Tool::Pen {
-                                self.last_tool = Some(Tool::Pen);
-                                self.tool = Tool::Select;
-                                self.typed_buf.clear();
-                                self.star_wheel_accum = 0.0;
-                                self.status.push_str(" · Pluma soltada.");
-                            }
-                        } else {
-                            if self.tool == Tool::Pen {
-                                self.last_tool = Some(Tool::Pen);
-                                self.tool = Tool::Select;
-                                self.typed_buf.clear();
-                                self.star_wheel_accum = 0.0;
-                            }
-                            self.status = "Pluma soltada.".into();
-                        }
                     } else if self.draft.is_some() {
-                        self.draft = None;
-                        self.typed_buf.clear();
-        self.star_wheel_accum = 0.0;
-                        self.status = format!("Trazo soltado. Clic derecho otra vez para soltar {}.", self.tool.label());
+                        match self.draft.take() {
+                            Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) => {
+                                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                                    d.offset = orig_offset;
+                                }
+                                self.status = "Movimiento paralelo de cota cancelado.".into();
+                            }
+                            Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) => {
+                                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                                    d.text_scale = orig_text_scale;
+                                }
+                                self.status = "Escalado de fuente de cota cancelado.".into();
+                            }
+                            Some(Draft::DimPlace { dims, .. }) => {
+                                self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
+                            }
+                            Some(Draft::DimCirclePlace { center, radius, is_diameter }) => {
+                                self.commit_circle_dimension(center, radius, is_diameter, self.last_world_mouse);
+                            }
+                            Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) => {
+                                self.commit_angle_dimension(vertex, dir1, dir2, self.last_world_mouse);
+                            }
+                            Some(Draft::PenBezier { nodes, closed, .. }) => {
+                                if nodes.len() >= 2 {
+                                    self.commit_pen_bezier(&nodes, closed);
+                                    if self.tool == Tool::Pen {
+                                        self.last_tool = Some(Tool::Pen);
+                                        self.tool = Tool::Select;
+                                        self.typed_buf.clear();
+                                        self.star_wheel_accum = 0.0;
+                                        self.status.push_str(" · Pluma soltada.");
+                                    }
+                                } else {
+                                    if self.tool == Tool::Pen {
+                                        self.last_tool = Some(Tool::Pen);
+                                        self.tool = Tool::Select;
+                                        self.typed_buf.clear();
+                                        self.star_wheel_accum = 0.0;
+                                    }
+                                    self.status = "Pluma soltada.".into();
+                                }
+                            }
+                            _ => {
+                                self.typed_buf.clear();
+                                self.star_wheel_accum = 0.0;
+                                self.status = format!("Trazo soltado. Clic derecho otra vez para soltar {}.", self.tool.label());
+                            }
+                        }
                     } else if self.tool != Tool::Select {
                         let prev = self.tool;
                         self.last_tool = Some(prev);

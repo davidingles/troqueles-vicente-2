@@ -256,6 +256,59 @@ pub fn generate_b1_box(p: &B1Params) -> Document {
     doc
 }
 
+/// Generates a clean B1 American box without flap setbacks ("caja b1 americana sin retranqueos"),
+/// matching the exact panel layout: Glue tab + [Width, Length, Width, Length] + flush half-width flaps.
+pub fn generate_b1_sin_retranqueos(width_mm: f64, length_mm: f64, height_mm: f64) -> Document {
+    let mut doc = Document::new();
+    let w = width_mm.max(10.0);
+    let l = length_mm.max(10.0);
+    let h = height_mm.max(10.0);
+    let glue = (w * 0.16).clamp(12.0, 35.0);
+    let chamfer = (glue * 0.28).min(h * 0.18).max(3.0);
+    let flap_h = (w * 0.5).max(10.0);
+    let half_gap = 1.5_f64;
+
+    // Panels left-to-right: [W, L, W, L] (matching "caja b1 americana sin retranqueos")
+    let xs = [0.0, w, w + l, 2.0 * w + l, 2.0 * w + 2.0 * l];
+
+    // 1. Glue tab on the left of Panel 0
+    doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, h), StrokeKind::Fold, None, None);
+    doc.add_segment(Vec2::new(0.0, h), Vec2::new(-glue, h - chamfer), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-glue, h - chamfer), Vec2::new(-glue, chamfer), StrokeKind::Cut, None, None);
+    doc.add_segment(Vec2::new(-glue, chamfer), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+
+    // 2. Vertical panel fold dividers and rightmost outer cut
+    for i in 1..4 {
+        doc.add_segment(Vec2::new(xs[i], 0.0), Vec2::new(xs[i], h), StrokeKind::Fold, None, None);
+    }
+    doc.add_segment(Vec2::new(xs[4], 0.0), Vec2::new(xs[4], h), StrokeKind::Cut, None, None);
+
+    // 3. Top & bottom flush flaps (sin retranqueos) with clean vertical slot gaps
+    for i in 0..4 {
+        let x0 = xs[i];
+        let x1 = xs[i + 1];
+        let left_inset = if i == 0 { 0.0 } else { half_gap };
+        let right_inset = if i == 3 { 0.0 } else { half_gap };
+        let fx0 = x0 + left_inset;
+        let fx1 = x1 - right_inset;
+
+        // Top fold + cut
+        doc.add_segment(Vec2::new(x0, h), Vec2::new(x1, h), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(fx0, h), Vec2::new(fx0, h + flap_h), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(fx0, h + flap_h), Vec2::new(fx1, h + flap_h), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(fx1, h + flap_h), Vec2::new(fx1, h), StrokeKind::Cut, None, None);
+
+        // Bottom fold + cut
+        doc.add_segment(Vec2::new(x0, 0.0), Vec2::new(x1, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(fx0, 0.0), Vec2::new(fx0, -flap_h), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(fx0, -flap_h), Vec2::new(fx1, -flap_h), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(fx1, -flap_h), Vec2::new(fx1, 0.0), StrokeKind::Cut, None, None);
+    }
+
+    center_document(&mut doc);
+    doc
+}
+
 /// Generates a self-locking 4-wall tray (Bandeja Automontable FEFCO 0401/0421).
 pub fn generate_tray(p: &TrayParams) -> Document {
     let mut doc = Document::new();
