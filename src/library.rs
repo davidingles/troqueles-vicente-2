@@ -326,6 +326,7 @@ fn locate_legacy_assets_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("assets"));
+            candidates.push(dir.join("..").join("..").join("assets"));
             candidates.push(dir.join("..").join("OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD").join("assets"));
             candidates.push(dir.join("..").join("..").join("..").join("OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD").join("assets"));
         }
@@ -335,6 +336,9 @@ fn locate_legacy_assets_dir() -> Option<PathBuf> {
         candidates.push(cwd.join("..").join("OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD").join("assets"));
         candidates.push(cwd.join("OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD").join("assets"));
     }
+    candidates.push(PathBuf::from(
+        r"D:\MIS PROYECTOS\TROQUELES VICENTE\OBTENIENDO EL MOTOR GRAFICO DE ARTIOS CAD\assets",
+    ));
     candidates.push(PathBuf::from(
         r"C:\Users\DISEÑO2\Desktop\TROQUELES VICENTE\OBTENIENDO-EL-MOTOR-GRAFICO-DE-ARTIOS-CAD\assets",
     ));
