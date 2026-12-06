@@ -8,7 +8,7 @@ use crate::fold_3d::{self, BoardMaterial, FoldedMesh3D};
 use crate::geometry;
 use crate::icons;
 use crate::io_cad;
-use crate::library::{self, BoardCode, LibraryState, LIBRARY_CATEGORIES};
+use crate::library::{self, BoardCode, LibraryState, LIBRARY_CATEGORIES, LIBRARY_SAVE_TARGETS};
 use crate::model::{
     BezierPath, Camera2D, Dimension, DimensionKind, Document, Guide, GuideOrientation, Segment,
     StrokeKind, TextItem, Vec2,
@@ -588,6 +588,9 @@ pub struct CadApp {
     pub mediatriz_mode: MediatrizMode,
     pub parts: PartsState,
     pub library: LibraryState,
+    pub lib_add_open: bool,
+    pub lib_add_name: String,
+    pub lib_add_category: String,
     pub clipboard: Option<CadClipboard>,
     pub last_paste: Option<LastPasteState>,
     pub pending_os_clipboard_sync: bool,
@@ -740,6 +743,9 @@ impl Default for CadApp {
             mediatriz_mode: MediatrizMode::Guide,
             parts: PartsState::default(),
             library: LibraryState::default(),
+            lib_add_open: false,
+            lib_add_name: String::new(),
+            lib_add_category: "proyectos".to_string(),
             clipboard: None,
             last_paste: None,
             pending_os_clipboard_sync: false,
@@ -9185,52 +9191,7 @@ impl eframe::App for CadApp {
                                 );
                             }
 
-                            // 7. Piezas (popup)
-                            {
-                                let popup_id = ui.make_persistent_id("special_piezas_popup");
-                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                                let resp = special_pill(
-                                    ui,
-                                    "Piezas",
-                                    is_open,
-                                    "Guardar selección como pieza reutilizable o insertar piezas guardadas",
-                                );
-                                if resp.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                }
-                                egui::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(195.0);
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.piece_name_input)
-                                                .desired_width(180.0)
-                                                .hint_text("Nombre de pieza..."),
-                                        );
-                                        if ui.add_sized([184.0, 24.0], egui::Button::new("Guardar selección")).clicked() {
-                                            self.action_save_selected_piece();
-                                        }
-                                        if !self.saved_pieces.is_empty() {
-                                            ui.separator();
-                                            let mut insert_req: Option<(String, PathBuf)> = None;
-                                            for (pname, ppath) in &self.saved_pieces {
-                                                if ui.add_sized([184.0, 22.0], egui::Button::new(format!("+ {pname}"))).clicked() {
-                                                    insert_req = Some((pname.clone(), ppath.clone()));
-                                                }
-                                            }
-                                            if let Some((pname, ppath)) = insert_req {
-                                                ui.memory_mut(|m| m.close_popup());
-                                                self.action_insert_piece(&pname, &ppath);
-                                            }
-                                        }
-                                    },
-                                );
-                            }
-
-                            // 8. Imagen overlay controls (only shown when an artwork image is loaded)
+                            // 7. Imagen overlay controls (only shown when an artwork image is loaded)
                             if self.artwork.is_some() {
                                 let popup_id = ui.make_persistent_id("special_artwork_popup");
                                 let is_open = ui.memory(|m| m.is_popup_open(popup_id));
@@ -9422,12 +9383,19 @@ impl eframe::App for CadApp {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    // Right: 5 large Database Category Buttons, vertically centered with tool buttons
+                    // Right: 5 large Library Category Cards — switch the right-side Biblioteca directly (NO modal!)
                     ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
                     for cat in CatalogCategory::ALL {
+                        let lib_slug = match cat {
+                            CatalogCategory::Estuches => "folding-box-dielines",
+                            CatalogCategory::Bandejas => "tray-box-dielines",
+                            CatalogCategory::Cajas => "fefco-box-templates",
+                            CatalogCategory::PackMaster => "display-box-dielines",
+                            CatalogCategory::Otros => "ALL",
+                        };
                         let rgb = cat.accent_rgb();
                         let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let is_open = self.show_catalog_modal && self.catalog_category == cat;
+                        let is_open = self.library.active_category == lib_slug;
                         let (rect, resp) = ui.allocate_exact_size(
                             EguiVec2::new(98.0, 60.0),
                             egui::Sense::click(),
@@ -9475,12 +9443,13 @@ impl eframe::App for CadApp {
                         );
 
                         if resp
-                            .on_hover_text(format!("Abrir base de datos: {}", cat.label()))
+                            .on_hover_text(format!("Mostrar {} en la Biblioteca (panel derecho)", cat.label()))
                             .clicked()
                         {
-                            self.catalog_category = cat;
-                            self.catalog_entries = templates::list_database_entries(cat);
-                            self.show_catalog_modal = true;
+                            self.library.active_category = lib_slug.to_string();
+                            self.library.visible_limit = 36;
+                            self.show_catalog_modal = false;
+                            self.status = format!("Biblioteca filtrada: {}.", cat.label());
                         }
                     }
                     });
@@ -12350,46 +12319,217 @@ impl CadApp {
 
         ui.add_space(6.0);
 
-        // 2. Search bar
-        let search_resp = ui.add_sized(
-            [ui.available_width(), 28.0],
-            egui::TextEdit::singleline(&mut self.library.search)
-                .hint_text("🔍 Buscar por nombre o número"),
-        );
-        if search_resp.changed() {
-            self.library.visible_limit = 36;
+        // 2. Search bar + prominent "+ AÑADIR" button
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let add_w = 82.0_f32;
+            let search_w = (ui.available_width() - add_w - 6.0).max(80.0);
+            let search_resp = ui.add_sized(
+                [search_w, 28.0],
+                egui::TextEdit::singleline(&mut self.library.search)
+                    .hint_text("🔍 Buscar nombre o nº"),
+            );
+            if search_resp.changed() {
+                self.library.visible_limit = 36;
+            }
+            let add_fill = if self.lib_add_open {
+                Color32::from_rgb(0x15, 0x80, 0x3d)
+            } else {
+                Color32::from_rgb(0x16, 0xa3, 0x4a)
+            };
+            let add_btn = egui::Button::new(
+                RichText::new("+ AÑADIR").size(11.5).strong().color(Color32::WHITE),
+            )
+            .fill(add_fill)
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(0x86, 0xef, 0xac)))
+            .corner_radius(6.0)
+            .min_size(EguiVec2::new(add_w, 28.0));
+            if ui
+                .add(add_btn)
+                .on_hover_text("Añadir el diseño actual a una de las bibliotecas")
+                .clicked()
+            {
+                self.lib_add_open = !self.lib_add_open;
+                if self.lib_add_open {
+                    // Preselect current category if writable, else default to "proyectos"
+                    if LIBRARY_SAVE_TARGETS
+                        .iter()
+                        .any(|(slug, _)| *slug == self.library.active_category)
+                    {
+                        self.lib_add_category = self.library.active_category.clone();
+                    } else {
+                        self.lib_add_category = "proyectos".to_string();
+                    }
+                }
+            }
+        });
+
+        // Inline "+ AÑADIR" form card (no modal!)
+        if self.lib_add_open {
+            ui.add_space(5.0);
+            egui::Frame::NONE
+                .fill(if light {
+                    Color32::from_rgb(0xf0, 0xfd, 0xf4)
+                } else {
+                    Color32::from_rgb(0x0f, 0x24, 0x1d)
+                })
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)))
+                .corner_radius(7.0)
+                .inner_margin(egui::Margin::symmetric(8, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Añadir diseño actual a biblioteca")
+                            .size(11.5)
+                            .strong()
+                            .color(if light {
+                                Color32::from_rgb(0x15, 0x80, 0x3d)
+                            } else {
+                                Color32::from_rgb(0x86, 0xef, 0xac)
+                            }),
+                    );
+                    ui.add_space(4.0);
+                    ui.add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::TextEdit::singleline(&mut self.lib_add_name)
+                            .hint_text("Nombre del diseño (ej: Caja cliente X)..."),
+                    );
+                    ui.add_space(4.0);
+                    let sel_label = LIBRARY_SAVE_TARGETS
+                        .iter()
+                        .find(|(s, _)| *s == self.lib_add_category)
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Proyectos");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Destino:").size(11.0).color(muted_col));
+                        egui::ComboBox::from_id_salt("lib_add_target_combo")
+                            .width((ui.available_width() - 4.0).max(110.0))
+                            .selected_text(sel_label)
+                            .show_ui(ui, |ui| {
+                                for &(slug, lbl) in &LIBRARY_SAVE_TARGETS {
+                                    ui.selectable_value(&mut self.lib_add_category, slug.to_string(), lbl);
+                                }
+                            });
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("Guardar").size(11.5).strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x16, 0xa3, 0x4a))
+                        .corner_radius(5.0);
+                        if ui.add_sized([115.0, 24.0], save_btn).clicked() {
+                            let name = self.lib_add_name.clone();
+                            let cat = self.lib_add_category.clone();
+                            let board = self.library.active_board;
+                            match self.library.add_current_document(&self.doc, &name, &cat, board) {
+                                Ok(_) => {
+                                    self.lib_add_name.clear();
+                                    self.lib_add_open = false;
+                                    self.status = format!("Diseño «{}» añadido a la biblioteca ({sel_label}).", name.trim());
+                                }
+                                Err(e) => {
+                                    self.status = e;
+                                }
+                            }
+                        }
+                        if ui.add_sized([74.0, 24.0], egui::Button::new("Cancelar")).clicked() {
+                            self.lib_add_open = false;
+                        }
+                    });
+                });
         }
 
         ui.add_space(6.0);
 
-        // 3. Horizontal scrollable category chips
-        egui::ScrollArea::horizontal()
-            .id_salt("lib_cat_chips_scroll")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for &(slug, label) in &LIBRARY_CATEGORIES {
-                        let selected = self.library.active_category == slug;
-                        let fill = if selected { chip_active_bg } else { chip_bg };
-                        let fg = if selected { active_cyan } else { muted_col };
-                        let stroke = if selected {
-                            Stroke::new(1.0_f32, active_cyan)
-                        } else {
-                            Stroke::new(1.0_f32, card_border)
-                        };
-                        let btn = ui.add(
-                            egui::Button::new(RichText::new(label).size(10.5).color(fg))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(12.0),
-                        );
-                        if btn.clicked() {
-                            self.library.active_category = slug.to_string();
-                            self.library.visible_limit = 36;
+        // 3. Visible 2-column Category CARDS grid (NO horizontal scrollbar!)
+        {
+            let cols = 2usize;
+            let gap = 5.0_f32;
+            let avail_w = ui.available_width();
+            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(90.0);
+            let card_h = 26.0_f32;
+
+            let cat_accent = |slug: &str| -> Color32 {
+                match slug {
+                    "FAVORITES" => Color32::from_rgb(0xf4, 0x3f, 0x5e),
+                    "proyectos" => Color32::from_rgb(0x22, 0xc5, 0x5e),
+                    "user-models" => Color32::from_rgb(0xfb, 0xbf, 0x24),
+                    "folding-box-dielines" => Color32::from_rgb(0xc0, 0x84, 0xfc),
+                    "tray-box-dielines" | "automount-trays" => Color32::from_rgb(0x34, 0xd3, 0x99),
+                    "fefco-box-templates" => Color32::from_rgb(0x38, 0xbd, 0xf8),
+                    "display-box-dielines" => Color32::from_rgb(0xfb, 0x92, 0x3c),
+                    "tuck-end-box-dielines" => Color32::from_rgb(0x81, 0x8c, 0xf8),
+                    "mailer-box-dielines" => Color32::from_rgb(0xf4, 0x72, 0xb6),
+                    _ => active_cyan,
+                }
+            };
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for row in LIBRARY_CATEGORIES.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &(slug, label) in row {
+                            let selected = self.library.active_category == slug;
+                            let accent = cat_accent(slug);
+                            let count = self.library.count_for_category(slug);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                EguiVec2::new(card_w, card_h),
+                                egui::Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            let fill = if selected {
+                                if light {
+                                    chip_active_bg
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+                                }
+                            } else if hovered {
+                                card_hover_bg
+                            } else {
+                                chip_bg
+                            };
+                            let border = if selected {
+                                Stroke::new(1.5_f32, accent)
+                            } else if hovered {
+                                Stroke::new(1.0_f32, accent)
+                            } else {
+                                Stroke::new(1.0_f32, card_border)
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(rect, 6.0, fill);
+                            p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+                            // Left color indicator bar
+                            let bar = Rect::from_min_max(
+                                Pos2::new(rect.min.x + 3.0, rect.min.y + 5.0),
+                                Pos2::new(rect.min.x + 6.0, rect.max.y - 5.0),
+                            );
+                            p.rect_filled(bar, 1.5, accent);
+                            // Label
+                            p.text(
+                                Pos2::new(rect.min.x + 11.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(11.0),
+                                if selected { title_col } else if hovered { title_col } else { muted_col },
+                            );
+                            // Subtle count badge on right
+                            p.text(
+                                Pos2::new(rect.max.x - 6.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                format!("{count}"),
+                                FontId::proportional(9.8),
+                                if selected { accent } else { muted_col },
+                            );
+                            if resp.clicked() {
+                                self.library.active_category = slug.to_string();
+                                self.library.visible_limit = 36;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
+        }
 
         ui.add_space(6.0);
 

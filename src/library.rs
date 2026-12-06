@@ -57,17 +57,31 @@ impl BoardCode {
     }
 }
 
-pub const LIBRARY_CATEGORIES: [(&str, &str); 10] = [
-    ("FAVORITES", "Preferidos"),
+pub const LIBRARY_CATEGORIES: [(&str, &str); 11] = [
     ("ALL", "Todos"),
+    ("FAVORITES", "Preferidos"),
+    ("proyectos", "Proyectos"),
     ("user-models", "Mis modelos"),
-    ("fefco-box-templates", "Cajas FEFCO"),
-    ("folding-box-dielines", "Estuches plegables"),
+    ("folding-box-dielines", "Estuches"),
     ("tray-box-dielines", "Bandejas"),
-    ("automount-trays", "Band. Automont."),
-    ("display-box-dielines", "Expositores"),
-    ("tuck-end-box-dielines", "Cajas con lengüeta"),
-    ("mailer-box-dielines", "Cajas de envío"),
+    ("fefco-box-templates", "Cajas FEFCO"),
+    ("automount-trays", "Automontables"),
+    ("display-box-dielines", "Pack Master"),
+    ("tuck-end-box-dielines", "Con lengüeta"),
+    ("mailer-box-dielines", "Cajas envío"),
+];
+
+/// Writable target libraries for the "+ AÑADIR" button.
+pub const LIBRARY_SAVE_TARGETS: [(&str, &str); 9] = [
+    ("proyectos", "Proyectos"),
+    ("user-models", "Mis modelos"),
+    ("folding-box-dielines", "Estuches"),
+    ("tray-box-dielines", "Bandejas"),
+    ("fefco-box-templates", "Cajas FEFCO"),
+    ("automount-trays", "Automontables"),
+    ("display-box-dielines", "Pack Master"),
+    ("tuck-end-box-dielines", "Con lengüeta"),
+    ("mailer-box-dielines", "Cajas envío"),
 ];
 
 #[derive(Debug, Clone)]
@@ -226,6 +240,133 @@ impl LibraryState {
         save_favorites(&self.favorites);
     }
 
+    /// Counts entries matching `cat_slug` on the active board (used for badges on category cards).
+    pub fn count_for_category(&self, cat_slug: &str) -> usize {
+        let board = self.active_board;
+        self.entries
+            .iter()
+            .filter(|m| {
+                if m.board_code != board && !m.is_user_or_bundled {
+                    return false;
+                }
+                match cat_slug {
+                    "FAVORITES" => self.favorites.contains(&m.num),
+                    "ALL" => true,
+                    other => m.categories.iter().any(|c| c == other),
+                }
+            })
+            .count()
+    }
+
+    /// Saves the current CAD document into `assets/user-models/<num>.json` tagged with `category_slug`
+    /// and immediately inserts it at the top of the in-memory library.
+    pub fn add_current_document(
+        &mut self,
+        doc: &Document,
+        name: &str,
+        category_slug: &str,
+        board: BoardCode,
+    ) -> Result<u64, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Escribe un nombre para guardar el diseño en la biblioteca.".into());
+        }
+        if doc.segments.is_empty() && doc.bezier_paths.is_empty() {
+            return Err("El lienzo está vacío; dibuja algo antes de añadirlo a la biblioteca.".into());
+        }
+        let assets = self
+            .assets_dir
+            .clone()
+            .or_else(locate_legacy_assets_dir)
+            .unwrap_or_else(|| PathBuf::from("assets"));
+        let user_dir = assets.join("user-models");
+        fs::create_dir_all(&user_dir)
+            .map_err(|e| format!("No se pudo crear carpeta de modelos: {e}"))?;
+
+        let num = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1_790_000_000_000);
+
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for s in &doc.segments {
+            for pt in [s.p1, s.p2] {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+        }
+        let fw = if min_x.is_finite() { (max_x - min_x).max(1.0) } else { 100.0 };
+        let fh = if min_y.is_finite() { (max_y - min_y).max(1.0) } else { 100.0 };
+
+        let mut cut_segs = Vec::new();
+        let mut fold_segs = Vec::new();
+        for s in &doc.segments {
+            let obj = serde_json::json!({
+                "x1": s.p1.x - min_x,
+                "y1": max_y - s.p1.y,
+                "x2": s.p2.x - min_x,
+                "y2": max_y - s.p2.y,
+            });
+            match s.kind {
+                StrokeKind::Cut => cut_segs.push(obj),
+                StrokeKind::Fold => fold_segs.push(obj),
+            }
+        }
+
+        let mut cats = vec![category_slug.to_string()];
+        if category_slug != "user-models" && category_slug != "proyectos" {
+            cats.push("user-models".to_string());
+        }
+
+        let payload = serde_json::json!({
+            "num": num,
+            "name": trimmed,
+            "boardCode": board.code(),
+            "flatWidth": fw,
+            "flatHeight": fh,
+            "categories": cats,
+            "geometry": {
+                "cutSegments": cut_segs,
+                "foldSegments": fold_segs,
+            },
+            "document": doc.snapshot(),
+        });
+
+        let out_path = user_dir.join(format!("{num}.json"));
+        let json_str = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("Error serializando diseño: {e}"))?;
+        fs::write(&out_path, json_str)
+            .map_err(|e| format!("Error guardando archivo {}: {e}", out_path.display()))?;
+
+        let hay = normalize_search(&format!("{num} {trimmed} {}", board.code()));
+        let entry = LibraryEntry {
+            num,
+            display_name: trimmed.to_string(),
+            name: trimmed.to_string(),
+            fefco_code: String::new(),
+            board_code: board,
+            length: fw,
+            width: fh,
+            height: 0.0,
+            flat_dims: Some((fw, fh)),
+            is_user_or_bundled: true,
+            categories: cats,
+            search_haystack: hay,
+            source: LibrarySource::UserJson(out_path),
+        };
+        self.assets_dir = Some(assets);
+        self.entries.insert(0, entry);
+        self.thumb_cache.remove(&num);
+        self.active_category = category_slug.to_string();
+        self.active_model_num = Some(num);
+        Ok(num)
+    }
+
     /// Returns indices into `self.entries` matching current board, category, and search query.
     pub fn filtered_indices(&self) -> Vec<usize> {
         let q = normalize_search(&self.search);
@@ -236,7 +377,7 @@ impl LibraryState {
             .iter()
             .enumerate()
             .filter(|(_, m)| {
-                if m.board_code != board {
+                if m.board_code != board && !m.is_user_or_bundled {
                     return false;
                 }
                 let cat_ok = match cat {
@@ -436,6 +577,23 @@ fn parse_user_model_meta(path: &Path) -> Option<LibraryEntry> {
     let length = v.get("length").and_then(|x| x.as_f64()).unwrap_or(200.0);
     let width = v.get("width").and_then(|x| x.as_f64()).unwrap_or(150.0);
     let height = v.get("height").and_then(|x| x.as_f64()).unwrap_or(80.0);
+    let flat_dims = match (
+        v.get("flatWidth").and_then(|x| x.as_f64()),
+        v.get("flatHeight").and_then(|x| x.as_f64()),
+    ) {
+        (Some(fw), Some(fh)) if fw > 0.1 && fh > 0.1 => Some((fw, fh)),
+        _ => None,
+    };
+    let categories: Vec<String> = v
+        .get("categories")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["user-models".into()]);
     let hay = normalize_search(&format!("{} {} {}", num, name, board_code.code()));
     Some(LibraryEntry {
         num,
@@ -446,9 +604,9 @@ fn parse_user_model_meta(path: &Path) -> Option<LibraryEntry> {
         length,
         width,
         height,
-        flat_dims: None,
+        flat_dims,
         is_user_or_bundled: true,
-        categories: vec!["user-models".into()],
+        categories,
         search_haystack: hay,
         source: LibrarySource::UserJson(path.to_path_buf()),
     })
@@ -457,6 +615,20 @@ fn parse_user_model_meta(path: &Path) -> Option<LibraryEntry> {
 fn load_user_model_doc(path: &Path) -> Result<Document, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Error leyendo modelo: {e}"))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("JSON inválido: {e}"))?;
+    if let Some(snap_val) = v.get("document") {
+        if let Ok(snap) = serde_json::from_value::<crate::model::DocumentSnapshot>(snap_val.clone()) {
+            let mut doc = Document::new();
+            doc.segments = snap.segments;
+            doc.guides = snap.guides;
+            doc.bezier_paths = snap.bezier_paths;
+            doc.dimensions = snap.dimensions;
+            doc.fills = snap.fills;
+            doc.texts = snap.texts;
+            doc.next_id = snap.next_id;
+            doc.mark_changed();
+            return Ok(doc);
+        }
+    }
     let g = v.get("geometry").ok_or("El modelo no contiene geometría.")?;
     let mut doc = Document::new();
 
