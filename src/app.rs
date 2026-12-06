@@ -459,14 +459,20 @@ impl LiveCornerMode {
     }
 }
 
-/// Computes `(f1, f2)` leg multipliers along `(u1, u2)` such that for any angle `angle_deg`
-/// the chamfer chord length `|f1*v*u1 - f2*v*u2|` equals the symmetric chamfer length at `45°`.
-fn chamfer_leg_factors(half_angle: f64, angle_deg: f64) -> (f64, f64) {
+/// Computes `(f1, f2)` leg multipliers along `(c.u1, c.u2)` canonically oriented so the more-horizontal leg
+/// always receives the primary angle factor and the more-vertical leg receives the complementary factor.
+/// This makes left & right corners of any flap 100% mirror-symmetric.
+fn chamfer_leg_factors_oriented(c: &LiveCornerCandidate, angle_deg: f64) -> (f64, f64) {
     let k = angle_deg.clamp(15.0, 75.0).to_radians().tan();
-    let cos_phi = (2.0 * half_angle).cos();
+    let cos_phi = (2.0 * c.half_angle).cos();
     let denom = (1.0 + k * k - 2.0 * k * cos_phi).max(1e-9).sqrt();
-    let f1 = (2.0 * half_angle.sin()) / denom;
-    (f1, k * f1)
+    let f_horiz = (2.0 * c.half_angle.sin()) / denom;
+    let f_vert = k * f_horiz;
+    if c.u1.x.abs() >= c.u2.x.abs() {
+        (f_horiz, f_vert)
+    } else {
+        (f_vert, f_horiz)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -475,6 +481,7 @@ pub struct LiveCornerDrag {
     pub corners: Vec<LiveCornerCandidate>,
     pub start_screen: Pos2,
     pub is_dragging: bool,
+    pub awaiting_confirm: bool,
     pub radius_mm: f64,
     pub locked_length_mm: Option<f64>,
     pub was_already_selected: bool,
@@ -1306,7 +1313,7 @@ impl CadApp {
                     (k, k)
                 }
                 LiveCornerMode::Chamfer => (1.0, 1.0),
-                LiveCornerMode::ChamferAngle => chamfer_leg_factors(c.half_angle, angle_deg),
+                LiveCornerMode::ChamferAngle => chamfer_leg_factors_oriented(c, angle_deg),
             };
             *seg_factors.entry(c.seg1_id).or_insert(0.0) += k1;
             *seg_factors.entry(c.seg2_id).or_insert(0.0) += k2;
@@ -1359,7 +1366,7 @@ impl CadApp {
                     geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, clamped_val, false)
                 }
                 LiveCornerMode::ChamferAngle => {
-                    let (f1, f2) = chamfer_leg_factors(c.half_angle, angle_deg);
+                    let (f1, f2) = chamfer_leg_factors_oriented(c, angle_deg);
                     geometry::corner_chamfer_asymmetric(
                         &mut self.doc,
                         c.seg1_id,
@@ -1509,7 +1516,7 @@ impl CadApp {
                 }
                 LiveCornerMode::Chamfer => (r, r),
                 LiveCornerMode::ChamferAngle => {
-                    let (f1, f2) = chamfer_leg_factors(c.half_angle, angle_deg);
+                    let (f1, f2) = chamfer_leg_factors_oriented(c, angle_deg);
                     (r * f1, r * f2)
                 }
             };
@@ -1555,7 +1562,7 @@ impl CadApp {
             LiveCornerMode::Fillet => anchor.vertex.add(anchor.bisector.scale(r_disp / anchor.half_angle.sin())),
             LiveCornerMode::Chamfer => anchor.vertex.add(anchor.bisector.scale(r_disp)),
             LiveCornerMode::ChamferAngle => {
-                let (f1, f2) = chamfer_leg_factors(anchor.half_angle, angle_deg);
+                let (f1, f2) = chamfer_leg_factors_oriented(anchor, angle_deg);
                 let t1 = anchor.vertex.add(anchor.u1.scale(r_disp * f1));
                 let t2 = anchor.vertex.add(anchor.u2.scale(r_disp * f2));
                 t1.add(t2).scale(0.5)
@@ -1579,11 +1586,16 @@ impl CadApp {
         } else {
             String::new()
         };
+        let confirm_tag = if self.live_corner_drag.as_ref().is_some_and(|d| d.awaiting_confirm) {
+            " · Clic izq.: confirmar · Rueda: modo · Teclear: medida"
+        } else {
+            ""
+        };
         let badge = match mode {
-            LiveCornerMode::Fillet => format!("R {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
-            LiveCornerMode::Chamfer => format!("Chaflán {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
+            LiveCornerMode::Fillet => format!("R {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}{confirm_tag}"),
+            LiveCornerMode::Chamfer => format!("Chaflán {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}{confirm_tag}"),
             LiveCornerMode::ChamferAngle => {
-                format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}")
+                format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}{confirm_tag}")
             }
         };
         p.text(
@@ -2723,6 +2735,7 @@ impl CadApp {
                             if let Ok(val) = self.live_corner_input.parse::<f64>() {
                                 if let Some(drag) = &mut self.live_corner_drag {
                                     drag.radius_mm = val.max(0.0);
+                                    drag.locked_length_mm = Some(val.max(0.0));
                                     drag.is_dragging = true;
                                 }
                                 let mode_lbl = self.live_corner_mode.label();
@@ -2849,19 +2862,29 @@ impl CadApp {
         // Enter confirms typed numeric tools (Array, Line, Parallel, Pen)
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
             if self.tool != Tool::Dimension
-                && !self.live_corner_input.is_empty()
                 && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty())
             {
-                if let Ok(val) = self.live_corner_input.replace(',', ".").parse::<f64>() {
-                    if val >= 0.1 {
-                        let corners = if let Some(drag) = self.live_corner_drag.take() {
-                            drag.corners
-                        } else {
-                            self.selected_live_corners.clone()
-                        };
+                if !self.live_corner_input.is_empty() {
+                    if let Ok(val) = self.live_corner_input.replace(',', ".").parse::<f64>() {
+                        if val >= 0.1 {
+                            let corners = if let Some(drag) = self.live_corner_drag.take() {
+                                drag.corners
+                            } else {
+                                self.selected_live_corners.clone()
+                            };
+                            let mode = self.live_corner_mode;
+                            let angle_deg = self.live_corner_angle_deg;
+                            self.apply_live_corners(&corners, val, mode, angle_deg);
+                            self.selected_live_corners.clear();
+                            self.live_corner_input.clear();
+                            return;
+                        }
+                    }
+                } else if self.live_corner_drag.as_ref().is_some_and(|d| d.awaiting_confirm && d.radius_mm >= 0.1) {
+                    if let Some(fin) = self.live_corner_drag.take() {
                         let mode = self.live_corner_mode;
                         let angle_deg = self.live_corner_angle_deg;
-                        self.apply_live_corners(&corners, val, mode, angle_deg);
+                        self.apply_live_corners(&fin.corners, fin.radius_mm, mode, angle_deg);
                         self.selected_live_corners.clear();
                         self.live_corner_input.clear();
                         return;
@@ -2874,30 +2897,19 @@ impl CadApp {
             return;
         }
 
-        // AltGr + M (en Windows AltGr activa Ctrl+Alt; también acepta Alt+M) en Acotar:
-        // 1ª pulsación: mover cota más cercana en paralelo · 2ª pulsación: escalar fuente en vivo.
-        if alt && !shift && self.tool == Tool::Dimension && ctx.input(|i| i.key_pressed(Key::M)) {
+        // AltGr + G (en Windows AltGr activa Ctrl+Alt; también acepta Alt+G):
+        // Mueve en paralelo la cota más cercana al puntero usando la herramienta Mover.
+        if alt && !shift && ctx.input(|i| i.key_pressed(Key::G)) {
             if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
                 self.draft = None;
-                let mut orig_ts = 1.0_f32;
                 if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
                     d.offset = orig_offset;
-                    orig_ts = d.text_scale;
                 }
-                let start_screen = self.last_screen_mouse.unwrap_or(Pos2::ZERO);
-                self.draft = Some(Draft::DimScaleFont {
-                    dim_id,
-                    orig_text_scale: orig_ts,
-                    start_screen,
-                });
-                self.status = "Acotar (AltGr+M ×2): mueve el ratón para escalar el tamaño de fuente de la cota · Clic/Enter: fijar · Esc: cancelar.".into();
-            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft {
-                self.draft = None;
-                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                    d.text_scale = orig_text_scale;
-                }
-                self.status = "Escalado de fuente cancelado.".into();
+                self.status = "Movimiento de cota cancelado.".into();
             } else if !self.doc.dimensions.is_empty() && self.mouse_over_canvas {
+                if self.tool != Tool::Move {
+                    self.set_tool(Tool::Move);
+                }
                 self.draft = None;
                 if let Some(did) = self.nearest_dimension(self.last_world_mouse, f64::INFINITY) {
                     let orig_offset = self
@@ -2912,10 +2924,10 @@ impl CadApp {
                         orig_offset,
                         anchor: self.last_world_mouse,
                     });
-                    self.status = "Acotar (AltGr+M ×1): mueve la cota en paralelo y haz clic para fijar · Pulsa AltGr+M otra vez para escalar fuente · Esc: cancelar.".into();
+                    self.status = "Mover cota (AltGr+G): desplaza el ratón para recolocarla en paralelo · Clic/Enter: fijar · Esc: cancelar.".into();
                 }
             } else {
-                self.status = "AltGr+M: coloca el puntero sobre el lienzo con al menos una cota para moverla o escalarla.".into();
+                self.status = "AltGr+G: coloca el puntero sobre el lienzo con al menos una cota para moverla en paralelo.".into();
             }
             return;
         }
@@ -2955,7 +2967,7 @@ impl CadApp {
                 self.set_tool(Tool::Dimension);
                 self.dim_mode = DimMode::OrthoVectors;
                 self.dim_axis_lock = DimAxisLock::Free;
-                self.status = "Acotar (M): Ortogonal vector-vector · M: cambiar sub-herramienta · AltGr+M (×1/×2): mover cota / escalar fuente.".into();
+                self.status = "Acotar (M): Ortogonal vector-vector · M: cambiar sub-herramienta · AltGr+G: mover cota cercana en paralelo.".into();
             } else {
                 self.draft = None;
                 match (self.dim_mode, self.dim_axis_lock) {
@@ -7640,8 +7652,8 @@ impl CadApp {
         }
     }
 
-    fn rotate_dieline_90(&mut self) {
-        if self.doc.segments.is_empty() {
+    fn transform_dieline(&mut self, rot_cw: i32, flip_h: bool, flip_v: bool) {
+        if self.doc.segments.is_empty() && self.doc.guides.is_empty() {
             return;
         }
         let center = if let Some((min, max)) = self.planar.bbox {
@@ -7649,30 +7661,106 @@ impl CadApp {
         } else {
             Vec2::ZERO
         };
-        let rot = |p: Vec2| -> Vec2 {
-            let d = p - center;
-            // 90 degrees clockwise: (x, y) -> (y, -x)
-            Vec2::new(center.x + d.y, center.y - d.x)
+        let xform = |p: Vec2| -> Vec2 {
+            let mut d = p - center;
+            if rot_cw > 0 {
+                d = Vec2::new(d.y, -d.x);
+            } else if rot_cw < 0 {
+                d = Vec2::new(-d.y, d.x);
+            }
+            if flip_h {
+                d.x = -d.x;
+            }
+            if flip_v {
+                d.y = -d.y;
+            }
+            center + d
+        };
+        let xform_vec = |v: Vec2| -> Vec2 {
+            let mut d = v;
+            if rot_cw > 0 {
+                d = Vec2::new(d.y, -d.x);
+            } else if rot_cw < 0 {
+                d = Vec2::new(-d.y, d.x);
+            }
+            if flip_h {
+                d.x = -d.x;
+            }
+            if flip_v {
+                d.y = -d.y;
+            }
+            d
         };
         self.doc.push_undo();
         for s in &mut self.doc.segments {
-            s.p1 = rot(s.p1);
-            s.p2 = rot(s.p2);
+            s.p1 = xform(s.p1);
+            s.p2 = xform(s.p2);
+        }
+        for g in &mut self.doc.guides {
+            let (orig, dir) = g.line_def();
+            let np = xform(orig);
+            let nd = xform_vec(dir).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+            g.orientation = if nd.y.abs() < 1e-6 {
+                crate::model::GuideOrientation::Horizontal(np.y)
+            } else if nd.x.abs() < 1e-6 {
+                crate::model::GuideOrientation::Vertical(np.x)
+            } else {
+                crate::model::GuideOrientation::Angled {
+                    origin: np,
+                    angle_deg: nd.y.atan2(nd.x).to_degrees(),
+                }
+            };
+        }
+        for bp in &mut self.doc.bezier_paths {
+            for n in &mut bp.nodes {
+                n.anchor = xform(n.anchor);
+                if let Some(h) = n.handle_in {
+                    n.handle_in = Some(xform(h));
+                }
+                if let Some(h) = n.handle_out {
+                    n.handle_out = Some(xform(h));
+                }
+            }
         }
         for d in &mut self.doc.dimensions {
-            d.p1 = rot(d.p1);
-            d.p2 = rot(d.p2);
+            d.p1 = xform(d.p1);
+            d.p2 = xform(d.p2);
+            d.offset = xform_vec(d.offset);
+        }
+        for t in &mut self.doc.texts {
+            t.pos = xform(t.pos);
         }
         for f in &mut self.doc.fills {
             for pt in &mut f.polygon {
-                *pt = rot(*pt);
+                *pt = xform(*pt);
             }
         }
         if let Some(bp) = self.preferred_base_pt {
-            self.preferred_base_pt = Some(rot(bp));
+            self.preferred_base_pt = Some(xform(bp));
+        }
+        if let Some(c) = self.parts.selected_face_centroid {
+            self.parts.selected_face_centroid = Some(xform(c));
+        }
+        for c in &mut self.parts.selected_face_centroids {
+            *c = xform(*c);
         }
         self.doc.mark_changed();
-        self.status = "Troquel girado 90°.".into();
+        self.planar.revision = 0;
+        self.cam_3d.auto_fitted = false;
+        self.status = if rot_cw > 0 {
+            "Troquel girado +90° (horario).".into()
+        } else if rot_cw < 0 {
+            "Troquel girado -90° (antihorario).".into()
+        } else if flip_h {
+            "Troquel volteado horizontalmente.".into()
+        } else {
+            "Troquel volteado verticalmente.".into()
+        };
+    }
+
+    #[allow(dead_code)]
+    fn rotate_dieline_90(&mut self) {
+        self.transform_dieline(1, false, false);
     }
 
     fn action_import_cad(&mut self) {
@@ -9167,17 +9255,7 @@ impl eframe::App for CadApp {
                                 self.status = "Apoyo automático restablecido a la cara principal.".into();
                             }
 
-                            // 4. Girar troquel 90°
-                            if special_pill(
-                                ui,
-                                "Girar 90°",
-                                false,
-                                "Gira el troquel completo 90° en el lienzo",
-                            )
-                            .clicked()
-                            {
-                                self.rotate_dieline_90();
-                            }
+                            // 4. (Girar 90° movido al gizmo 2D en la esquina superior derecha del lienzo)
 
                             // 5. Doblaje 3D (popup)
                             {
@@ -10006,6 +10084,39 @@ impl eframe::App for CadApp {
                                     self.selected.len()
                                 );
                             }
+                            let area_lbl = if self.parts.selected_face_centroids.is_empty() {
+                                "Seleccionar área".to_string()
+                            } else {
+                                format!("Seleccionar área ({})", self.parts.selected_face_centroids.len())
+                            };
+                            if opt_mode_btn(
+                                ui,
+                                &area_lbl,
+                                self.parts.picking_face || !self.parts.selected_face_centroids.is_empty(),
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
+                                self.parts.picking_face = !self.parts.picking_face;
+                                if self.parts.picking_face {
+                                    self.picking_base = false;
+                                    self.show_area_names = true;
+                                    self.status = "Seleccionar área: haz clic en una o varias áreas para aplicar piezas de «Cambiar piezas» · Clic der./Esc: terminar.".into();
+                                } else {
+                                    let n = self.parts.selected_face_centroids.len();
+                                    self.status = if n > 0 {
+                                        format!("{n} área(s) seleccionada(s) listas para «Cambiar piezas».")
+                                    } else {
+                                        "Selección de áreas desactivada.".into()
+                                    };
+                                }
+                            }
+                            if !self.parts.selected_face_centroids.is_empty() {
+                                if opt_action_btn(ui, "Limpiar áreas", Color32::from_rgb(0x64, 0x74, 0x8b)) {
+                                    self.parts.selected_face_centroids.clear();
+                                    self.parts.selected_face_centroid = None;
+                                    self.parts.picking_face = false;
+                                    self.status = "Selección de áreas limpiada.".into();
+                                }
+                            }
                         }
                         Tool::Dimension => {
                             if opt_mode_btn(
@@ -10164,7 +10275,7 @@ impl eframe::App for CadApp {
                             }
                             ui.end_row();
                             ui.label(
-                                RichText::new("Tips Acotar: AltGr+M (×1) mover cota cercana en paralelo · AltGr+M (×2) escalar fuente en vivo · M: cambiar sub-herramienta · Clic/Enter: fijar · Shift+N: mover número")
+                                RichText::new("Tips Acotar: M: cambiar sub-herramienta · AltGr+G (Mover): mover cota cercana en paralelo · Shift+N: mover número")
                                     .size(11.5)
                                     .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
                             );
@@ -10638,6 +10749,11 @@ impl eframe::App for CadApp {
                         Tool::Move => {
                             opt_check_btn(ui, &mut self.move_copy, "Copiar", Color32::from_rgb(0xd9, 0x77, 0x06));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
+                            ui.label(
+                                RichText::new("AltGr+G: mover en paralelo la cota más cercana al puntero")
+                                    .size(11.5)
+                                    .color(if light { Color32::from_rgb(0xb4, 0x53, 0x09) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) }),
+                            );
                         }
                         Tool::Stretch => {
                             let ready_count = match &self.draft {
@@ -10976,6 +11092,7 @@ impl eframe::App for CadApp {
                             corners,
                             start_screen: sp,
                             is_dragging: false,
+                            awaiting_confirm: false,
                             radius_mm: 0.0,
                             locked_length_mm: None,
                             was_already_selected: already_sel,
@@ -10985,98 +11102,151 @@ impl eframe::App for CadApp {
                 }
                 if let Some(drag) = &mut self.live_corner_drag {
                     live_corner_consumed = true;
-                    if ctx.input(|i| i.pointer.primary_down()) {
-                        if drag.was_already_selected {
-                            if let Some(sp) = self.last_screen_mouse {
-                                if !drag.is_dragging && sp.distance(drag.start_screen) >= 4.0 {
-                                    drag.is_dragging = true;
+                    let update_drag_geometry = |drag: &mut LiveCornerDrag,
+                                                doc: &Document,
+                                                last_world_mouse: Vec2,
+                                                mode: LiveCornerMode,
+                                                angle_deg: &mut f64| {
+                        if mode == LiveCornerMode::ChamferAngle {
+                            // Use anchor's canonical horizontal leg so swinging mouse tilts all corners symmetrically
+                            let v_to_m = last_world_mouse.sub(drag.anchor.vertex);
+                            let u_horiz = if drag.anchor.u1.x.abs() >= drag.anchor.u2.x.abs() {
+                                drag.anchor.u1
+                            } else {
+                                drag.anchor.u2
+                            };
+                            let perp = Vec2::new(-drag.anchor.bisector.y, drag.anchor.bisector.x);
+                            let side_sign = if u_horiz.dot(perp) >= 0.0 { 1.0 } else { -1.0 };
+                            let along = v_to_m.dot(drag.anchor.bisector).max(1.0);
+                            let across = v_to_m.dot(perp) * side_sign;
+                            let tilt_deg = across.atan2(along).to_degrees();
+                            *angle_deg = (45.0 - tilt_deg * 1.15).clamp(15.0, 75.0).round();
+                        }
+                        let cur_angle = *angle_deg;
+                        let mut seg_factors: HashMap<u64, f64> = HashMap::new();
+                        for c in &drag.corners {
+                            let (k1, k2) = match mode {
+                                LiveCornerMode::Fillet => {
+                                    let k = 1.0 / c.half_angle.tan().max(1e-6);
+                                    (k, k)
+                                }
+                                LiveCornerMode::Chamfer => (1.0, 1.0),
+                                LiveCornerMode::ChamferAngle => chamfer_leg_factors_oriented(c, cur_angle),
+                            };
+                            *seg_factors.entry(c.seg1_id).or_insert(0.0) += k1;
+                            *seg_factors.entry(c.seg2_id).or_insert(0.0) += k2;
+                        }
+                        let mut max_r = f64::INFINITY;
+                        for (seg_id, total_k) in seg_factors {
+                            if total_k > 1e-9 {
+                                if let Some(idx) = doc.find_segment_index(seg_id) {
+                                    let avail = (doc.segments[idx].length() - 0.05).max(0.0);
+                                    max_r = max_r.min(avail / total_k);
+                                }
+                            }
+                        }
+                        let max_r = if max_r.is_finite() { max_r.max(0.0) } else { 0.0 };
+                        let raw_r = if let Some(locked) = drag.locked_length_mm {
+                            locked.clamp(0.0, max_r)
+                        } else {
+                            let d_bis = last_world_mouse
+                                .sub(drag.anchor.vertex)
+                                .dot(drag.anchor.bisector)
+                                .max(0.0);
+                            match mode {
+                                LiveCornerMode::Fillet => (d_bis * drag.anchor.half_angle.sin()).clamp(0.0, max_r),
+                                LiveCornerMode::Chamfer | LiveCornerMode::ChamferAngle => d_bis.clamp(0.0, max_r),
+                            }
+                        };
+                        drag.radius_mm = if (max_r - raw_r) < 0.25 {
+                            max_r
+                        } else {
+                            ((raw_r * 2.0).round() * 0.5).min(max_r)
+                        };
+                    };
+
+                    if drag.awaiting_confirm {
+                        // Post-drag confirmation stage:
+                        // - Moving mouse in ChamferAngle tilts the angle with the locked length
+                        // - Middle-click cycles Radio / Chaflán / Chaflán ángulo (handled above)
+                        // - Typing digits updates the value in real time
+                        // - Left-click confirms & applies; Right-click / Esc cancels
+                        if self.live_corner_mode == LiveCornerMode::ChamferAngle {
+                            update_drag_geometry(
+                                drag,
+                                &self.doc,
+                                self.last_world_mouse,
+                                self.live_corner_mode,
+                                &mut self.live_corner_angle_deg,
+                            );
+                        }
+                        if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                            if let Some(fin) = self.live_corner_drag.take() {
+                                if fin.radius_mm >= 0.1 {
+                                    let mode = self.live_corner_mode;
+                                    let angle_deg = self.live_corner_angle_deg;
+                                    self.apply_live_corners(&fin.corners, fin.radius_mm, mode, angle_deg);
+                                    self.selected_live_corners.clear();
                                     self.live_corner_input.clear();
                                 }
                             }
+                        } else if response.hovered() && ctx.input(|i| i.pointer.secondary_pressed()) {
+                            self.live_corner_drag = None;
+                            self.live_corner_input.clear();
+                            self.status = "Ajuste de esquina cancelado.".into();
                         }
-                        if drag.is_dragging && self.live_corner_input.is_empty() {
-                            let mode = self.live_corner_mode;
-                            if mode == LiveCornerMode::ChamferAngle {
-                                // Tilt angle according to mouse side relative to corner bisector
-                                let v_to_m = self.last_world_mouse.sub(drag.anchor.vertex);
-                                let perp = Vec2::new(-drag.anchor.bisector.y, drag.anchor.bisector.x);
-                                let side_sign = if drag.anchor.u1.dot(perp) >= 0.0 { 1.0 } else { -1.0 };
-                                let along = v_to_m.dot(drag.anchor.bisector).max(1.0);
-                                let across = v_to_m.dot(perp) * side_sign;
-                                let tilt_deg = across.atan2(along).to_degrees();
-                                self.live_corner_angle_deg = (45.0 - tilt_deg * 1.15).clamp(15.0, 75.0).round();
-                            }
-                            let angle_deg = self.live_corner_angle_deg;
-                            // Compute exact batch max accounting for shared segments between adjacent selected corners
-                            let mut seg_factors: HashMap<u64, f64> = HashMap::new();
-                            for c in &drag.corners {
-                                let (k1, k2) = match mode {
-                                    LiveCornerMode::Fillet => {
-                                        let k = 1.0 / c.half_angle.tan().max(1e-6);
-                                        (k, k)
-                                    }
-                                    LiveCornerMode::Chamfer => (1.0, 1.0),
-                                    LiveCornerMode::ChamferAngle => chamfer_leg_factors(c.half_angle, angle_deg),
-                                };
-                                *seg_factors.entry(c.seg1_id).or_insert(0.0) += k1;
-                                *seg_factors.entry(c.seg2_id).or_insert(0.0) += k2;
-                            }
-                            let mut max_r = f64::INFINITY;
-                            for (seg_id, total_k) in seg_factors {
-                                if total_k > 1e-9 {
-                                    if let Some(idx) = self.doc.find_segment_index(seg_id) {
-                                        let avail = (self.doc.segments[idx].length() - 0.05).max(0.0);
-                                        max_r = max_r.min(avail / total_k);
+                    } else {
+                        if ctx.input(|i| i.pointer.primary_down()) {
+                            if drag.was_already_selected {
+                                if let Some(sp) = self.last_screen_mouse {
+                                    if !drag.is_dragging && sp.distance(drag.start_screen) >= 4.0 {
+                                        drag.is_dragging = true;
+                                        self.live_corner_input.clear();
                                     }
                                 }
                             }
-                            let max_r = if max_r.is_finite() { max_r.max(0.0) } else { 0.0 };
-                            let raw_r = if let Some(locked) = drag.locked_length_mm {
-                                locked.clamp(0.0, max_r)
-                            } else {
-                                let d_bis = self
-                                    .last_world_mouse
-                                    .sub(drag.anchor.vertex)
-                                    .dot(drag.anchor.bisector)
-                                    .max(0.0);
-                                match mode {
-                                    LiveCornerMode::Fillet => (d_bis * drag.anchor.half_angle.sin()).clamp(0.0, max_r),
-                                    LiveCornerMode::Chamfer | LiveCornerMode::ChamferAngle => d_bis.clamp(0.0, max_r),
-                                }
-                            };
-                            drag.radius_mm = if (max_r - raw_r) < 0.25 {
-                                max_r
-                            } else {
-                                ((raw_r * 2.0).round() * 0.5).min(max_r)
-                            };
-                            ctx.set_cursor_icon(CursorIcon::Grabbing);
+                            if drag.is_dragging && self.live_corner_input.is_empty() {
+                                update_drag_geometry(
+                                    drag,
+                                    &self.doc,
+                                    self.last_world_mouse,
+                                    self.live_corner_mode,
+                                    &mut self.live_corner_angle_deg,
+                                );
+                                ctx.set_cursor_icon(CursorIcon::Grabbing);
+                            }
                         }
-                    }
-                    if ctx.input(|i| i.pointer.primary_released()) {
-                        if let Some(fin) = self.live_corner_drag.take() {
-                            if !fin.is_dragging {
-                                // 1st click -> select; 2nd click without drag -> deselect
-                                if fin.was_already_selected {
-                                    self.selected_live_corners
-                                        .retain(|c| c.vertex.dist(fin.anchor.vertex) > 0.2);
-                                } else {
-                                    self.selected_live_corners.push(fin.anchor);
+                        if ctx.input(|i| i.pointer.primary_released()) {
+                            if !drag.is_dragging {
+                                if let Some(fin) = self.live_corner_drag.take() {
+                                    // 1st click -> select; 2nd click without drag -> deselect
+                                    if fin.was_already_selected {
+                                        self.selected_live_corners
+                                            .retain(|c| c.vertex.dist(fin.anchor.vertex) > 0.2);
+                                    } else {
+                                        self.selected_live_corners.push(fin.anchor);
+                                    }
+                                    let n = self.selected_live_corners.len();
+                                    let mode_lbl = self.live_corner_mode.label();
+                                    self.status = if n == 0 {
+                                        "Vértice deseleccionado.".into()
+                                    } else {
+                                        format!(
+                                            "{n} vértice(s) seleccionados ({mode_lbl}) · 2º clic y arrastra para jalar, teclea medida + Enter, o clic rueda para Radio/Chaflán/Ángulo."
+                                        )
+                                    };
                                 }
-                                let n = self.selected_live_corners.len();
+                            } else if drag.radius_mm >= 0.1 {
+                                // Stay in live preview after releasing mouse: allow middle-click / angle / typing, and require left-click (or Enter) to confirm!
+                                drag.awaiting_confirm = true;
+                                drag.locked_length_mm = Some(drag.radius_mm);
                                 let mode_lbl = self.live_corner_mode.label();
-                                self.status = if n == 0 {
-                                    "Vértice deseleccionado.".into()
-                                } else {
-                                    format!(
-                                        "{n} vértice(s) seleccionados ({mode_lbl}) · 2º clic y arrastra para jalar, teclea medida + Enter, o clic rueda para Radio/Chaflán/Ángulo."
-                                    )
-                                };
-                            } else if fin.radius_mm >= 0.1 {
-                                let mode = self.live_corner_mode;
-                                let angle_deg = self.live_corner_angle_deg;
-                                self.apply_live_corners(&fin.corners, fin.radius_mm, mode, angle_deg);
-                                self.selected_live_corners.clear();
-                                self.live_corner_input.clear();
+                                self.status = format!(
+                                    "{mode_lbl} ({:.1} mm) listo · Clic izq. o Enter: confirmar · Rueda: Radio/Chaflán/Ángulo · Teclea medida · Esc/Clic der.: cancelar.",
+                                    drag.radius_mm
+                                );
+                            } else {
+                                self.live_corner_drag = None;
                             }
                         }
                     }
@@ -11902,16 +12072,32 @@ impl eframe::App for CadApp {
                                 if let Some(face) = self.planar.faces.iter().find(|f| f.id == fid) {
                                     let c = face.centroid;
                                     let lbl = face.label.clone();
-                                    self.parts.selected_face_centroid = Some(c);
-                                    self.parts.picking_face = false;
+                                    // Multi-select toggle: click to add/remove areas
+                                    if let Some(pos) = self
+                                        .parts
+                                        .selected_face_centroids
+                                        .iter()
+                                        .position(|existing| existing.dist(c) <= 1.0)
+                                    {
+                                        self.parts.selected_face_centroids.remove(pos);
+                                    } else {
+                                        self.parts.selected_face_centroids.push(c);
+                                    }
+                                    self.parts.selected_face_centroid =
+                                        self.parts.selected_face_centroids.last().copied();
                                     if let Some(draft) = self.parts.draft_op.as_mut() {
-                                        draft.target_face_centroid = Some(c);
+                                        draft.target_face_centroid = self.parts.selected_face_centroid;
+                                        draft.target_face_centroids = self.parts.selected_face_centroids.clone();
                                         self.apply_parts_rebuild();
                                     }
-                                    self.status = format!(
-                                        "Área seleccionada para piezas: «{}». Elige una variación a la izquierda.",
-                                        lbl
-                                    );
+                                    let n = self.parts.selected_face_centroids.len();
+                                    self.status = if n == 0 {
+                                        "Sin áreas seleccionadas. Haz clic en una o varias áreas.".into()
+                                    } else {
+                                        format!(
+                                            "{n} área(s) seleccionada(s) (última: «{lbl}»). Sigue clicando para añadir más o elige una pieza en «Cambiar piezas»."
+                                        )
+                                    };
                                 }
                             } else {
                                 self.status = "Haz clic dentro de una cara cerrada para seleccionarla.".into();
@@ -11957,27 +12143,50 @@ impl eframe::App for CadApp {
                     self.dims_font_size,
                 );
                 {
-                    let hover_faces: Vec<usize> = if let Some(hk) = self.parts.hover_kind {
-                        parts::affected_faces_for_hover(
-                            &self.planar,
-                            hk,
-                            self.parts.selected_face_centroid,
-                        )
+                    let mut hover_faces: Vec<usize> = if let Some(hk) = self.parts.hover_kind {
+                        if !self.parts.selected_face_centroids.is_empty() {
+                            self.parts
+                                .selected_face_centroids
+                                .iter()
+                                .filter_map(|&c| self.planar.face_at_point(c))
+                                .collect()
+                        } else {
+                            parts::affected_faces_for_hover(
+                                &self.planar,
+                                hk,
+                                self.parts.selected_face_centroid,
+                            )
+                        }
                     } else if self.parts.draft_op.is_some() {
                         self.parts
                             .draft_op
                             .as_ref()
                             .map(|d| {
-                                parts::affected_faces_for_hover(
-                                    &self.planar,
-                                    d.kind,
-                                    d.target_face_centroid,
-                                )
+                                if !d.target_face_centroids.is_empty() {
+                                    d.target_face_centroids
+                                        .iter()
+                                        .filter_map(|&c| self.planar.face_at_point(c))
+                                        .collect()
+                                } else {
+                                    parts::affected_faces_for_hover(
+                                        &self.planar,
+                                        d.kind,
+                                        d.target_face_centroid,
+                                    )
+                                }
                             })
                             .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
+                    // Always highlight all multi-selected areas
+                    for &c in &self.parts.selected_face_centroids {
+                        if let Some(fid) = self.planar.face_at_point(c) {
+                            if !hover_faces.contains(&fid) {
+                                hover_faces.push(fid);
+                            }
+                        }
+                    }
                     let picking_hover = if self.parts.picking_face && self.mouse_over_canvas {
                         self.planar.face_at_point(self.last_world_mouse)
                     } else {
@@ -12110,6 +12319,144 @@ impl eframe::App for CadApp {
                     &mut self.ruler_cache,
                     self.light_canvas,
                 );
+
+                // Blender-style 2D Orientation / Rotation Gizmo in top-right corner of the 2D canvas
+                {
+                    let gizmo_anchor = Pos2::new(canvas_rect.max.x - 14.0, canvas_rect.min.y + RULER_SIZE + 12.0);
+                    let g_bg = if self.light_canvas {
+                        Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 230)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 220)
+                    };
+                    let g_border = if self.light_canvas {
+                        Color32::from_rgb(0x94, 0xa3, 0xb8)
+                    } else {
+                        Color32::from_rgb(0x33, 0x41, 0x55)
+                    };
+                    let g_text = if self.light_canvas {
+                        Color32::from_rgb(0x0f, 0x17, 0x2a)
+                    } else {
+                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                    };
+                    let mut gizmo_action: Option<(i32, bool, bool)> = None;
+                    egui::Area::new(egui::Id::new("canvas_2d_blender_gizmo"))
+                        .order(egui::Order::Middle)
+                        .pivot(Align2::RIGHT_TOP)
+                        .fixed_pos(gizmo_anchor)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(g_bg)
+                                .stroke(Stroke::new(1.0_f32, g_border))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(8, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(88.0);
+                                    ui.vertical_centered(|ui| {
+                                        // Mini Blender-style 2D X/Y axis disc
+                                        let (rect, _) = ui.allocate_exact_size(EguiVec2::new(64.0, 56.0), egui::Sense::hover());
+                                        let gp = ui.painter();
+                                        let c = rect.center();
+                                        let r = 24.0_f32;
+                                        gp.circle_filled(
+                                            c,
+                                            r,
+                                            if self.light_canvas {
+                                                Color32::from_rgba_unmultiplied(0xe2, 0xe8, 0xf0, 210)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(0x1e, 0x29, 0x3b, 220)
+                                            },
+                                        );
+                                        gp.circle_stroke(c, r, Stroke::new(1.1_f32, g_border));
+                                        // +X red axis (right)
+                                        let x_tip = Pos2::new(c.x + 16.0, c.y);
+                                        let x_col = Color32::from_rgb(0xef, 0x44, 0x44);
+                                        gp.line_segment([c, x_tip], Stroke::new(2.0_f32, x_col));
+                                        gp.circle_filled(x_tip, 5.5, x_col);
+                                        gp.text(x_tip, Align2::CENTER_CENTER, "X", FontId::proportional(8.5), Color32::WHITE);
+                                        // +Y green axis (up)
+                                        let y_tip = Pos2::new(c.x, c.y - 16.0);
+                                        let y_col = Color32::from_rgb(0x22, 0xc5, 0x5e);
+                                        gp.line_segment([c, y_tip], Stroke::new(2.0_f32, y_col));
+                                        gp.circle_filled(y_tip, 5.5, y_col);
+                                        gp.text(y_tip, Align2::CENTER_CENTER, "Y", FontId::proportional(8.5), Color32::WHITE);
+                                        // Center origin dot
+                                        gp.circle_filled(c, 2.8, Color32::from_rgb(0x38, 0xbd, 0xf8));
+
+                                        ui.add_space(4.0);
+                                        // Rotation row: -90° / +90°
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let btn_fill = if self.light_canvas {
+                                                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                                            } else {
+                                                Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                            };
+                                            if ui
+                                                .add_sized(
+                                                    [40.0, 22.0],
+                                                    egui::Button::new(RichText::new("-90°").size(10.5).strong().color(g_text))
+                                                        .fill(btn_fill)
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x38, 0xbd, 0xf8))),
+                                                )
+                                                .on_hover_text("Girar troquel 90° antihorario")
+                                                .clicked()
+                                            {
+                                                gizmo_action = Some((-1, false, false));
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [40.0, 22.0],
+                                                    egui::Button::new(RichText::new("+90°").size(10.5).strong().color(g_text))
+                                                        .fill(btn_fill)
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x38, 0xbd, 0xf8))),
+                                                )
+                                                .on_hover_text("Girar troquel 90° horario")
+                                                .clicked()
+                                            {
+                                                gizmo_action = Some((1, false, false));
+                                            }
+                                        });
+                                        ui.add_space(3.0);
+                                        // Flip row: Voltear H / Voltear V
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let btn_fill = if self.light_canvas {
+                                                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                                            } else {
+                                                Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                            };
+                                            if ui
+                                                .add_sized(
+                                                    [40.0, 21.0],
+                                                    egui::Button::new(RichText::new("H").size(10.5).strong().color(g_text))
+                                                        .fill(btn_fill)
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xa7, 0x8b, 0xfa))),
+                                                )
+                                                .on_hover_text("Voltear horizontalmente (espejo X)")
+                                                .clicked()
+                                            {
+                                                gizmo_action = Some((0, true, false));
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [40.0, 21.0],
+                                                    egui::Button::new(RichText::new("V").size(10.5).strong().color(g_text))
+                                                        .fill(btn_fill)
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xa7, 0x8b, 0xfa))),
+                                                )
+                                                .on_hover_text("Voltear verticalmente (espejo Y)")
+                                                .clicked()
+                                            {
+                                                gizmo_action = Some((0, false, true));
+                                            }
+                                        });
+                                    });
+                                });
+                        });
+                    if let Some((rot_cw, fh, fv)) = gizmo_action {
+                        self.transform_dieline(rot_cw, fh, fv);
+                    }
+                }
 
                 // Discreet single-line dieline metrics HUD directly on the bottom of the canvas (above tool options)
                 {
@@ -12273,13 +12620,15 @@ impl CadApp {
         }
 
         self.parts.active_kind = kind;
-        let selected_chamfer_faces = if kind == PartKind::Chamfer {
+        let target_centroids = if !self.parts.selected_face_centroids.is_empty() {
+            self.parts.selected_face_centroids.clone()
+        } else if kind == PartKind::Chamfer {
             parts::find_faces_with_selected_exterior_edges(&self.doc, &self.planar, &self.selected)
         } else {
             Vec::new()
         };
-        let target_centroid = if !selected_chamfer_faces.is_empty() {
-            Some(selected_chamfer_faces[0])
+        let target_centroid = if !target_centroids.is_empty() {
+            Some(target_centroids[0])
         } else {
             self.parts.selected_face_centroid
         };
@@ -12293,7 +12642,7 @@ impl CadApp {
         let op = AppliedPartOp {
             kind,
             target_face_centroid: target_centroid,
-            target_face_centroids: selected_chamfer_faces,
+            target_face_centroids: target_centroids,
             params,
         };
 

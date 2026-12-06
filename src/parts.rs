@@ -197,6 +197,7 @@ pub struct PartsState {
     pub draft_op: Option<AppliedPartOp>,
     pub active_kind: PartKind,
     pub selected_face_centroid: Option<Vec2>,
+    pub selected_face_centroids: Vec<Vec2>,
     pub picking_face: bool,
     pub hover_kind: Option<PartKind>,
     pub last_params: HashMap<PartKind, PartParams>,
@@ -213,6 +214,7 @@ impl Default for PartsState {
             draft_op: None,
             active_kind: PartKind::Original,
             selected_face_centroid: None,
+            selected_face_centroids: Vec::new(),
             picking_face: false,
             hover_kind: None,
             last_params: HashMap::new(),
@@ -231,6 +233,7 @@ impl PartsState {
         self.draft_op = None;
         self.active_kind = PartKind::Original;
         self.selected_face_centroid = None;
+        self.selected_face_centroids.clear();
         self.picking_face = false;
         self.hover_kind = None;
         self.status_msg = None;
@@ -1438,6 +1441,39 @@ pub fn apply_single_part(
 }
 
 /// Rebuilds `doc` from `parts.base_doc` + all `applied_ops` + optional `draft_op`.
+fn apply_part_op_multi(
+    doc: &mut Document,
+    preferred_base_pt: Option<Vec2>,
+    op: &AppliedPartOp,
+) -> Result<String, String> {
+    if op.target_face_centroids.len() <= 1 || op.kind == PartKind::Chamfer {
+        return apply_single_part(doc, preferred_base_pt, op);
+    }
+    let mut ok_count = 0usize;
+    let mut last_err: Option<String> = None;
+    for &c in &op.target_face_centroids {
+        let sub = AppliedPartOp {
+            kind: op.kind,
+            target_face_centroid: Some(c),
+            target_face_centroids: Vec::new(),
+            params: op.params.clone(),
+        };
+        match apply_single_part(doc, preferred_base_pt, &sub) {
+            Ok(_) => ok_count += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if ok_count > 0 {
+        Ok(format!(
+            "«{}» aplicado en {} área(s) seleccionada(s).",
+            op.kind.title(),
+            ok_count
+        ))
+    } else {
+        Err(last_err.unwrap_or_else(|| "No se pudo aplicar en las áreas seleccionadas.".into()))
+    }
+}
+
 pub fn rebuild_doc_from_parts(
     doc: &mut Document,
     parts: &mut PartsState,
@@ -1459,13 +1495,13 @@ pub fn rebuild_doc_from_parts(
     let mut last_err: Option<String> = None;
 
     for op in &parts.applied_ops {
-        match apply_single_part(doc, preferred_base_pt, op) {
+        match apply_part_op_multi(doc, preferred_base_pt, op) {
             Ok(msg) => last_ok = Some(msg),
             Err(err) => last_err = Some(err),
         }
     }
     if let Some(draft) = &parts.draft_op {
-        match apply_single_part(doc, preferred_base_pt, draft) {
+        match apply_part_op_multi(doc, preferred_base_pt, draft) {
             Ok(msg) => {
                 last_ok = Some(msg);
                 last_err = None;
