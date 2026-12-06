@@ -154,6 +154,7 @@ impl Tool {
             Tool::Intersect => Some("I"),
             Tool::Extend => Some("F"),
             Tool::Erase => Some("D"),
+            Tool::ErasePartial => Some("E"),
             Tool::Zoom => Some("Z"),
             _ => None,
         }
@@ -222,7 +223,7 @@ impl Tool {
             Tool::Fillet => "Radio",
             Tool::Scale => "Escalar",
             Tool::Erase => "Delete (D / B)",
-            Tool::ErasePartial => "Borrado parcial",
+            Tool::ErasePartial => "Borrado parcial (E)",
             Tool::Zoom => "Zoom (Z)",
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
@@ -404,6 +405,25 @@ pub struct LastPasteState {
     pub quadrant: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LiveCornerCandidate {
+    pub seg1_id: u64,
+    pub seg2_id: u64,
+    pub vertex: Vec2,
+    pub u1: Vec2,
+    pub u2: Vec2,
+    pub bisector: Vec2,
+    pub half_angle: f64,
+    pub max_radius: f64,
+    pub widget_screen: Pos2,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiveCornerDrag {
+    pub corner: LiveCornerCandidate,
+    pub radius_mm: f64,
+}
+
 const PALETTE: [([u8; 3], &str); 6] = [
     ([0xfa, 0xcc, 0x15], "Amarillo"),
     ([0x22, 0xc5, 0x5e], "Verde"),
@@ -548,6 +568,7 @@ pub struct CadApp {
     pub clipboard: Option<CadClipboard>,
     pub last_paste: Option<LastPasteState>,
     pub pending_os_clipboard_sync: bool,
+    pub live_corner_drag: Option<LiveCornerDrag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,6 +714,7 @@ impl Default for CadApp {
             clipboard: None,
             last_paste: None,
             pending_os_clipboard_sync: false,
+            live_corner_drag: None,
         }
     }
 }
@@ -1062,6 +1084,240 @@ impl CadApp {
             }
         }
         None
+    }
+
+    /// Detects the nearest sharp corner vertex (where >= 2 non-collinear segments meet)
+    /// under or near `screen_mouse` for the Illustrator-style Live Corner fillet widget.
+    fn find_hovered_live_corner(
+        &self,
+        canvas_rect: Rect,
+        screen_mouse: Pos2,
+    ) -> Option<LiveCornerCandidate> {
+        let world_mouse = self.cam.screen_to_world(canvas_rect, screen_mouse);
+        let search_mm = 32.0 / self.cam.zoom.max(0.05);
+        let v_tol = 0.15_f64;
+
+        // Collect unique candidate vertices near the cursor
+        let mut vertices: Vec<Vec2> = Vec::new();
+        for s in &self.doc.segments {
+            if s.length() < 1.5 {
+                continue;
+            }
+            for ep in [s.p1, s.p2] {
+                if ep.dist(world_mouse) <= search_mm {
+                    if !vertices.iter().any(|v| v.dist(ep) <= v_tol) {
+                        vertices.push(ep);
+                    }
+                }
+            }
+        }
+        if vertices.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(f32, LiveCornerCandidate)> = None;
+        for vertex in vertices {
+            // Find all segments incident to `vertex`
+            let mut incident: Vec<(u64, Vec2, f64)> = Vec::new();
+            for s in &self.doc.segments {
+                let len = s.length();
+                if len < 1.5 {
+                    continue;
+                }
+                if s.p1.dist(vertex) <= v_tol {
+                    if let Some(u) = s.p2.sub(vertex).normalized() {
+                        incident.push((s.id, u, len));
+                    }
+                } else if s.p2.dist(vertex) <= v_tol {
+                    if let Some(u) = s.p1.sub(vertex).normalized() {
+                        incident.push((s.id, u, len));
+                    }
+                }
+            }
+            if incident.len() < 2 {
+                continue;
+            }
+
+            // Pick the best pair of incident segments forming a corner
+            let mouse_dir = world_mouse.sub(vertex).normalized();
+            let mut best_pair: Option<(f64, usize, usize)> = None;
+            for i in 0..incident.len() {
+                for j in (i + 1)..incident.len() {
+                    let dot = incident[i].1.dot(incident[j].1).clamp(-1.0, 1.0);
+                    let angle = dot.acos();
+                    if !angle.is_finite() || angle < 0.12 || std::f64::consts::PI - angle < 0.12 {
+                        continue;
+                    }
+                    let Some(bis) = incident[i].1.add(incident[j].1).normalized() else {
+                        continue;
+                    };
+                    let score = mouse_dir.map_or(0.0, |md| md.dot(bis));
+                    if best_pair.map_or(true, |(bs, _, _)| score > bs) {
+                        best_pair = Some((score, i, j));
+                    }
+                }
+            }
+            let Some((_, i, j)) = best_pair else {
+                continue;
+            };
+            let (seg1_id, u1, len1) = incident[i];
+            let (seg2_id, u2, len2) = incident[j];
+            let angle = u1.dot(u2).clamp(-1.0, 1.0).acos();
+            let half_angle = angle * 0.5;
+            let Some(bisector) = u1.add(u2).normalized() else {
+                continue;
+            };
+            let max_offset = (len1.min(len2) - 0.05).max(0.0);
+            let max_radius = max_offset * half_angle.tan();
+            if max_radius < 0.5 {
+                continue;
+            }
+
+            let v_s = self.cam.world_to_screen(canvas_rect, vertex);
+            let bis_s = EguiVec2::new(bisector.x as f32, -(bisector.y as f32)).normalized();
+            let widget_screen = v_s + bis_s * 18.0;
+            let d_v = screen_mouse.distance(v_s);
+            let d_w = screen_mouse.distance(widget_screen);
+            if d_v > 28.0 && d_w > 18.0 {
+                continue;
+            }
+            let d_min = d_v.min(d_w);
+            let cand = LiveCornerCandidate {
+                seg1_id,
+                seg2_id,
+                vertex,
+                u1,
+                u2,
+                bisector,
+                half_angle,
+                max_radius,
+                widget_screen,
+            };
+            if best.as_ref().map_or(true, |(bd, _)| d_min < *bd) {
+                best = Some((d_min, cand));
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    /// Draws the Adobe Illustrator-style Live Corner bullseye widget when hovering near a corner vertex.
+    fn draw_live_corner_widget(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        corner: LiveCornerCandidate,
+    ) {
+        let draw_clip = Rect::from_min_max(
+            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+            canvas_rect.max,
+        );
+        let p = painter.with_clip_rect(draw_clip);
+        let v_s = self.cam.world_to_screen(canvas_rect, corner.vertex);
+        let w_s = corner.widget_screen;
+        let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
+
+        // Subtle vertex indicator + tether
+        p.line_segment(
+            [v_s, w_s],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 120)),
+        );
+        p.circle_filled(v_s, 3.0, accent);
+
+        // Classic Illustrator bullseye live-corner handle
+        let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
+        p.circle_filled(w_s, 6.8, bg);
+        p.circle_stroke(w_s, 6.8, Stroke::new(1.8_f32, accent));
+        p.circle_filled(w_s, 2.3, accent);
+
+        p.text(
+            w_s + EguiVec2::new(11.0, -8.0),
+            Align2::LEFT_BOTTOM,
+            "Botón central + arrastrar: radio",
+            FontId::proportional(11.5),
+            accent,
+        );
+    }
+
+    /// Draws the live fillet arc, trimmed corner tails, bullseye handle, and radius label while dragging.
+    fn draw_live_corner_drag_preview(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: Rect,
+        drag: LiveCornerDrag,
+    ) {
+        let draw_clip = Rect::from_min_max(
+            Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+            canvas_rect.max,
+        );
+        let p = painter.with_clip_rect(draw_clip);
+        let c = drag.corner;
+        let r = drag.radius_mm;
+        let cyan = Color32::from_rgb(0x38, 0xbd, 0xf8);
+        let amber = Color32::from_rgb(0xfb, 0xbf, 0x24);
+        let trim_col = Color32::from_rgba_unmultiplied(0xf4, 0x3f, 0x5e, 150);
+        let v_s = self.cam.world_to_screen(canvas_rect, c.vertex);
+
+        if r >= 0.5 {
+            let offset = r / c.half_angle.tan();
+            let d_center = r / c.half_angle.sin();
+            let t1 = c.vertex.add(c.u1.scale(offset));
+            let t2 = c.vertex.add(c.u2.scale(offset));
+            let center = c.vertex.add(c.bisector.scale(d_center));
+
+            let t1_s = self.cam.world_to_screen(canvas_rect, t1);
+            let t2_s = self.cam.world_to_screen(canvas_rect, t2);
+            let ctr_s = self.cam.world_to_screen(canvas_rect, center);
+
+            // Trimmed corner tails (dashed)
+            draw_dashed_line(&p, t1_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
+            draw_dashed_line(&p, t2_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
+
+            // Live circular fillet arc
+            let start = (t1.y - center.y).atan2(t1.x - center.x);
+            let end = (t2.y - center.y).atan2(t2.x - center.x);
+            let mut sweep = end - start;
+            while sweep > std::f64::consts::PI {
+                sweep -= std::f64::consts::TAU;
+            }
+            while sweep < -std::f64::consts::PI {
+                sweep += std::f64::consts::TAU;
+            }
+            let steps = ((sweep.abs() / 0.06).ceil() as usize).clamp(12, 72);
+            let mut arc_pts = Vec::with_capacity(steps + 1);
+            for n in 0..=steps {
+                let a = start + sweep * (n as f64 / steps as f64);
+                let wp = Vec2::new(center.x + r * a.cos(), center.y + r * a.sin());
+                arc_pts.push(self.cam.world_to_screen(canvas_rect, wp));
+            }
+            p.add(egui::Shape::line(arc_pts, Stroke::new(2.4_f32, cyan)));
+
+            // Tangent points
+            p.circle_filled(t1_s, 3.5, amber);
+            p.circle_filled(t2_s, 3.5, amber);
+
+            // Bullseye handle at arc center + guide line from vertex
+            draw_dashed_line(&p, v_s, ctr_s, Stroke::new(1.1_f32, amber), 4.0, 4.0);
+            let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
+            p.circle_filled(ctr_s, 7.0, bg);
+            p.circle_stroke(ctr_s, 7.0, Stroke::new(2.0_f32, amber));
+            p.circle_filled(ctr_s, 2.5, amber);
+
+            let at_max = (c.max_radius - r).abs() < 0.05;
+            let lbl = if at_max {
+                format!("R {r:.1} mm (máx.)")
+            } else {
+                format!("R {r:.1} mm")
+            };
+            p.text(
+                ctr_s + EguiVec2::new(12.0, -10.0),
+                Align2::LEFT_BOTTOM,
+                lbl,
+                FontId::proportional(13.0),
+                amber,
+            );
+        } else {
+            self.draw_live_corner_widget(painter, canvas_rect, c);
+        }
     }
 
     /// Renders persistent Bezier spline handles & anchors when Tool::Line or Tool::Pen is active.
@@ -1995,6 +2251,7 @@ impl CadApp {
             self.line_bezier_mode = false;
             self.transform_drag = None;
             self.last_paste = None;
+            self.live_corner_drag = None;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
             return;
@@ -2559,6 +2816,11 @@ impl CadApp {
             } else {
                 self.status = "Delete (D) activo: clic en cualquier figura, cadena o guía para borrarla completa.".into();
             }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::E)) {
+            self.set_tool(Tool::ErasePartial);
+            self.status = "Borrado parcial (E): haz clic o arrastra sobre un trazo para borrar parcialmente.".into();
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::T)) && self.mouse_over_canvas {
@@ -7931,6 +8193,93 @@ impl eframe::App for CadApp {
                     }
                     ui.separator();
 
+                    // Cut (Ctrl+X), Copy (Ctrl+C), Paste (Ctrl+V) icons to the left of the colors
+                    {
+                        let cut_enabled = !self.selected.is_empty();
+                        let paste_enabled = self.clipboard.is_some();
+                        let cut_col = if !cut_enabled {
+                            if light { Color32::from_rgb(0x94, 0xa3, 0xb8) } else { Color32::from_rgb(0x47, 0x55, 0x69) }
+                        } else if light {
+                            Color32::from_rgb(0xe1, 0x1d, 0x48)
+                        } else {
+                            Color32::from_rgb(0xfb, 0x71, 0x85)
+                        };
+                        let copy_col = if !cut_enabled {
+                            if light { Color32::from_rgb(0x94, 0xa3, 0xb8) } else { Color32::from_rgb(0x47, 0x55, 0x69) }
+                        } else if light {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                        } else {
+                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                        };
+                        let paste_col = if !paste_enabled {
+                            if light { Color32::from_rgb(0x94, 0xa3, 0xb8) } else { Color32::from_rgb(0x47, 0x55, 0x69) }
+                        } else if light {
+                            Color32::from_rgb(0x15, 0x80, 0x3d)
+                        } else {
+                            Color32::from_rgb(0x4a, 0xde, 0x80)
+                        };
+
+                        // Cortar (Ctrl+X)
+                        {
+                            let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                            let hovered = resp.hovered() && cut_enabled;
+                            let p = ui.painter();
+                            p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                            p.rect_stroke(
+                                rect,
+                                5.0,
+                                Stroke::new(1.0_f32, if hovered { cut_col } else { btn_border }),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw_cut_icon(p, rect.shrink(3.5), cut_col);
+                            if resp.on_hover_text("Cortar (Ctrl+X)").clicked() {
+                                self.start_clipboard_pick_ref(true);
+                            }
+                        }
+
+                        // Copiar (Ctrl+C)
+                        {
+                            let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                            let hovered = resp.hovered() && cut_enabled;
+                            let p = ui.painter();
+                            p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                            p.rect_stroke(
+                                rect,
+                                5.0,
+                                Stroke::new(1.0_f32, if hovered { copy_col } else { btn_border }),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw_copy_icon(p, rect.shrink(3.5), copy_col);
+                            if resp.on_hover_text("Copiar (Ctrl+C)").clicked() {
+                                self.start_clipboard_pick_ref(false);
+                            }
+                        }
+
+                        // Pegar (Ctrl+V)
+                        {
+                            let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                            let hovered = resp.hovered() && paste_enabled;
+                            let p = ui.painter();
+                            p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
+                            p.rect_stroke(
+                                rect,
+                                5.0,
+                                Stroke::new(1.0_f32, if hovered { paste_col } else { btn_border }),
+                                egui::StrokeKind::Inside,
+                            );
+                            icons::draw_paste_icon(p, rect.shrink(3.5), paste_col);
+                            if resp.on_hover_text("Pegar (Ctrl+V)").clicked() {
+                                if self.clipboard.is_some() {
+                                    self.draft = Some(Draft::ClipboardPaste { quadrant: 0 });
+                                    self.status = "Pegar (Ctrl+V): mueve cerca de un punto · Ctrl+Espacio: cambiar de cuadrante (1-4) · Clic: fijar · Esc: cancelar.".into();
+                                } else {
+                                    self.status = "Portapapeles vacío. Selecciona elementos y usa Ctrl+C o Ctrl+X primero.".into();
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+
                     // 6-color palette
                     for (rgb, tip) in PALETTE {
                         let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
@@ -9670,8 +10019,77 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Middle-mouse or right-mouse pan
-                if response.dragged_by(egui::PointerButton::Middle)
+                // Illustrator-style Live Corner Widget (hover near a corner vertex, middle-mouse drag inward to fillet)
+                let hovered_live_corner = if self.live_corner_drag.is_none()
+                    && self.mouse_over_canvas
+                    && self.draft.is_none()
+                    && !self.picking_base
+                    && !self.parts.picking_face
+                {
+                    self.last_screen_mouse
+                        .and_then(|sp| self.find_hovered_live_corner(canvas_rect, sp))
+                } else {
+                    None
+                };
+
+                if self.live_corner_drag.is_none()
+                    && hovered_live_corner.is_some()
+                    && response.hovered()
+                    && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle))
+                {
+                    if let Some(corner) = hovered_live_corner {
+                        self.live_corner_drag = Some(LiveCornerDrag {
+                            corner,
+                            radius_mm: 0.0,
+                        });
+                    }
+                }
+                if let Some(drag) = &mut self.live_corner_drag {
+                    if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+                        let d_bis = self
+                            .last_world_mouse
+                            .sub(drag.corner.vertex)
+                            .dot(drag.corner.bisector)
+                            .max(0.0);
+                        let raw_r = (d_bis * drag.corner.half_angle.sin()).clamp(0.0, drag.corner.max_radius);
+                        drag.radius_mm = if (drag.corner.max_radius - raw_r) < 0.25 {
+                            drag.corner.max_radius
+                        } else {
+                            ((raw_r * 2.0).round() * 0.5).min(drag.corner.max_radius)
+                        };
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    }
+                    if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle)) {
+                        let finished = self.live_corner_drag.take();
+                        if let Some(fin) = finished {
+                            if fin.radius_mm >= 0.5 {
+                                self.doc.push_undo();
+                                match geometry::corner_chamfer_or_fillet(
+                                    &mut self.doc,
+                                    fin.corner.seg1_id,
+                                    fin.corner.seg2_id,
+                                    fin.radius_mm,
+                                    true,
+                                ) {
+                                    Ok(()) => {
+                                        self.status = format!(
+                                            "Radio de esquina aplicado: R {:.1} mm.",
+                                            fin.radius_mm
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.doc.undo();
+                                        self.status = e;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let live_corner_active = self.live_corner_drag.is_some();
+
+                // Middle-mouse or right-mouse pan (suppressed while dragging live corner widget)
+                if (!live_corner_active && response.dragged_by(egui::PointerButton::Middle))
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
                     let delta = response.drag_delta();
@@ -10531,6 +10949,11 @@ impl eframe::App for CadApp {
                 }
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
+                }
+                if let Some(drag) = self.live_corner_drag {
+                    self.draw_live_corner_drag_preview(&painter, canvas_rect, drag);
+                } else if let Some(corner) = hovered_live_corner {
+                    self.draw_live_corner_widget(&painter, canvas_rect, corner);
                 }
                 if self.draft.is_none() {
                     if let Some(lp) = &self.last_paste {

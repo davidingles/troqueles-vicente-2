@@ -662,6 +662,90 @@ pub fn draw_floppy_icon(painter: &Painter, rect: Rect, col: Color32) {
     painter.rect_stroke(lbl, 0.5, thin, egui::StrokeKind::Middle);
 }
 
+/// Scissors icon for Cut (Ctrl+X).
+pub fn draw_cut_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let s = Stroke::new(1.4_f32, col);
+    // Two handle rings at bottom
+    let r = (w.min(h) * 0.40).max(2.2);
+    let left_ring = Pos2::new(c.x - w * 0.52, c.y + h * 0.52);
+    let right_ring = Pos2::new(c.x + w * 0.52, c.y + h * 0.52);
+    painter.circle_stroke(left_ring, r, s);
+    painter.circle_stroke(right_ring, r, s);
+    // Crossed blades going up
+    painter.line_segment(
+        [
+            Pos2::new(left_ring.x + r * 0.65, left_ring.y - r * 0.65),
+            Pos2::new(c.x + w * 0.72, c.y - h * 0.85),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(right_ring.x - r * 0.65, right_ring.y - r * 0.65),
+            Pos2::new(c.x - w * 0.72, c.y - h * 0.85),
+        ],
+        s,
+    );
+    painter.circle_filled(Pos2::new(c.x, c.y - h * 0.08), 1.3, col);
+}
+
+/// Overlapping sheets icon for Copy (Ctrl+C).
+pub fn draw_copy_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let s = Stroke::new(1.35_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 42);
+    // Back sheet (top-left)
+    let back = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.85, c.y - h * 0.90),
+        Pos2::new(c.x + w * 0.35, c.y + h * 0.45),
+    );
+    painter.rect_stroke(back, 1.5, s, egui::StrokeKind::Middle);
+    // Front sheet (bottom-right)
+    let front = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.35, c.y - h * 0.45),
+        Pos2::new(c.x + w * 0.85, c.y + h * 0.90),
+    );
+    painter.rect_filled(front, 1.5, fill);
+    painter.rect_stroke(front, 1.5, s, egui::StrokeKind::Middle);
+}
+
+/// Clipboard icon for Paste (Ctrl+V).
+pub fn draw_paste_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let s = Stroke::new(1.35_f32, col);
+    let thin = Stroke::new(1.1_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 40);
+    // Board body
+    let body = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.78, c.y - h * 0.62),
+        Pos2::new(c.x + w * 0.78, c.y + h * 0.92),
+    );
+    painter.rect_filled(body, 1.8, fill);
+    painter.rect_stroke(body, 1.8, s, egui::StrokeKind::Middle);
+    // Top clip
+    let clip = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.38, c.y - h * 0.92),
+        Pos2::new(c.x + w * 0.38, c.y - h * 0.40),
+    );
+    painter.rect_filled(clip, 1.0, col);
+    // Content lines
+    painter.line_segment(
+        [Pos2::new(c.x - w * 0.42, c.y + h * 0.02), Pos2::new(c.x + w * 0.42, c.y + h * 0.02)],
+        thin,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - w * 0.42, c.y + h * 0.42), Pos2::new(c.x + w * 0.25, c.y + h * 0.42)],
+        thin,
+    );
+}
+
 /// Draws a miniature B1 (FEFCO 0201) dieline icon matching the classic cyan-cut / magenta-fold layout:
 /// left glue tab + 4 panels (L, A, L, A) + top and bottom slotted flaps.
 pub fn draw_b1_box_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
