@@ -2765,6 +2765,52 @@ impl CadApp {
             return;
         }
 
+        // AltGr + M (en Windows AltGr activa Ctrl+Alt; también acepta Alt+M) en Acotar:
+        // 1ª pulsación: mover cota más cercana en paralelo · 2ª pulsación: escalar fuente en vivo.
+        if alt && !shift && self.tool == Tool::Dimension && ctx.input(|i| i.key_pressed(Key::M)) {
+            if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
+                self.draft = None;
+                let mut orig_ts = 1.0_f32;
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.offset = orig_offset;
+                    orig_ts = d.text_scale;
+                }
+                let start_screen = self.last_screen_mouse.unwrap_or(Pos2::ZERO);
+                self.draft = Some(Draft::DimScaleFont {
+                    dim_id,
+                    orig_text_scale: orig_ts,
+                    start_screen,
+                });
+                self.status = "Acotar (AltGr+M ×2): mueve el ratón para escalar el tamaño de fuente de la cota · Clic/Enter: fijar · Esc: cancelar.".into();
+            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft {
+                self.draft = None;
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.text_scale = orig_text_scale;
+                }
+                self.status = "Escalado de fuente cancelado.".into();
+            } else if !self.doc.dimensions.is_empty() && self.mouse_over_canvas {
+                self.draft = None;
+                if let Some(did) = self.nearest_dimension(self.last_world_mouse, f64::INFINITY) {
+                    let orig_offset = self
+                        .doc
+                        .dimensions
+                        .iter()
+                        .find(|d| d.id == did)
+                        .map(|d| d.offset)
+                        .unwrap_or(Vec2::ZERO);
+                    self.draft = Some(Draft::DimAdjustOffset {
+                        dim_id: did,
+                        orig_offset,
+                        anchor: self.last_world_mouse,
+                    });
+                    self.status = "Acotar (AltGr+M ×1): mueve la cota en paralelo y haz clic para fijar · Pulsa AltGr+M otra vez para escalar fuente · Esc: cancelar.".into();
+                }
+            } else {
+                self.status = "AltGr+M: coloca el puntero sobre el lienzo con al menos una cota para moverla o escalarla.".into();
+            }
+            return;
+        }
+
         if ctrl || alt {
             return;
         }
@@ -2794,50 +2840,13 @@ impl CadApp {
             self.status = "Desplazar (Shift+M): arrastra un rectángulo para envolver los trazos/extremos a desplazar.".into();
             return;
         }
-        // M: Acotar — si ya estás en Acotar y hay cotas: M×1 mueve la cota más cercana en paralelo; M×2 escala su fuente ahí mismo.
+        // M: Acotar — abre Acotar en Ortogonal vector-vector y tabula entre sus sub-herramientas.
         if !shift && ctx.input(|i| i.key_pressed(Key::M)) {
             if self.tool != Tool::Dimension {
                 self.set_tool(Tool::Dimension);
                 self.dim_mode = DimMode::OrthoVectors;
                 self.dim_axis_lock = DimAxisLock::Free;
-                self.status = "Acotar (M): Ortogonal vector-vector · M (×1): mover cota cercana en paralelo · M (×2): escalar fuente.".into();
-            } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft {
-                self.draft = None;
-                // 2nd press of M -> restore offset and switch to live font scaling on that same dimension
-                let mut orig_ts = 1.0_f32;
-                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                    d.offset = orig_offset;
-                    orig_ts = d.text_scale;
-                }
-                let start_screen = self.last_screen_mouse.unwrap_or(Pos2::ZERO);
-                self.draft = Some(Draft::DimScaleFont {
-                    dim_id,
-                    orig_text_scale: orig_ts,
-                    start_screen,
-                });
-                self.status = "Acotar (M×2): mueve el ratón para escalar el tamaño de fuente de la cota · Clic/Enter: fijar · Esc: cancelar.".into();
-            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft {
-                self.draft = None;
-                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
-                    d.text_scale = orig_text_scale;
-                }
-                self.status = "Escalado de fuente cancelado.".into();
-            } else if !self.doc.dimensions.is_empty() && self.mouse_over_canvas && self.draft.is_none() {
-                if let Some(did) = self.nearest_dimension(self.last_world_mouse, f64::INFINITY) {
-                    let orig_offset = self
-                        .doc
-                        .dimensions
-                        .iter()
-                        .find(|d| d.id == did)
-                        .map(|d| d.offset)
-                        .unwrap_or(Vec2::ZERO);
-                    self.draft = Some(Draft::DimAdjustOffset {
-                        dim_id: did,
-                        orig_offset,
-                        anchor: self.last_world_mouse,
-                    });
-                    self.status = "Acotar (M×1): mueve la cota en paralelo y haz clic para fijar · Pulsa M otra vez para escalar su fuente · Esc: cancelar.".into();
-                }
+                self.status = "Acotar (M): Ortogonal vector-vector · M: cambiar sub-herramienta · AltGr+M (×1/×2): mover cota / escalar fuente.".into();
             } else {
                 self.draft = None;
                 match (self.dim_mode, self.dim_axis_lock) {
@@ -7763,6 +7772,14 @@ impl CadApp {
         self.draft = None;
         self.preferred_base_pt = None;
         self.picking_base = false;
+        self.show_area_names = true;
+        self.dims_mode = DimsMode::Principales;
+        self.spatial.ensure_fresh(&self.doc);
+        self.planar.ensure_updated_with_auto_base(&self.doc, None, true);
+        self.preferred_base_pt = self
+            .planar
+            .base_face_id
+            .and_then(|id| self.planar.faces.iter().find(|f| f.id == id).map(|f| f.centroid));
         self.pending_fit = true;
         self.cam_3d.auto_fitted = false;
         self.status = format!("Plantilla generada: {label} ({n} trazos, 1:1 mm).");
@@ -9607,8 +9624,46 @@ impl eframe::App for CadApp {
                                         }
                                     }
 
-                                    ui.checkbox(&mut self.show_grid, "Mostrar rejilla");
-                                    ui.checkbox(&mut self.show_faces, "Mostrar caras");
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+                                        let v = ui.visuals_mut();
+                                        v.widgets.inactive.bg_fill = if self.show_grid {
+                                            Color32::from_rgba_unmultiplied(0xa7, 0x8b, 0xfa, 65)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0xa7, 0x8b, 0xfa, 22)
+                                        };
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.3_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, accent);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, accent);
+                                        v.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+                                        v.selection.bg_fill = accent;
+                                        let lbl_col = if self.show_grid {
+                                            if light { Color32::from_rgb(0x6d, 0x28, 0xd9) } else { accent }
+                                        } else {
+                                            text_primary
+                                        };
+                                        ui.checkbox(&mut self.show_grid, RichText::new("Mostrar rejilla").color(lbl_col));
+                                    });
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                                        let v = ui.visuals_mut();
+                                        v.widgets.inactive.bg_fill = if self.show_faces {
+                                            Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 65)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 22)
+                                        };
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.3_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, accent);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, accent);
+                                        v.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+                                        v.selection.bg_fill = accent;
+                                        let lbl_col = if self.show_faces {
+                                            if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent }
+                                        } else {
+                                            text_primary
+                                        };
+                                        ui.checkbox(&mut self.show_faces, RichText::new("Mostrar caras").color(lbl_col));
+                                    });
                                 });
                             });
 
@@ -9616,16 +9671,32 @@ impl eframe::App for CadApp {
                             ui.allocate_ui(EguiVec2::new(ui.available_width(), 24.0), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.add_enabled(
-                                        self.dims_mode != DimsMode::Hidden,
-                                        egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
-                                            .show_value(false),
-                                    )
-                                    .on_hover_text("Tamaño de texto de auto-cotas");
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0x22, 0xc5, 0x5e);
+                                        let v = ui.visuals_mut();
+                                        v.selection.bg_fill = accent;
+                                        v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(0x22, 0xc5, 0x5e, 55);
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.4_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(1.8_f32, accent);
+                                        v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(0x22, 0xc5, 0x5e, 90);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, Color32::WHITE);
+                                        v.widgets.active.bg_fill = accent;
+                                        ui.add_enabled(
+                                            self.dims_mode != DimsMode::Hidden,
+                                            egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
+                                                .show_value(false),
+                                        )
+                                        .on_hover_text("Tamaño de texto de auto-cotas");
+                                    });
                                     ui.label(
                                         RichText::new("Texto")
                                             .size(11.0)
-                                            .color(if self.dims_mode != DimsMode::Hidden { text_primary } else { text_muted }),
+                                            .strong()
+                                            .color(if self.dims_mode != DimsMode::Hidden {
+                                                if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x4a, 0xde, 0x80) }
+                                            } else {
+                                                text_muted
+                                            }),
                                     );
                                     for (mode, label) in [
                                         (DimsMode::Todas, "Todas"),
@@ -9666,24 +9737,59 @@ impl eframe::App for CadApp {
                                 });
                             });
 
-                            // Tray Row 3: Mostrar nombres de áreas + slider de tamaño (fijo)
+                            // Tray Row 3: Mostrar nombres de áreas + slider de tamaño (fijo y con color)
                             ui.allocate_ui(EguiVec2::new(ui.available_width(), 22.0), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_enabled(
-                                        self.show_area_names,
-                                        egui::Slider::new(&mut self.area_name_size, 8.0..=24.0)
-                                            .show_value(true)
-                                            .max_decimals(0),
-                                    )
-                                    .on_hover_text("Tamaño del texto de los nombres de áreas");
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+                                        let v = ui.visuals_mut();
+                                        v.selection.bg_fill = accent;
+                                        v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 55);
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.4_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(1.8_f32, accent);
+                                        v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 95);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, Color32::WHITE);
+                                        v.widgets.active.bg_fill = accent;
+                                        ui.add_enabled(
+                                            self.show_area_names,
+                                            egui::Slider::new(&mut self.area_name_size, 8.0..=24.0)
+                                                .show_value(true)
+                                                .max_decimals(0),
+                                        )
+                                        .on_hover_text("Tamaño del texto de los nombres de áreas");
+                                    });
                                     ui.label(
                                         RichText::new("Tamaño")
                                             .size(11.0)
-                                            .color(if self.show_area_names { text_primary } else { text_muted }),
+                                            .strong()
+                                            .color(if self.show_area_names {
+                                                if light { Color32::from_rgb(0xb4, 0x53, 0x09) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) }
+                                            } else {
+                                                text_muted
+                                            }),
                                     );
-                                    ui.checkbox(&mut self.show_area_names, "Mostrar nombres")
-                                        .on_hover_text("Mostrar nombres automáticos de cada área (BASE, A1, A2...)");
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+                                        let v = ui.visuals_mut();
+                                        v.widgets.inactive.bg_fill = if self.show_area_names {
+                                            Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 65)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 22)
+                                        };
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.3_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, accent);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, accent);
+                                        v.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+                                        v.selection.bg_fill = accent;
+                                        let lbl_col = if self.show_area_names {
+                                            if light { Color32::from_rgb(0xb4, 0x53, 0x09) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) }
+                                        } else {
+                                            text_primary
+                                        };
+                                        ui.checkbox(&mut self.show_area_names, RichText::new("Mostrar nombres").color(lbl_col))
+                                            .on_hover_text("Mostrar nombres automáticos de cada área (BASE, A1, A2, Solapa-sup-1...)");
+                                    });
                                 });
                             });
                         });
@@ -9989,7 +10095,7 @@ impl eframe::App for CadApp {
                             }
                             ui.end_row();
                             ui.label(
-                                RichText::new("Tips Acotar: M (×1) mover cota cercana en paralelo · M (×2) escalar fuente en vivo · Clic/Enter: fijar · Shift+N: mover número")
+                                RichText::new("Tips Acotar: AltGr+M (×1) mover cota cercana en paralelo · AltGr+M (×2) escalar fuente en vivo · M: cambiar sub-herramienta · Clic/Enter: fijar · Shift+N: mover número")
                                     .size(11.5)
                                     .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
                             );
@@ -12109,6 +12215,12 @@ impl CadApp {
                 self.spatial.ensure_fresh(&self.doc);
                 self.planar
                     .ensure_updated_with_auto_base(&self.doc, None, true);
+                self.preferred_base_pt = self
+                    .planar
+                    .base_face_id
+                    .and_then(|id| self.planar.faces.iter().find(|f| f.id == id).map(|f| f.centroid));
+                self.show_area_names = true;
+                self.dims_mode = DimsMode::Principales;
                 if self.view_mode != ViewMode::Mode2D {
                     self.ensure_mesh_3d();
                 }

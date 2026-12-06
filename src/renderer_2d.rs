@@ -1443,8 +1443,10 @@ pub fn draw_planar_overlay(
                         }
                     }
 
-                    // Adjacent principal panel (e.g. side panel next to BASE with distinct width & similar height)
-                    let mut best_adj: Option<(f64, Vec2, Vec2)> = None;
+                    // Adjacent principal panel (e.g. side panel next to BASE with distinct width & similar height).
+                    // Prefer the panel immediately to the RIGHT of BASE (e.g. 3rd panel in B1 boxes).
+                    let mut best_right: Option<(f64, Vec2, Vec2)> = None;
+                    let mut best_any: Option<(f64, Vec2, Vec2)> = None;
                     for f in &planar.faces {
                         if f.id == base.id {
                             continue;
@@ -1453,18 +1455,23 @@ pub fn draw_planar_overlay(
                             continue;
                         };
                         let fw = fmax.x - fmin.x;
-                        let fh = fmax.y - fmin.y;
                         let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
                             && (fmax.y - bf_max.y).abs() < bh * 0.25
                             && (fw - bw).abs() > 1.5
                             && fw > bw * 0.18;
                         if same_band {
-                            if best_adj.map_or(true, |(ba, _, _)| f.area_mm2 > ba) {
-                                best_adj = Some((f.area_mm2, fmin, fmax));
+                            if fmin.x >= bf_max.x - 2.0 {
+                                let gap = (fmin.x - bf_max.x).abs();
+                                if best_right.map_or(true, |(bg, _, _)| gap < bg) {
+                                    best_right = Some((gap, fmin, fmax));
+                                }
+                            }
+                            if best_any.map_or(true, |(ba, _, _)| f.area_mm2 > ba) {
+                                best_any = Some((f.area_mm2, fmin, fmax));
                             }
                         }
                     }
-                    if let Some((_, amin, amax)) = best_adj {
+                    if let Some((_, amin, amax)) = best_right.or(best_any) {
                         let aw = amax.x - amin.x;
                         let y_h = bf_min.y + bh * 0.26;
                         let sa = cam.world_to_screen(canvas_rect, Vec2::new(amin.x, y_h));

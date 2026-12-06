@@ -92,13 +92,157 @@ impl PlanarGraph {
     }
 
     pub fn refresh_labels(&mut self) {
-        let mut idx = 1usize;
-        for f in &mut self.faces {
-            if Some(f.id) == self.base_face_id {
-                f.label = "BASE".to_string();
+        if self.faces.is_empty() {
+            return;
+        }
+
+        // 1. Group faces into horizontal bands (rows) by vertical overlap (top to bottom: +Y -> -Y)
+        let mut order: Vec<usize> = (0..self.faces.len()).collect();
+        order.sort_by(|&a, &b| {
+            let ca = self.faces[a].centroid;
+            let cb = self.faces[b].centroid;
+            cb.y.partial_cmp(&ca.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| ca.x.partial_cmp(&cb.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        struct Row {
+            min_y: f64,
+            max_y: f64,
+            avg_y: f64,
+            indices: Vec<usize>,
+        }
+        let mut rows: Vec<Row> = Vec::new();
+
+        for idx in order {
+            let f = &self.faces[idx];
+            let f_min_y = f.bbox_min.y;
+            let f_max_y = f.bbox_max.y;
+            let f_h = (f_max_y - f_min_y).max(1.0);
+            let f_cy = f.centroid.y;
+
+            let mut best_row: Option<usize> = None;
+            let mut best_overlap = 0.0_f64;
+            for (r_idx, row) in rows.iter().enumerate() {
+                let row_h = (row.max_y - row.min_y).max(1.0);
+                let ov = (f_max_y.min(row.max_y) - f_min_y.max(row.min_y)).max(0.0);
+                let min_h = f_h.min(row_h);
+                let max_h = f_h.max(row_h);
+                if (ov >= min_h * 0.35 || (f_cy - row.avg_y).abs() <= max_h * 0.30) && ov >= best_overlap {
+                    best_overlap = ov;
+                    best_row = Some(r_idx);
+                }
+            }
+
+            if let Some(r_idx) = best_row {
+                let row = &mut rows[r_idx];
+                row.min_y = row.min_y.min(f_min_y);
+                row.max_y = row.max_y.max(f_max_y);
+                let n = row.indices.len() as f64;
+                row.avg_y = (row.avg_y * n + f_cy) / (n + 1.0);
+                row.indices.push(idx);
             } else {
-                f.label = format!("A{idx}");
-                idx += 1;
+                rows.push(Row {
+                    min_y: f_min_y,
+                    max_y: f_max_y,
+                    avg_y: f_cy,
+                    indices: vec![idx],
+                });
+            }
+        }
+
+        // Sort rows top-to-bottom (highest Y first), and faces inside each row left-to-right (lowest X first)
+        rows.sort_by(|a, b| b.avg_y.partial_cmp(&a.avg_y).unwrap_or(std::cmp::Ordering::Equal));
+        for row in &mut rows {
+            row.indices.sort_by(|&a, &b| {
+                self.faces[a]
+                    .centroid
+                    .x
+                    .partial_cmp(&self.faces[b].centroid.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        // 2. Identify main body row (row containing BASE, or row with largest total area)
+        let main_row_idx = self
+            .base_face_id
+            .and_then(|bid| {
+                rows.iter()
+                    .position(|r| r.indices.iter().any(|&i| self.faces[i].id == bid))
+            })
+            .unwrap_or_else(|| {
+                rows.iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        let aa: f64 = a.indices.iter().map(|&i| self.faces[i].area_mm2).sum();
+                        let ab: f64 = b.indices.iter().map(|&i| self.faces[i].area_mm2).sum();
+                        aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0)
+            });
+
+        // 3. Assign coherent names:
+        //    - Rows above main row -> Solapa-sup-1, Solapa-sup-2, ... (left to right)
+        //    - Main row -> Solapa-pegado (if narrow edge glue tab), A1, A2/BASE, A3, A4... (correlative left to right)
+        //    - Rows below main row -> Solapa-inf-1, Solapa-inf-2, ... (left to right)
+        let mut sup_idx = 1usize;
+        let mut inf_idx = 1usize;
+        let mut main_col = 1usize;
+
+        for (r_idx, row) in rows.iter().enumerate() {
+            if rows.len() >= 2 && r_idx < main_row_idx {
+                for &fi in &row.indices {
+                    if Some(self.faces[fi].id) == self.base_face_id {
+                        self.faces[fi].label = "BASE".to_string();
+                    } else {
+                        self.faces[fi].label = format!("Solapa-sup-{sup_idx}");
+                        sup_idx += 1;
+                    }
+                }
+            } else if rows.len() >= 2 && r_idx > main_row_idx {
+                for &fi in &row.indices {
+                    if Some(self.faces[fi].id) == self.base_face_id {
+                        self.faces[fi].label = "BASE".to_string();
+                    } else {
+                        self.faces[fi].label = format!("Solapa-inf-{inf_idx}");
+                        inf_idx += 1;
+                    }
+                }
+            } else {
+                // Main row: detect optional narrow glue tab at the left or right edge
+                let n = row.indices.len();
+                let mut glue_pos: Option<usize> = None;
+                if n >= 3 {
+                    let widths: Vec<f64> = row
+                        .indices
+                        .iter()
+                        .map(|&fi| (self.faces[fi].bbox_max.x - self.faces[fi].bbox_min.x).max(0.1))
+                        .collect();
+                    let mut sorted_w = widths.clone();
+                    sorted_w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let median_w = sorted_w[sorted_w.len() / 2];
+
+                    let first_id = self.faces[row.indices[0]].id;
+                    let last_id = self.faces[row.indices[n - 1]].id;
+                    if Some(first_id) != self.base_face_id && widths[0] < median_w * 0.45 {
+                        glue_pos = Some(0);
+                    } else if Some(last_id) != self.base_face_id && widths[n - 1] < median_w * 0.45 {
+                        glue_pos = Some(n - 1);
+                    }
+                }
+
+                for (pos, &fi) in row.indices.iter().enumerate() {
+                    if glue_pos == Some(pos) {
+                        self.faces[fi].label = "Solapa-pegado".to_string();
+                    } else if Some(self.faces[fi].id) == self.base_face_id {
+                        self.faces[fi].label = "BASE".to_string();
+                        main_col += 1;
+                    } else {
+                        self.faces[fi].label = format!("A{main_col}");
+                        main_col += 1;
+                    }
+                }
             }
         }
     }
