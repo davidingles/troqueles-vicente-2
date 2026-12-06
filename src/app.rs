@@ -1223,19 +1223,55 @@ impl CadApp {
         v_s + bis_s * 18.0
     }
 
+    /// Computes the exact maximum Radio or Chaflán value for a set of selected corners
+    /// so adjacent curves sharing a segment meet cleanly without ever crossing over each other.
+    fn max_batch_live_corner_value(&self, corners: &[LiveCornerCandidate], chamfer: bool) -> f64 {
+        let mut seg_factors: HashMap<u64, f64> = HashMap::new();
+        for c in corners {
+            let k = if chamfer {
+                1.0
+            } else {
+                1.0 / c.half_angle.tan().max(1e-6)
+            };
+            *seg_factors.entry(c.seg1_id).or_insert(0.0) += k;
+            *seg_factors.entry(c.seg2_id).or_insert(0.0) += k;
+        }
+        let mut max_v = f64::INFINITY;
+        for (seg_id, total_k) in seg_factors {
+            if total_k <= 1e-9 {
+                continue;
+            }
+            if let Some(idx) = self.doc.find_segment_index(seg_id) {
+                let avail = (self.doc.segments[idx].length() - 0.05).max(0.0);
+                let lim = avail / total_k;
+                if lim < max_v {
+                    max_v = lim;
+                }
+            }
+        }
+        if max_v.is_finite() {
+            max_v.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Applies a Radio (fillet) or Chaflán (chamfer) to one or more selected corner vertices in a single undo step.
     fn apply_live_corners(&mut self, corners: &[LiveCornerCandidate], value_mm: f64, chamfer: bool) {
         if corners.is_empty() || !value_mm.is_finite() || value_mm < 0.1 {
             return;
         }
+        let max_v = self.max_batch_live_corner_value(corners, chamfer);
+        let clamped_val = value_mm.min(max_v);
+        if clamped_val < 0.1 {
+            self.status = "No hay espacio suficiente en los segmentos compartidos para aplicar el ajuste.".into();
+            return;
+        }
         self.doc.push_undo();
         let mut applied = 0usize;
         for c in corners {
-            let v = value_mm.min(c.max_radius);
-            if v >= 0.1 {
-                if geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, v, !chamfer).is_ok() {
-                    applied += 1;
-                }
+            if geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, clamped_val, !chamfer).is_ok() {
+                applied += 1;
             }
         }
         if applied == 0 {
@@ -1245,7 +1281,7 @@ impl CadApp {
             let kind_lbl = if chamfer { "Chaflán" } else { "Radio" };
             let sym = if chamfer { "Ch" } else { "R" };
             self.status = format!(
-                "{kind_lbl} aplicado en {applied} vértice(s): {sym} {value_mm:.1} mm."
+                "{kind_lbl} aplicado en {applied} vértice(s): {sym} {clamped_val:.1} mm."
             );
         }
     }
@@ -1329,8 +1365,17 @@ impl CadApp {
         let trim_col = Color32::from_rgba_unmultiplied(0xf4, 0x3f, 0x5e, 150);
         let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
 
+        let max_v = self.max_batch_live_corner_value(corners, self.live_corner_chamfer);
+        let eff_val = value_mm.min(max_v);
+        let at_max = max_v > 0.0 && (max_v - eff_val) < 0.05;
+        let curve_col = if at_max {
+            Color32::from_rgb(0xf4, 0x3f, 0x5e) // Illustrator-style red limit indicator when curves meet
+        } else {
+            cyan
+        };
+
         for c in corners {
-            let r = value_mm.min(c.max_radius);
+            let r = eff_val;
             let v_s = self.cam.world_to_screen(canvas_rect, c.vertex);
             if r < 0.1 {
                 self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
@@ -1350,7 +1395,7 @@ impl CadApp {
             draw_dashed_line(&p, t2_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
 
             if self.live_corner_chamfer {
-                p.line_segment([t1_s, t2_s], Stroke::new(2.4_f32, cyan));
+                p.line_segment([t1_s, t2_s], Stroke::new(2.4_f32, curve_col));
             } else {
                 let d_center = r / c.half_angle.sin();
                 let center = c.vertex.add(c.bisector.scale(d_center));
@@ -1370,7 +1415,7 @@ impl CadApp {
                     let wp = Vec2::new(center.x + r * a.cos(), center.y + r * a.sin());
                     arc_pts.push(self.cam.world_to_screen(canvas_rect, wp));
                 }
-                p.add(egui::Shape::line(arc_pts, Stroke::new(2.4_f32, cyan)));
+                p.add(egui::Shape::line(arc_pts, Stroke::new(2.4_f32, curve_col)));
             }
 
             p.circle_filled(t1_s, 3.5, amber);
@@ -1378,7 +1423,7 @@ impl CadApp {
         }
 
         // Draw anchor handle + badge
-        let r_disp = value_mm.min(anchor.max_radius);
+        let r_disp = eff_val;
         let d_handle = if self.live_corner_chamfer {
             r_disp
         } else {
@@ -1389,8 +1434,8 @@ impl CadApp {
         let h_s = self.cam.world_to_screen(canvas_rect, handle_w);
         draw_dashed_line(&p, v_s, h_s, Stroke::new(1.1_f32, amber), 4.0, 4.0);
         p.circle_filled(h_s, 7.0, bg);
-        p.circle_stroke(h_s, 7.0, Stroke::new(2.0_f32, amber));
-        p.circle_filled(h_s, 2.5, amber);
+        p.circle_stroke(h_s, 7.0, Stroke::new(2.0_f32, if at_max { curve_col } else { amber }));
+        p.circle_filled(h_s, 2.5, if at_max { curve_col } else { amber });
 
         let sym = if self.live_corner_chamfer { "Chaflán" } else { "R" };
         let count_tag = if corners.len() > 1 {
@@ -1398,6 +1443,7 @@ impl CadApp {
         } else {
             String::new()
         };
+        let max_tag = if at_max { " (máx.)" } else { "" };
         let typed_tag = if !self.live_corner_input.is_empty() {
             format!(" [{} · Enter]", self.live_corner_input)
         } else {
@@ -1406,9 +1452,9 @@ impl CadApp {
         p.text(
             h_s + EguiVec2::new(12.0, -10.0),
             Align2::LEFT_BOTTOM,
-            format!("{sym} {value_mm:.1} mm{count_tag}{typed_tag}"),
+            format!("{sym} {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
             FontId::proportional(13.0),
-            amber,
+            if at_max { curve_col } else { amber },
         );
     }
 
@@ -8919,7 +8965,7 @@ impl eframe::App for CadApp {
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line, Tool::Perpendicular,
                     Tool::Pen, Tool::Pencil, Tool::Rect, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
-                    Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
+                    Tool::Extend, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
                 ];
 
@@ -10409,12 +10455,27 @@ impl eframe::App for CadApp {
                             }
                         }
                         if drag.is_dragging && self.live_corner_input.is_empty() {
-                            let max_r = drag
-                                .corners
-                                .iter()
-                                .map(|c| c.max_radius)
-                                .fold(f64::INFINITY, f64::min)
-                                .max(0.0);
+                            // Compute exact batch max accounting for shared segments between adjacent selected corners
+                            let mut seg_factors: HashMap<u64, f64> = HashMap::new();
+                            for c in &drag.corners {
+                                let k = if self.live_corner_chamfer {
+                                    1.0
+                                } else {
+                                    1.0 / c.half_angle.tan().max(1e-6)
+                                };
+                                *seg_factors.entry(c.seg1_id).or_insert(0.0) += k;
+                                *seg_factors.entry(c.seg2_id).or_insert(0.0) += k;
+                            }
+                            let mut max_r = f64::INFINITY;
+                            for (seg_id, total_k) in seg_factors {
+                                if total_k > 1e-9 {
+                                    if let Some(idx) = self.doc.find_segment_index(seg_id) {
+                                        let avail = (self.doc.segments[idx].length() - 0.05).max(0.0);
+                                        max_r = max_r.min(avail / total_k);
+                                    }
+                                }
+                            }
+                            let max_r = if max_r.is_finite() { max_r.max(0.0) } else { 0.0 };
                             let d_bis = self
                                 .last_world_mouse
                                 .sub(drag.anchor.vertex)
