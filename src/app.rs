@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -9,11 +9,14 @@ use crate::geometry;
 use crate::icons;
 use crate::io_cad;
 use crate::library::{self, BoardCode, LibraryState, LIBRARY_CATEGORIES};
-use crate::model::{Camera2D, Dimension, DimensionKind, Document, GuideOrientation, StrokeKind, Vec2};
+use crate::model::{
+    BezierPath, Camera2D, Dimension, DimensionKind, Document, Guide, GuideOrientation, Segment,
+    StrokeKind, TextItem, Vec2,
+};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
-use crate::spatial::{SnapResult, SpatialIndex};
+use crate::spatial::{SnapKind, SnapResult, SpatialIndex};
 use crate::templates::{
     self, B1Params, CatalogCategory, CatalogEntry, CatalogSource, DividerParams, TrayParams,
     TuckBoxParams,
@@ -40,7 +43,6 @@ pub enum Tool {
     Rect,
     Circle,
     Star,
-    Handle,
     StrokeColor,
     Guide,
     Parallel,
@@ -77,7 +79,6 @@ impl Tool {
             Tool::Rect => "Rectángulo",
             Tool::Circle => "Círculo",
             Tool::Star => "Triángulo / Estrella",
-            Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
@@ -116,7 +117,6 @@ impl Tool {
                 | Tool::Rect
                 | Tool::Circle
                 | Tool::Star
-                | Tool::Handle
                 | Tool::StrokeColor
                 | Tool::Parallel
                 | Tool::Mediatriz
@@ -172,7 +172,6 @@ impl Tool {
             Tool::Rect => Color32::from_rgb(0x34, 0xd3, 0x99),
             Tool::Circle => Color32::from_rgb(0xfb, 0x92, 0x3c),
             Tool::Star => Color32::from_rgb(0xfb, 0xbf, 0x24),
-            Tool::Handle => Color32::from_rgb(0xf4, 0x72, 0xb6),
             Tool::StrokeColor => Color32::from_rgb(0xa7, 0x8b, 0xfa),
             Tool::Guide => Color32::from_rgb(0x2d, 0xd4, 0xbf),
             Tool::Parallel => Color32::from_rgb(0x81, 0x8c, 0xf8),
@@ -209,7 +208,6 @@ impl Tool {
             Tool::Rect => "Rectángulo (C×2)",
             Tool::Circle => "Círculo (C) / Rectángulo (C×2) / Triángulo-Estrella (C×3)",
             Tool::Star => "Triángulo / Estrella (C×3)",
-            Tool::Handle => "Asa",
             Tool::StrokeColor => "Trazo/Color",
             Tool::Guide => "Guía",
             Tool::Parallel => "Contorno",
@@ -330,7 +328,6 @@ pub enum Draft {
         base_angle: f64,
         points: usize,
     },
-    HandleStart(Vec2),
     DimStart(Vec2),
     DimFirstVec(u64),
     DimChainStart(Vec2),
@@ -386,6 +383,18 @@ pub enum Draft {
     TangentTraces(Vec<(u64, Vec2)>),
     RulerGuideDrag { horizontal: bool, vertical: bool },
     ParallelRepeat(ParallelRepeatState),
+    ClipboardPickRef { is_cut: bool },
+    ClipboardPaste,
+}
+
+#[derive(Debug, Clone)]
+pub struct CadClipboard {
+    pub ref_point: Vec2,
+    pub segments: Vec<Segment>,
+    pub guides: Vec<Guide>,
+    pub bezier_paths: Vec<BezierPath>,
+    pub dimensions: Vec<Dimension>,
+    pub texts: Vec<TextItem>,
 }
 
 const PALETTE: [([u8; 3], &str); 6] = [
@@ -529,6 +538,7 @@ pub struct CadApp {
     pub mediatriz_mode: MediatrizMode,
     pub parts: PartsState,
     pub library: LibraryState,
+    pub clipboard: Option<CadClipboard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,6 +681,7 @@ impl Default for CadApp {
             mediatriz_mode: MediatrizMode::Guide,
             parts: PartsState::default(),
             library: LibraryState::default(),
+            clipboard: None,
         }
     }
 }
@@ -1825,6 +1836,43 @@ impl CadApp {
             return;
         }
 
+        // Ctrl + A: Seleccionar todo
+        if ctrl && !alt && !shift && ctx.input(|i| i.key_pressed(Key::A)) {
+            self.select_all();
+            return;
+        }
+
+        // Ctrl + C (Copiar) / Ctrl + X (Cortar) con punto de referencia al hacer clic
+        let copy_triggered = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                || (i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::C))
+        });
+        if copy_triggered {
+            self.start_clipboard_pick_ref(false);
+            return;
+        }
+        let cut_triggered = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Cut))
+                || (i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::X))
+        });
+        if cut_triggered {
+            self.start_clipboard_pick_ref(true);
+            return;
+        }
+        let paste_triggered = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                || (i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::V))
+        });
+        if paste_triggered {
+            if self.clipboard.is_some() {
+                self.draft = Some(Draft::ClipboardPaste);
+                self.status = "Pegar (Ctrl+V): haz clic en el punto destino para pegar (Esc / clic der: cancelar).".into();
+            } else {
+                self.status = "Portapapeles vacío. Selecciona elementos y usa Ctrl+C o Ctrl+X primero.".into();
+            }
+            return;
+        }
+
         // Ctrl + P: Imprimir
         if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::P)) {
             self.print_document();
@@ -1995,14 +2043,17 @@ impl CadApp {
             self.doc.push_undo();
             let before_s = self.doc.segments.len();
             let before_g = self.doc.guides.len();
+            let before_b = self.doc.bezier_paths.len();
             let before_d = self.doc.dimensions.len();
             let before_t = self.doc.texts.len();
             self.doc.segments.retain(|s| !self.selected.contains(&s.id));
             self.doc.guides.retain(|g| !self.selected.contains(&g.id));
+            self.doc.bezier_paths.retain(|b| !self.selected.contains(&b.id));
             self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
             self.doc.texts.retain(|t| !self.selected.contains(&t.id));
             let removed = (before_s - self.doc.segments.len())
                 + (before_g - self.doc.guides.len())
+                + (before_b - self.doc.bezier_paths.len())
                 + (before_d - self.doc.dimensions.len())
                 + (before_t - self.doc.texts.len());
             self.selected.clear();
@@ -2066,7 +2117,7 @@ impl CadApp {
                     if txt.len() == 1 && txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == '-') {
                         if matches!(
                             self.draft,
-                            Some(Draft::RectStart(_) | Draft::HandleStart(_) | Draft::LineStart(_))
+                            Some(Draft::RectStart(_) | Draft::LineStart(_))
                         ) {
                             let ch = if txt == "," { "." } else { txt.as_str() };
                             self.xy_dim_input.push_str(ch);
@@ -2605,7 +2656,7 @@ impl CadApp {
 
     fn confirm_active_draft_with_enter(&mut self) {
         match self.draft.clone() {
-            Some(Draft::RectStart(_) | Draft::HandleStart(_)) => {
+            Some(Draft::RectStart(_)) => {
                 self.apply_xy_dim_from_input();
             }
             Some(Draft::StarInner { center, outer_r, base_angle, points }) => {
@@ -2959,10 +3010,213 @@ impl CadApp {
         }
     }
 
+    fn select_all(&mut self) {
+        self.selected.clear();
+        for s in &self.doc.segments {
+            self.selected.insert(s.id);
+        }
+        for g in &self.doc.guides {
+            self.selected.insert(g.id);
+        }
+        for b in &self.doc.bezier_paths {
+            self.selected.insert(b.id);
+        }
+        for d in &self.doc.dimensions {
+            self.selected.insert(d.id);
+        }
+        for t in &self.doc.texts {
+            self.selected.insert(t.id);
+        }
+        self.select_same_color = false;
+        self.status = format!(
+            "Seleccionar todo: {} elemento(s) seleccionado(s). Usa Ctrl+C/Ctrl+X, G para mover o D/Supr para borrar.",
+            self.selected.len()
+        );
+    }
+
+    fn start_clipboard_pick_ref(&mut self, is_cut: bool) {
+        if self.selected.is_empty() {
+            self.status = if is_cut {
+                "Cortar (Ctrl+X): selecciona primero uno o más elementos.".into()
+            } else {
+                "Copiar (Ctrl+C): selecciona primero uno o más elementos.".into()
+            };
+            return;
+        }
+        self.draft = Some(Draft::ClipboardPickRef { is_cut });
+        self.status = if is_cut {
+            "Cortar (Ctrl+X): haz clic cerca del punto de referencia (punto o intersección más cercano). Esc: cancelar.".into()
+        } else {
+            "Copiar (Ctrl+C): haz clic cerca del punto de referencia (punto o intersección más cercano). Esc: cancelar.".into()
+        };
+    }
+
+    fn commit_clipboard_at(&mut self, world_raw: Vec2, is_cut: bool) {
+        let (ref_point, kind) = self
+            .spatial
+            .nearest_reference_point(&self.doc, world_raw)
+            .map(|(p, k)| (p, Some(k)))
+            .unwrap_or((world_raw, None));
+
+        let segments: Vec<Segment> = self
+            .doc
+            .segments
+            .iter()
+            .filter(|s| self.selected.contains(&s.id))
+            .cloned()
+            .collect();
+        let guides: Vec<Guide> = self
+            .doc
+            .guides
+            .iter()
+            .filter(|g| self.selected.contains(&g.id))
+            .cloned()
+            .collect();
+        let bezier_paths: Vec<BezierPath> = self
+            .doc
+            .bezier_paths
+            .iter()
+            .filter(|b| self.selected.contains(&b.id))
+            .cloned()
+            .collect();
+        let dimensions: Vec<Dimension> = self
+            .doc
+            .dimensions
+            .iter()
+            .filter(|d| self.selected.contains(&d.id))
+            .cloned()
+            .collect();
+        let texts: Vec<TextItem> = self
+            .doc
+            .texts
+            .iter()
+            .filter(|t| self.selected.contains(&t.id))
+            .cloned()
+            .collect();
+
+        let total = segments.len() + guides.len() + bezier_paths.len() + dimensions.len() + texts.len();
+        if total == 0 {
+            self.draft = None;
+            self.status = "No hay elementos seleccionados para copiar/cortar.".into();
+            return;
+        }
+
+        self.clipboard = Some(CadClipboard {
+            ref_point,
+            segments,
+            guides,
+            bezier_paths,
+            dimensions,
+            texts,
+        });
+
+        if is_cut {
+            self.doc.push_undo();
+            self.doc.segments.retain(|s| !self.selected.contains(&s.id));
+            self.doc.guides.retain(|g| !self.selected.contains(&g.id));
+            self.doc.bezier_paths.retain(|b| !self.selected.contains(&b.id));
+            self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+            self.doc.texts.retain(|t| !self.selected.contains(&t.id));
+            self.selected.clear();
+            self.doc.mark_changed();
+        }
+
+        self.draft = None;
+        let kind_lbl = match kind {
+            Some(SnapKind::Intersection) => "intersección",
+            Some(SnapKind::Endpoint) => "punto",
+            _ => "cursor",
+        };
+        let action_lbl = if is_cut { "Cortados" } else { "Copiados" };
+        self.status = format!(
+            "{action_lbl} {total} elemento(s) con referencia en {kind_lbl} ({:.1}, {:.1}). Pulsa Ctrl+V para pegar.",
+            ref_point.x, ref_point.y
+        );
+    }
+
+    fn paste_clipboard_at(&mut self, target_pt: Vec2) {
+        let Some(clip) = self.clipboard.clone() else {
+            self.draft = None;
+            return;
+        };
+        let delta = target_pt.sub(clip.ref_point);
+        self.doc.push_undo();
+        let mut new_selected = HashSet::new();
+        let mut group_remap: HashMap<u64, u64> = HashMap::new();
+
+        for mut s in clip.segments {
+            s.id = self.doc.alloc_id();
+            s.p1 = s.p1.add(delta);
+            s.p2 = s.p2.add(delta);
+            if let Some(old_gid) = s.group_id {
+                let new_gid = *group_remap.entry(old_gid).or_insert_with(|| self.doc.alloc_id());
+                s.group_id = Some(new_gid);
+            }
+            new_selected.insert(s.id);
+            self.doc.segments.push(s);
+        }
+        for mut g in clip.guides {
+            g.id = self.doc.alloc_id();
+            g.orientation = geometry::translate_guide(g.orientation, delta.x, delta.y);
+            new_selected.insert(g.id);
+            self.doc.guides.push(g);
+        }
+        for mut bp in clip.bezier_paths {
+            bp.id = self.doc.alloc_id();
+            for n in &mut bp.nodes {
+                n.anchor = n.anchor.add(delta);
+                if let Some(hi) = &mut n.handle_in {
+                    *hi = hi.add(delta);
+                }
+                if let Some(ho) = &mut n.handle_out {
+                    *ho = ho.add(delta);
+                }
+            }
+            new_selected.insert(bp.id);
+            self.doc.bezier_paths.push(bp);
+        }
+        for mut d in clip.dimensions {
+            d.id = self.doc.alloc_id();
+            d.p1 = d.p1.add(delta);
+            d.p2 = d.p2.add(delta);
+            if let Some(tp) = &mut d.text_pos {
+                *tp = tp.add(delta);
+            }
+            if let DimensionKind::Angle { vertex, .. } = &mut d.kind {
+                *vertex = vertex.add(delta);
+            }
+            new_selected.insert(d.id);
+            self.doc.dimensions.push(d);
+        }
+        for mut t in clip.texts {
+            t.id = self.doc.alloc_id();
+            t.pos = t.pos.add(delta);
+            new_selected.insert(t.id);
+            self.doc.texts.push(t);
+        }
+
+        let pasted = new_selected.len();
+        self.selected = new_selected;
+        self.doc.mark_changed();
+        self.draft = None;
+        self.status = format!(
+            "Pegados {pasted} elemento(s) en ({:.1}, {:.1}). Pulsa Ctrl+V para pegar otra copia.",
+            target_pt.x, target_pt.y
+        );
+    }
+
     fn handle_canvas_click(&mut self, world_raw: Vec2, world_snap: Vec2, hit_tol: f64, ctrl: bool, shift: bool) {
         self.typed_buf.clear();
         self.star_wheel_accum = 0.0;
         self.last_f_seg = None;
+        if let Some(Draft::ClipboardPickRef { is_cut }) = self.draft {
+            self.commit_clipboard_at(world_raw, is_cut);
+            return;
+        }
+        if matches!(self.draft, Some(Draft::ClipboardPaste)) {
+            self.paste_clipboard_at(world_snap);
+            return;
+        }
         if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
             let target = geometry::quantize_vec2_half_mm(world_raw);
             if self.doc.dimensions.iter().any(|d| d.id == dim_id) {
@@ -3318,29 +3572,6 @@ impl CadApp {
                             self.star_points
                         );
                     }
-                }
-            }
-            Tool::Handle => {
-                if let Some(Draft::HandleStart(start)) = self.draft {
-                    let col = self.current_stroke_color();
-                    self.doc.push_undo();
-                    match geometry::add_handle(&mut self.doc, start, world_snap, None, self.active_kind, col) {
-                        Ok(_) => {
-                            self.draft = None;
-                            self.xy_dim_input.clear();
-                            self.xy_dim_focus = false;
-                            self.status = "Asa creada.".into();
-                        }
-                        Err(e) => {
-                            self.doc.undo();
-                            self.status = e;
-                        }
-                    }
-                } else {
-                    self.draft = Some(Draft::HandleStart(world_snap));
-                    self.xy_dim_input.clear();
-                    self.xy_dim_focus = true;
-                    self.status = "1ª esquina del asa fijada. Escribe dimensiones X Y (ej: 90 25) + Enter o haz 2º clic.".into();
                 }
             }
             Tool::Dimension => match self.dim_mode {
@@ -4772,13 +5003,13 @@ impl CadApp {
                     if tangent_hit.is_some() { Color32::from_rgb(0xf0, 0xab, 0xfc) } else { Color32::WHITE },
                 );
             }
-            Draft::RectStart(start) | Draft::HandleStart(start) => {
+            Draft::RectStart(start) => {
                 let mut end = if let Some((x, y)) = geometry::parse_xy_pair(&self.xy_dim_input) {
                     self.compute_xy_rect_end(*start, x, y)
                 } else {
                     world_cur
                 };
-                if shift && matches!(draft, Draft::RectStart(_)) && geometry::parse_xy_pair(&self.xy_dim_input).is_none() {
+                if shift && geometry::parse_xy_pair(&self.xy_dim_input).is_none() {
                     let d = end.sub(*start);
                     let side = d.x.abs().max(d.y.abs());
                     end = Vec2::new(
@@ -5732,6 +5963,80 @@ impl CadApp {
                     );
                 }
             }
+            Draft::ClipboardPickRef { is_cut } => {
+                let accent = if *is_cut {
+                    Color32::from_rgb(0xf4, 0x3f, 0x5e)
+                } else {
+                    Color32::from_rgb(0x38, 0xbd, 0xf8)
+                };
+                let cur_s = self.cam.world_to_screen(canvas_rect, self.last_world_mouse);
+                let ref_s = self.cam.world_to_screen(canvas_rect, world_cur);
+                draw_dashed_line(&p, cur_s, ref_s, Stroke::new(1.4_f32, accent), 5.0, 4.0);
+                p.circle_stroke(ref_s, 10.0, Stroke::new(2.0_f32, accent));
+                p.circle_filled(ref_s, 3.8, Color32::WHITE);
+                let ch = 14.0_f32;
+                p.line_segment(
+                    [Pos2::new(ref_s.x - ch, ref_s.y), Pos2::new(ref_s.x + ch, ref_s.y)],
+                    Stroke::new(1.4_f32, accent),
+                );
+                p.line_segment(
+                    [Pos2::new(ref_s.x, ref_s.y - ch), Pos2::new(ref_s.x, ref_s.y + ch)],
+                    Stroke::new(1.4_f32, accent),
+                );
+                let kind_txt = match self.last_snap.kind {
+                    Some(SnapKind::Intersection) => "Intersección",
+                    Some(SnapKind::Endpoint) => "Punto",
+                    _ => "Cursor",
+                };
+                let verb = if *is_cut { "Cortar" } else { "Copiar" };
+                p.text(
+                    ref_s + EguiVec2::new(14.0, -12.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("Ref. {verb}: {kind_txt} ({:.1}, {:.1})", world_cur.x, world_cur.y),
+                    FontId::proportional(12.5),
+                    accent,
+                );
+            }
+            Draft::ClipboardPaste => {
+                if let Some(clip) = &self.clipboard {
+                    let delta = world_cur.sub(clip.ref_point);
+                    for s in &clip.segments {
+                        let a = self.cam.world_to_screen(canvas_rect, s.p1.add(delta));
+                        let b = self.cam.world_to_screen(canvas_rect, s.p2.add(delta));
+                        draw_dashed_line(&p, a, b, Stroke::new(1.8_f32, cyan), 6.0, 4.0);
+                    }
+                    for g in &clip.guides {
+                        let shifted = Guide {
+                            id: 0,
+                            orientation: geometry::translate_guide(g.orientation, delta.x, delta.y),
+                        };
+                        let (p0, v) = shifted.line_def();
+                        let s0 = self.cam.world_to_screen(canvas_rect, p0);
+                        let dir = EguiVec2::new(v.x as f32, -(v.y as f32));
+                        draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.5_f32, cyan), 7.0, 5.0);
+                    }
+                    for d in &clip.dimensions {
+                        let (a_w, b_w) = d.line_endpoints();
+                        let a = self.cam.world_to_screen(canvas_rect, a_w.add(delta));
+                        let b = self.cam.world_to_screen(canvas_rect, b_w.add(delta));
+                        draw_dashed_line(&p, a, b, Stroke::new(1.5_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)), 5.0, 4.0);
+                    }
+                    for t in &clip.texts {
+                        let ts = self.cam.world_to_screen(canvas_rect, t.pos.add(delta));
+                        p.text(ts, Align2::LEFT_BOTTOM, &t.content, FontId::proportional(12.0), cyan);
+                    }
+                    let target_s = self.cam.world_to_screen(canvas_rect, world_cur);
+                    p.circle_stroke(target_s, 7.0, Stroke::new(2.0_f32, cyan));
+                    p.circle_filled(target_s, 3.0, Color32::WHITE);
+                    p.text(
+                        target_s + EguiVec2::new(12.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        "Clic: pegar aquí · Esc: cancelar",
+                        FontId::proportional(12.5),
+                        cyan,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -6011,35 +6316,6 @@ impl CadApp {
                         self.xy_dim_focus = false;
                         self.status = format!(
                             "Rectángulo {:.1} × {:.1} mm creado.",
-                            (end.x - start.x).abs(),
-                            (end.y - start.y).abs()
-                        );
-                    }
-                    Err(e) => {
-                        self.doc.undo();
-                        self.status = e;
-                    }
-                }
-            }
-            Some(Draft::HandleStart(start)) => {
-                let Some((raw_x, raw_y)) = geometry::parse_xy_pair(&self.xy_dim_input) else {
-                    self.status = "Introduce dimensiones X Y separadas por un espacio (ej: 90 25).".into();
-                    return;
-                };
-                if raw_x.abs() < 0.1 || raw_y.abs() < 0.1 {
-                    self.status = "Las dimensiones X e Y deben ser distintas de 0 (ej: 90 25).".into();
-                    return;
-                }
-                let end = self.compute_xy_rect_end(start, raw_x, raw_y);
-                let col = self.current_stroke_color();
-                self.doc.push_undo();
-                match geometry::add_handle(&mut self.doc, start, end, None, self.active_kind, col) {
-                    Ok(_) => {
-                        self.draft = None;
-                        self.xy_dim_input.clear();
-                        self.xy_dim_focus = false;
-                        self.status = format!(
-                            "Asa {:.1} × {:.1} mm creada.",
                             (end.x - start.x).abs(),
                             (end.y - start.y).abs()
                         );
@@ -7436,6 +7712,340 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    ui.add_space(4.0);
+                    // --- HERRAMIENTAS ESPECIALES (a la derecha de 2D / 2D+3D / 3D) ---
+                    let special_frame = egui::Frame::NONE
+                        .fill(if light {
+                            Color32::from_rgb(0xee, 0xf2, 0xff)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0x43, 0x38, 0xca, 28)
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if light {
+                                Color32::from_rgb(0xa5, 0xb4, 0xfc)
+                            } else {
+                                Color32::from_rgba_unmultiplied(0x81, 0x8c, 0xf8, 120)
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 2));
+
+                    special_frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                            ui.label(
+                                RichText::new("✦ ESPECIALES")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if light {
+                                        Color32::from_rgb(0x43, 0x38, 0xca)
+                                    } else {
+                                        Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                    }),
+                            );
+
+                            let special_pill = |ui: &mut egui::Ui, label: &str, active: bool, tip: &str| -> egui::Response {
+                                let fill = if active {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else if light {
+                                    Color32::from_rgb(0x4f, 0x46, 0xe5)
+                                } else {
+                                    Color32::from_rgb(0x31, 0x2e, 0x81)
+                                };
+                                let stroke = if active {
+                                    Stroke::new(1.5_f32, Color32::from_rgb(0x7d, 0xd3, 0xfc))
+                                } else {
+                                    Stroke::new(1.1_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label).size(11.5).strong().color(Color32::WHITE),
+                                )
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .min_size(EguiVec2::new(0.0, 24.0));
+                                ui.add(btn).on_hover_text(tip)
+                            };
+
+                            // 1. Calcular Hendidos
+                            {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(142.0, 24.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let fill = if hovered {
+                                    Color32::from_rgb(0x63, 0x66, 0xf1)
+                                } else if light {
+                                    Color32::from_rgb(0x4f, 0x46, 0xe5)
+                                } else {
+                                    Color32::from_rgb(0x37, 0x30, 0xa3)
+                                };
+                                let border = if hovered {
+                                    Stroke::new(1.5_f32, Color32::from_rgb(0xfb, 0xbf, 0x24))
+                                } else {
+                                    Stroke::new(1.2_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 12.0, fill);
+                                p.rect_stroke(rect, 12.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.min.x + 16.0, rect.center().y),
+                                    EguiVec2::splat(15.0),
+                                );
+                                icons::draw_calc_folds_icon(p, icon_rect);
+                                p.text(
+                                    Pos2::new(rect.min.x + 29.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "Calcular Hendidos",
+                                    FontId::proportional(11.5),
+                                    Color32::WHITE,
+                                );
+
+                                if resp
+                                    .on_hover_text(
+                                        "Analiza el troquel y clasifica automáticamente líneas de corte (azul) y hendidos/dobleces (rojo)",
+                                    )
+                                    .clicked()
+                                {
+                                    let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
+                                    self.selected.clear();
+                                    self.cam_3d.auto_fitted = false;
+                                    self.status = format!(
+                                        "Calcular Hendidos: {cuts} líneas de corte (azul) y {folds} hendidos (rojo) detectados."
+                                    );
+                                }
+                            }
+
+                            // 2. Elegir Base (herramienta separada)
+                            if special_pill(
+                                ui,
+                                if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
+                                self.picking_base,
+                                "Haz clic dentro de cualquier cara cerrada para fijarla como BASE del plegado 3D",
+                            )
+                            .clicked()
+                            {
+                                self.picking_base = !self.picking_base;
+                                if self.picking_base {
+                                    self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
+                                }
+                            }
+
+                            // 3. Apoyo (herramienta separada)
+                            if special_pill(
+                                ui,
+                                "Apoyo",
+                                false,
+                                "Restablece el apoyo automático a la cara principal del troquel",
+                            )
+                            .clicked()
+                            {
+                                self.picking_base = false;
+                                self.preferred_base_pt = None;
+                                self.planar.revision = 0;
+                                self.cam_3d.auto_fitted = false;
+                                self.status = "Apoyo automático restablecido a la cara principal.".into();
+                            }
+
+                            // 4. Girar troquel 90°
+                            if special_pill(
+                                ui,
+                                "Girar 90°",
+                                false,
+                                "Gira el troquel completo 90° en el lienzo",
+                            )
+                            .clicked()
+                            {
+                                self.rotate_dieline_90();
+                            }
+
+                            // 5. Doblaje 3D (popup)
+                            {
+                                let popup_id = ui.make_persistent_id("special_doblaje_3d_popup");
+                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                                let resp = special_pill(
+                                    ui,
+                                    &format!("Doblaje 3D ({:.0}%)", self.fold_progress * 100.0),
+                                    is_open || self.fold_animating,
+                                    "Controles de plegado 3D, material, grosor y exportación GLB/OBJ",
+                                );
+                                if resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                }
+                                egui::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &resp,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(210.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).strong());
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let play_lbl = if self.fold_animating { "Pausa" } else { "Animar" };
+                                                if ui.small_button(play_lbl).clicked() {
+                                                    self.fold_animating = !self.fold_animating;
+                                                    if self.fold_animating && self.view_mode == ViewMode::Mode2D {
+                                                        self.view_mode = ViewMode::Split;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        if ui.add(egui::Slider::new(&mut self.fold_progress, 0.0..=1.2).show_value(false)).changed() {
+                                            if self.view_mode == ViewMode::Mode2D {
+                                                self.view_mode = ViewMode::Split;
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            for mat in [BoardMaterial::Kraft, BoardMaterial::White, BoardMaterial::DarkGray] {
+                                                let active = self.board_material == mat;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(mat.label()).size(11.5).color(if active { Color32::WHITE } else { text_muted }),
+                                                )
+                                                .fill(if active { Color32::from_rgb(0x02, 0x84, 0xc7) } else { btn_bg });
+                                                if ui.add_sized([62.0, 23.0], btn).clicked() {
+                                                    self.board_material = mat;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        wheel_f64(ui, "Grosor (mm)", &mut self.board_thickness_mm, 0.5, 0.3, 10.0);
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. GLB")).clicked() {
+                                                ui.memory_mut(|m| m.close_popup());
+                                                self.action_export_glb();
+                                            }
+                                            if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. OBJ")).clicked() {
+                                                ui.memory_mut(|m| m.close_popup());
+                                                self.action_export_obj();
+                                            }
+                                        });
+                                    },
+                                );
+                            }
+
+                            // 6. Áreas (popup)
+                            {
+                                let popup_id = ui.make_persistent_id("special_areas_popup");
+                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                                let resp = special_pill(
+                                    ui,
+                                    "Áreas",
+                                    is_open || self.show_area_names,
+                                    "Mostrar nombres de áreas y ajustar tamaño de etiqueta",
+                                );
+                                if resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                }
+                                egui::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &resp,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(185.0);
+                                        ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
+                                        ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).text("Tamaño"));
+                                    },
+                                );
+                            }
+
+                            // 7. Piezas (popup)
+                            {
+                                let popup_id = ui.make_persistent_id("special_piezas_popup");
+                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                                let resp = special_pill(
+                                    ui,
+                                    "Piezas",
+                                    is_open,
+                                    "Guardar selección como pieza reutilizable o insertar piezas guardadas",
+                                );
+                                if resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                }
+                                egui::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &resp,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(195.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.piece_name_input)
+                                                .desired_width(180.0)
+                                                .hint_text("Nombre de pieza..."),
+                                        );
+                                        if ui.add_sized([184.0, 24.0], egui::Button::new("Guardar selección")).clicked() {
+                                            self.action_save_selected_piece();
+                                        }
+                                        if !self.saved_pieces.is_empty() {
+                                            ui.separator();
+                                            let mut insert_req: Option<(String, PathBuf)> = None;
+                                            for (pname, ppath) in &self.saved_pieces {
+                                                if ui.add_sized([184.0, 22.0], egui::Button::new(format!("+ {pname}"))).clicked() {
+                                                    insert_req = Some((pname.clone(), ppath.clone()));
+                                                }
+                                            }
+                                            if let Some((pname, ppath)) = insert_req {
+                                                ui.memory_mut(|m| m.close_popup());
+                                                self.action_insert_piece(&pname, &ppath);
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+
+                            // 8. Imagen overlay controls (only shown when an artwork image is loaded)
+                            if self.artwork.is_some() {
+                                let popup_id = ui.make_persistent_id("special_artwork_popup");
+                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                                let resp = special_pill(
+                                    ui,
+                                    "Imagen",
+                                    is_open,
+                                    "Ajustar visibilidad, opacidad y ancho de la imagen de referencia",
+                                );
+                                if resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                }
+                                let mut remove_art = false;
+                                egui::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &resp,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(195.0);
+                                        if let Some(art) = &mut self.artwork {
+                                            ui.horizontal(|ui| {
+                                                ui.checkbox(&mut art.visible, "Visible");
+                                                if ui.small_button("Quitar").clicked() {
+                                                    remove_art = true;
+                                                }
+                                            });
+                                            ui.add(egui::Slider::new(&mut art.opacity, 0.05..=1.0).text("Opacidad"));
+                                            let old_w = art.width_mm.max(1.0);
+                                            let mut new_w = old_w;
+                                            if wheel_f64(ui, "Ancho mm", &mut new_w, 5.0, 10.0, 4000.0) {
+                                                let ratio = new_w / old_w;
+                                                art.width_mm = new_w;
+                                                art.height_mm *= ratio;
+                                            }
+                                        }
+                                    },
+                                );
+                                if remove_art {
+                                    self.artwork = None;
+                                }
+                            }
+                        });
+                    });
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -7456,7 +8066,7 @@ impl eframe::App for CadApp {
                 ui.add_space(4.0);
                 let all_tools = [
                     Tool::Select, Tool::Transform, Tool::Move, Tool::Stretch, Tool::Dimension, Tool::Text, Tool::Line, Tool::Perpendicular,
-                    Tool::Pen, Tool::Pencil, Tool::Circle, Tool::Handle, Tool::StrokeColor, Tool::Parallel,
+                    Tool::Pen, Tool::Pencil, Tool::Circle, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Chamfer, Tool::Fillet, Tool::Scale, Tool::Erase,
                     Tool::ErasePartial, Tool::Zoom,
@@ -7644,340 +8254,6 @@ impl eframe::App for CadApp {
                     }
                     });
                 });
-
-                // --- HERRAMIENTAS ESPECIALES (estética diferenciada) ---
-                ui.add_space(4.0);
-                let special_frame = egui::Frame::NONE
-                    .fill(if light {
-                        Color32::from_rgb(0xee, 0xf2, 0xff)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0x43, 0x38, 0xca, 28)
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if light {
-                            Color32::from_rgb(0xa5, 0xb4, 0xfc)
-                        } else {
-                            Color32::from_rgba_unmultiplied(0x81, 0x8c, 0xf8, 120)
-                        },
-                    ))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 4));
-
-                special_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(7.0, 0.0);
-                        ui.label(
-                            RichText::new("✦ ESPECIALES")
-                                .size(10.5)
-                                .strong()
-                                .color(if light {
-                                    Color32::from_rgb(0x43, 0x38, 0xca)
-                                } else {
-                                    Color32::from_rgb(0xfb, 0xbf, 0x24)
-                                }),
-                        );
-
-                        let special_pill = |ui: &mut egui::Ui, label: &str, active: bool, tip: &str| -> egui::Response {
-                            let fill = if active {
-                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                            } else if light {
-                                Color32::from_rgb(0x4f, 0x46, 0xe5)
-                            } else {
-                                Color32::from_rgb(0x31, 0x2e, 0x81)
-                            };
-                            let stroke = if active {
-                                Stroke::new(1.5_f32, Color32::from_rgb(0x7d, 0xd3, 0xfc))
-                            } else {
-                                Stroke::new(1.1_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(11.8).strong().color(Color32::WHITE),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(egui::CornerRadius::same(13))
-                            .min_size(EguiVec2::new(0.0, 26.0));
-                            ui.add(btn).on_hover_text(tip)
-                        };
-
-                        // 1. Calcular Hendidos
-                        {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                EguiVec2::new(148.0, 26.0),
-                                egui::Sense::click(),
-                            );
-                            let hovered = resp.hovered();
-                            let fill = if hovered {
-                                Color32::from_rgb(0x63, 0x66, 0xf1)
-                            } else if light {
-                                Color32::from_rgb(0x4f, 0x46, 0xe5)
-                            } else {
-                                Color32::from_rgb(0x37, 0x30, 0xa3)
-                            };
-                            let border = if hovered {
-                                Stroke::new(1.5_f32, Color32::from_rgb(0xfb, 0xbf, 0x24))
-                            } else {
-                                Stroke::new(1.2_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
-                            };
-                            let p = ui.painter();
-                            p.rect_filled(rect, 13.0, fill);
-                            p.rect_stroke(rect, 13.0, border, egui::StrokeKind::Inside);
-
-                            let icon_rect = Rect::from_center_size(
-                                Pos2::new(rect.min.x + 17.0, rect.center().y),
-                                EguiVec2::splat(16.0),
-                            );
-                            icons::draw_calc_folds_icon(p, icon_rect);
-                            p.text(
-                                Pos2::new(rect.min.x + 31.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                "Calcular Hendidos",
-                                FontId::proportional(12.0),
-                                Color32::WHITE,
-                            );
-
-                            if resp
-                                .on_hover_text(
-                                    "Analiza el troquel y clasifica automáticamente líneas de corte (azul) y hendidos/dobleces (rojo)",
-                                )
-                                .clicked()
-                            {
-                                let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
-                                self.selected.clear();
-                                self.cam_3d.auto_fitted = false;
-                                self.status = format!(
-                                    "Calcular Hendidos: {cuts} líneas de corte (azul) y {folds} hendidos (rojo) detectados."
-                                );
-                            }
-                        }
-
-                        // 2. Elegir Base (herramienta separada)
-                        if special_pill(
-                            ui,
-                            if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
-                            self.picking_base,
-                            "Haz clic dentro de cualquier cara cerrada para fijarla como BASE del plegado 3D",
-                        )
-                        .clicked()
-                        {
-                            self.picking_base = !self.picking_base;
-                            if self.picking_base {
-                                self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
-                            }
-                        }
-
-                        // 3. Apoyo (herramienta separada)
-                        if special_pill(
-                            ui,
-                            "Apoyo",
-                            false,
-                            "Restablece el apoyo automático a la cara principal del troquel",
-                        )
-                        .clicked()
-                        {
-                            self.picking_base = false;
-                            self.preferred_base_pt = None;
-                            self.planar.revision = 0;
-                            self.cam_3d.auto_fitted = false;
-                            self.status = "Apoyo automático restablecido a la cara principal.".into();
-                        }
-
-                        // 4. Girar troquel 90°
-                        if special_pill(
-                            ui,
-                            "Girar 90°",
-                            false,
-                            "Gira el troquel completo 90° en el lienzo",
-                        )
-                        .clicked()
-                        {
-                            self.rotate_dieline_90();
-                        }
-
-                        // 5. Doblaje 3D (popup)
-                        {
-                            let popup_id = ui.make_persistent_id("special_doblaje_3d_popup");
-                            let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                            let resp = special_pill(
-                                ui,
-                                &format!("Doblaje 3D ({:.0}%)", self.fold_progress * 100.0),
-                                is_open || self.fold_animating,
-                                "Controles de plegado 3D, material, grosor y exportación GLB/OBJ",
-                            );
-                            if resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &resp,
-                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                |ui| {
-                                    ui.set_min_width(210.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).strong());
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let play_lbl = if self.fold_animating { "Pausa" } else { "Animar" };
-                                            if ui.small_button(play_lbl).clicked() {
-                                                self.fold_animating = !self.fold_animating;
-                                                if self.fold_animating && self.view_mode == ViewMode::Mode2D {
-                                                    self.view_mode = ViewMode::Split;
-                                                }
-                                            }
-                                        });
-                                    });
-                                    if ui.add(egui::Slider::new(&mut self.fold_progress, 0.0..=1.2).show_value(false)).changed() {
-                                        if self.view_mode == ViewMode::Mode2D {
-                                            self.view_mode = ViewMode::Split;
-                                        }
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        for mat in [BoardMaterial::Kraft, BoardMaterial::White, BoardMaterial::DarkGray] {
-                                            let active = self.board_material == mat;
-                                            let btn = egui::Button::new(
-                                                RichText::new(mat.label()).size(11.5).color(if active { Color32::WHITE } else { text_muted }),
-                                            )
-                                            .fill(if active { Color32::from_rgb(0x02, 0x84, 0xc7) } else { btn_bg });
-                                            if ui.add_sized([62.0, 23.0], btn).clicked() {
-                                                self.board_material = mat;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    wheel_f64(ui, "Grosor (mm)", &mut self.board_thickness_mm, 0.5, 0.3, 10.0);
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. GLB")).clicked() {
-                                            ui.memory_mut(|m| m.close_popup());
-                                            self.action_export_glb();
-                                        }
-                                        if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. OBJ")).clicked() {
-                                            ui.memory_mut(|m| m.close_popup());
-                                            self.action_export_obj();
-                                        }
-                                    });
-                                },
-                            );
-                        }
-
-                        // 6. Áreas (popup)
-                        {
-                            let popup_id = ui.make_persistent_id("special_areas_popup");
-                            let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                            let resp = special_pill(
-                                ui,
-                                "Áreas",
-                                is_open || self.show_area_names,
-                                "Mostrar nombres de áreas y ajustar tamaño de etiqueta",
-                            );
-                            if resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &resp,
-                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                |ui| {
-                                    ui.set_min_width(185.0);
-                                    ui.checkbox(&mut self.show_area_names, "Nombres de áreas");
-                                    ui.add(egui::Slider::new(&mut self.area_name_size, 8.0..=24.0).text("Tamaño"));
-                                },
-                            );
-                        }
-
-                        // 7. Piezas (popup)
-                        {
-                            let popup_id = ui.make_persistent_id("special_piezas_popup");
-                            let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                            let resp = special_pill(
-                                ui,
-                                "Piezas",
-                                is_open,
-                                "Guardar selección como pieza reutilizable o insertar piezas guardadas",
-                            );
-                            if resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &resp,
-                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                |ui| {
-                                    ui.set_min_width(195.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.piece_name_input)
-                                            .desired_width(180.0)
-                                            .hint_text("Nombre de pieza..."),
-                                    );
-                                    if ui.add_sized([184.0, 24.0], egui::Button::new("Guardar selección")).clicked() {
-                                        self.action_save_selected_piece();
-                                    }
-                                    if !self.saved_pieces.is_empty() {
-                                        ui.separator();
-                                        let mut insert_req: Option<(String, PathBuf)> = None;
-                                        for (pname, ppath) in &self.saved_pieces {
-                                            if ui.add_sized([184.0, 22.0], egui::Button::new(format!("+ {pname}"))).clicked() {
-                                                insert_req = Some((pname.clone(), ppath.clone()));
-                                            }
-                                        }
-                                        if let Some((pname, ppath)) = insert_req {
-                                            ui.memory_mut(|m| m.close_popup());
-                                            self.action_insert_piece(&pname, &ppath);
-                                        }
-                                    }
-                                },
-                            );
-                        }
-
-                        // 8. Imagen overlay controls (only shown when an artwork image is loaded)
-                        if self.artwork.is_some() {
-                            let popup_id = ui.make_persistent_id("special_artwork_popup");
-                            let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                            let resp = special_pill(
-                                ui,
-                                "Imagen",
-                                is_open,
-                                "Ajustar visibilidad, opacidad y ancho de la imagen de referencia",
-                            );
-                            if resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            let mut remove_art = false;
-                            egui::popup_below_widget(
-                                ui,
-                                popup_id,
-                                &resp,
-                                egui::PopupCloseBehavior::CloseOnClickOutside,
-                                |ui| {
-                                    ui.set_min_width(195.0);
-                                    if let Some(art) = &mut self.artwork {
-                                        ui.horizontal(|ui| {
-                                            ui.checkbox(&mut art.visible, "Visible");
-                                            if ui.small_button("Quitar").clicked() {
-                                                remove_art = true;
-                                            }
-                                        });
-                                        ui.add(egui::Slider::new(&mut art.opacity, 0.05..=1.0).text("Opacidad"));
-                                        let old_w = art.width_mm.max(1.0);
-                                        let mut new_w = old_w;
-                                        if wheel_f64(ui, "Ancho mm", &mut new_w, 5.0, 10.0, 4000.0) {
-                                            let ratio = new_w / old_w;
-                                            art.width_mm = new_w;
-                                            art.height_mm *= ratio;
-                                        }
-                                    }
-                                },
-                            );
-                            if remove_art {
-                                self.artwork = None;
-                            }
-                        }
-                    });
-                });
             });
 
         // ====================================================================
@@ -7999,7 +8275,7 @@ impl eframe::App for CadApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let hint = match self.tool {
-                        Tool::Select => "Clic: trazo · Mismo color: selecciona todos los del color · Tab: alterna Azul/Rojo · D: borra selección · Z: zoom rápido · Q: encuadrar todo.",
+                        Tool::Select => "Clic: trazo · Ctrl+A: todo · Ctrl+C/X: copiar/cortar con punto ref. · Ctrl+V: pegar · Tab: Azul/Rojo · D: borrar · Z: zoom · Q: encuadrar.",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
@@ -8261,6 +8537,9 @@ impl eframe::App for CadApp {
                                         "Mismo color cancelado.".into()
                                     };
                                 }
+                            }
+                            if opt_action_btn(ui, "Seleccionar todo", Color32::from_rgb(0x4f, 0x46, 0xe5)) {
+                                self.select_all();
                             }
                             if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
                                 self.selected.clear();
@@ -8695,43 +8974,6 @@ impl eframe::App for CadApp {
                                     .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xfd, 0xe6, 0x8a) }),
                             );
                         }
-                        Tool::Handle => {
-                            if matches!(self.draft, Some(Draft::HandleStart(_))) {
-                                ui.label(
-                                    RichText::new("Dimensiones X Y (mm):")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(if light { Color32::from_rgb(0xbe, 0x18, 0x5d) } else { Color32::from_rgb(0xf9, 0xa8, 0xd4) }),
-                                );
-                                let te = ui.add(
-                                    egui::TextEdit::singleline(&mut self.xy_dim_input)
-                                        .desired_width(150.0)
-                                        .font(FontId::proportional(14.5))
-                                        .hint_text("ej: 90 25"),
-                                );
-                                if self.xy_dim_focus {
-                                    te.request_focus();
-                                    self.xy_dim_focus = false;
-                                }
-                                let enter_pressed = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-                                if enter_pressed || opt_action_btn(ui, "Aplicar (Enter)", Color32::from_rgb(0xdb, 0x27, 0x77)) {
-                                    self.apply_xy_dim_from_input();
-                                }
-                                if esc_pressed || opt_action_btn(ui, "Cancelar", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
-                                    self.draft = None;
-                                    self.xy_dim_input.clear();
-                                    self.xy_dim_focus = false;
-                                    self.status = "Asa cancelada.".into();
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new("1º clic en una esquina · luego escribe X Y (ej: 90 25) + Enter o haz 2º clic")
-                                        .size(13.5)
-                                        .color(if light { Color32::from_rgb(0x33, 0x41, 0x55) } else { Color32::from_rgb(0xf9, 0xa8, 0xd4) }),
-                                );
-                            }
-                        }
                         Tool::Parallel => {
                             if wheel_f64(ui, "Distancia (mm)", &mut self.parallel_dist_mm, 1.0, 0.5, 5000.0) {
                                 self.parallel_use_dist = true;
@@ -9134,7 +9376,15 @@ impl eframe::App for CadApp {
                 if let Some(sp) = self.last_screen_mouse {
                     let raw = self.cam.screen_to_world(canvas_rect, sp);
                     self.last_world_mouse = raw;
-                    self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. })) {
+                        if let Some((pt, kind)) = self.spatial.nearest_reference_point(&self.doc, raw) {
+                            self.last_snap = SnapResult { point: pt, kind: Some(kind) };
+                        } else {
+                            self.last_snap = SnapResult { point: raw, kind: None };
+                        }
+                    } else {
+                        self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                    }
                 }
 
                 // Mouse Wheel over canvas: Star points (3..128, reduced sensitivity) and Rotar/Array copies (wheel zoom disabled)
@@ -9595,7 +9845,12 @@ impl eframe::App for CadApp {
 
                 // Tool::Transform interactive bounding-box handles (scale, rotate, move)
                 let mut transform_handle_active = self.transform_drag.is_some();
-                if self.tool == Tool::Transform && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. })) {
+                if self.tool == Tool::Transform
+                    && !matches!(
+                        self.draft,
+                        Some(Draft::RulerGuideDrag { .. } | Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)
+                    )
+                {
                     if let Some((bmin, bmax)) = self.selected_segments_bbox() {
                         if let Some(sp) = self.last_screen_mouse {
                             let hovered_h = self.hit_test_transform_handle(canvas_rect, bmin, bmax, sp);
@@ -9654,6 +9909,10 @@ impl eframe::App for CadApp {
                 }
 
                 // Left-drag marquee for Select / Transform (outside box) / Erase / ErasePartial / Stretch / Zoom
+                let is_clipboard_modal = matches!(
+                    self.draft,
+                    Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste)
+                );
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
                 let is_dim_modal = matches!(
@@ -9667,6 +9926,7 @@ impl eframe::App for CadApp {
                 );
                 let marquee_tool = !self.picking_base
                     && !self.parts.picking_face
+                    && !is_clipboard_modal
                     && !is_ruler_drag
                     && !is_parallel_repeat
                     && !is_dim_modal
@@ -9787,6 +10047,7 @@ impl eframe::App for CadApp {
                 // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
                 let pencil_active = !self.picking_base
                     && !self.parts.picking_face
+                    && !is_clipboard_modal
                     && self.tool == Tool::Pencil
                     && !is_ruler_drag
                     && !matches!(self.draft, Some(Draft::PenBezier { .. }));
@@ -9992,6 +10253,8 @@ impl eframe::App for CadApp {
                                 | Draft::TangentTraces(_)
                                 | Draft::RulerGuideDrag { .. }
                                 | Draft::ParallelRepeat(_)
+                                | Draft::ClipboardPickRef { .. }
+                                | Draft::ClipboardPaste
                                 | Draft::PenBezier { .. }
                         )
                     )

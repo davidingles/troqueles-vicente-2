@@ -174,11 +174,6 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             }
             painter.add(egui::Shape::closed_line(pts, s));
         }
-        Tool::Handle => {
-            // Die-cut pill slot (Asa)
-            let rr = Rect::from_center_size(c, EguiVec2::new(r * 1.85, r * 0.85));
-            painter.rect_stroke(rr, r * 0.42, s, egui::StrokeKind::Middle);
-        }
         Tool::StrokeColor => {
             // Two overlapping swatches (Cut / Fold)
             painter.circle_filled(Pos2::new(c.x - r * 0.3, c.y - r * 0.15), r * 0.45, Color32::from_rgb(0x00, 0x9e, 0xe3));

@@ -197,7 +197,82 @@ impl SpatialIndex {
             };
         }
 
-        // 2. Midpoints
+        // 2. Segment-segment, segment-guide, and guide-guide intersections
+        {
+            let mut int_best = tol;
+            // Segment-segment intersections among nearby candidates
+            for i in 0..candidates.len() {
+                let a = candidates[i];
+                let a_min_x = a.p1.x.min(a.p2.x) - 1e-5;
+                let a_max_x = a.p1.x.max(a.p2.x) + 1e-5;
+                let a_min_y = a.p1.y.min(a.p2.y) - 1e-5;
+                let a_max_y = a.p1.y.max(a.p2.y) + 1e-5;
+                let va = a.p2.sub(a.p1);
+                for j in (i + 1)..candidates.len() {
+                    let b = candidates[j];
+                    let b_min_x = b.p1.x.min(b.p2.x);
+                    let b_max_x = b.p1.x.max(b.p2.x);
+                    let b_min_y = b.p1.y.min(b.p2.y);
+                    let b_max_y = b.p1.y.max(b.p2.y);
+                    if a_max_x < b_min_x || b_max_x < a_min_x || a_max_y < b_min_y || b_max_y < a_min_y {
+                        continue;
+                    }
+                    let vb = b.p2.sub(b.p1);
+                    if let Some((t, u, ip)) = line_line_intersection(a.p1, va, b.p1, vb) {
+                        if (-1e-6..=1.0 + 1e-6).contains(&t) && (-1e-6..=1.0 + 1e-6).contains(&u) {
+                            let d = pt.dist(ip);
+                            if d < int_best {
+                                int_best = d;
+                                best_pt = ip;
+                                best_kind = Some(SnapKind::Intersection);
+                            }
+                        }
+                    }
+                }
+            }
+            // Segment-guide intersections
+            for a in &candidates {
+                let va = a.p2.sub(a.p1);
+                for g in &doc.guides {
+                    let (gp, gv) = g.line_def();
+                    if let Some((t, _, ip)) = line_line_intersection(a.p1, va, gp, gv) {
+                        if (-1e-6..=1.0 + 1e-6).contains(&t) {
+                            let d = pt.dist(ip);
+                            if d < int_best {
+                                int_best = d;
+                                best_pt = ip;
+                                best_kind = Some(SnapKind::Intersection);
+                            }
+                        }
+                    }
+                }
+            }
+            // Guide-guide intersections
+            if doc.guides.len() >= 2 {
+                for i in 0..doc.guides.len() {
+                    let (p1, v1) = doc.guides[i].line_def();
+                    for j in (i + 1)..doc.guides.len() {
+                        let (p2, v2) = doc.guides[j].line_def();
+                        if let Some((_, _, ip)) = line_line_intersection(p1, v1, p2, v2) {
+                            let d = pt.dist(ip);
+                            if d < int_best {
+                                int_best = d;
+                                best_pt = ip;
+                                best_kind = Some(SnapKind::Intersection);
+                            }
+                        }
+                    }
+                }
+            }
+            if best_kind.is_some() {
+                return SnapResult {
+                    point: best_pt,
+                    kind: best_kind,
+                };
+            }
+        }
+
+        // 3. Midpoints
         let mut mid_best = tol * 0.85;
         for seg in &candidates {
             let mid = seg.p1.mid(seg.p2);
@@ -213,31 +288,6 @@ impl SpatialIndex {
                 point: best_pt,
                 kind: best_kind,
             };
-        }
-
-        // 3. Guide intersections
-        if doc.guides.len() >= 2 {
-            let mut int_best = tol;
-            for i in 0..doc.guides.len() {
-                let (p1, v1) = doc.guides[i].line_def();
-                for j in (i + 1)..doc.guides.len() {
-                    let (p2, v2) = doc.guides[j].line_def();
-                    if let Some((_, _, ip)) = line_line_intersection(p1, v1, p2, v2) {
-                        let d = pt.dist(ip);
-                        if d < int_best {
-                            int_best = d;
-                            best_pt = ip;
-                            best_kind = Some(SnapKind::Intersection);
-                        }
-                    }
-                }
-            }
-            if best_kind.is_some() {
-                return SnapResult {
-                    point: best_pt,
-                    kind: best_kind,
-                };
-            }
         }
 
         // 4. Perpendicular projection on segment edges
@@ -284,5 +334,118 @@ impl SpatialIndex {
             point: best_pt,
             kind: best_kind,
         }
+    }
+
+    /// Finds the exact nearest discrete point to `pt` across the entire document:
+    /// segment endpoints, Bezier anchors, segment-segment intersections,
+    /// segment-guide intersections, and guide-guide intersections.
+    pub fn nearest_reference_point(&mut self, doc: &Document, pt: Vec2) -> Option<(Vec2, SnapKind)> {
+        self.ensure_fresh(doc);
+        let mut best_d = f64::INFINITY;
+        let mut best_pt = pt;
+        let mut best_kind: Option<SnapKind> = None;
+
+        // 1. All segment endpoints
+        for seg in &doc.segments {
+            for ep in [seg.p1, seg.p2] {
+                let d = pt.dist(ep);
+                if d < best_d {
+                    best_d = d;
+                    best_pt = ep;
+                    best_kind = Some(SnapKind::Endpoint);
+                }
+            }
+        }
+
+        // 2. All Bezier anchors
+        for bp in &doc.bezier_paths {
+            for n in &bp.nodes {
+                let d = pt.dist(n.anchor);
+                if d < best_d {
+                    best_d = d;
+                    best_pt = n.anchor;
+                    best_kind = Some(SnapKind::Endpoint);
+                }
+            }
+        }
+
+        // 3. Guide-guide intersections
+        if doc.guides.len() >= 2 {
+            for i in 0..doc.guides.len() {
+                let (p1, v1) = doc.guides[i].line_def();
+                for j in (i + 1)..doc.guides.len() {
+                    let (p2, v2) = doc.guides[j].line_def();
+                    if let Some((_, _, ip)) = line_line_intersection(p1, v1, p2, v2) {
+                        let d = pt.dist(ip);
+                        if d < best_d {
+                            best_d = d;
+                            best_pt = ip;
+                            best_kind = Some(SnapKind::Intersection);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Segment-guide intersections
+        if !doc.guides.is_empty() {
+            for seg in &doc.segments {
+                let va = seg.p2.sub(seg.p1);
+                for g in &doc.guides {
+                    let (gp, gv) = g.line_def();
+                    if let Some((t, _, ip)) = line_line_intersection(seg.p1, va, gp, gv) {
+                        if (-1e-6..=1.0 + 1e-6).contains(&t) {
+                            let d = pt.dist(ip);
+                            if d < best_d {
+                                best_d = d;
+                                best_pt = ip;
+                                best_kind = Some(SnapKind::Intersection);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Segment-segment intersections: any intersection strictly closer than `best_d`
+        // must lie inside the AABB [pt - best_d, pt + best_d], so both segments must intersect it.
+        let candidates: Vec<&IndexedSegment> = if best_d.is_finite() {
+            let env = AABB::from_corners([pt.x - best_d, pt.y - best_d], [pt.x + best_d, pt.y + best_d]);
+            self.tree.locate_in_envelope_intersecting(&env).collect()
+        } else {
+            self.tree.iter().collect()
+        };
+
+        for i in 0..candidates.len() {
+            let a = candidates[i];
+            let a_min_x = a.p1.x.min(a.p2.x) - 1e-5;
+            let a_max_x = a.p1.x.max(a.p2.x) + 1e-5;
+            let a_min_y = a.p1.y.min(a.p2.y) - 1e-5;
+            let a_max_y = a.p1.y.max(a.p2.y) + 1e-5;
+            let va = a.p2.sub(a.p1);
+            for j in (i + 1)..candidates.len() {
+                let b = candidates[j];
+                let b_min_x = b.p1.x.min(b.p2.x);
+                let b_max_x = b.p1.x.max(b.p2.x);
+                let b_min_y = b.p1.y.min(b.p2.y);
+                let b_max_y = b.p1.y.max(b.p2.y);
+                if a_max_x < b_min_x || b_max_x < a_min_x || a_max_y < b_min_y || b_max_y < a_min_y {
+                    continue;
+                }
+                let vb = b.p2.sub(b.p1);
+                if let Some((t, u, ip)) = line_line_intersection(a.p1, va, b.p1, vb) {
+                    if (-1e-6..=1.0 + 1e-6).contains(&t) && (-1e-6..=1.0 + 1e-6).contains(&u) {
+                        let d = pt.dist(ip);
+                        if d < best_d {
+                            best_d = d;
+                            best_pt = ip;
+                            best_kind = Some(SnapKind::Intersection);
+                        }
+                    }
+                }
+            }
+        }
+
+        best_kind.map(|k| (best_pt, k))
     }
 }
