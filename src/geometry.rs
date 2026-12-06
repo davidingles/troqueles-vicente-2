@@ -682,6 +682,51 @@ pub fn erase_partial_in_box(doc: &mut Document, min: Vec2, max: Vec2) -> usize {
 }
 
 /// Creates a Chamfer (rounded = false) or Fillet/Radius (rounded = true) between two segments.
+/// Applies an asymmetric chamfer with distances `d1` along `id1` and `d2` along `id2` from their shared corner.
+pub fn corner_chamfer_asymmetric(
+    doc: &mut Document,
+    id1: u64,
+    id2: u64,
+    d1: f64,
+    d2: f64,
+) -> Result<(), String> {
+    if id1 == id2 {
+        return Err("Selecciona otra línea.".into());
+    }
+    if !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 {
+        return Err("Indica medidas positivas en milímetros.".into());
+    }
+    let idx1 = doc.find_segment_index(id1).ok_or("Primera línea no encontrada.")?;
+    let idx2 = doc.find_segment_index(id2).ok_or("Segunda línea no encontrada.")?;
+    let s = doc.segments[idx1].clone();
+    let t = doc.segments[idx2].clone();
+    let v = s.p2.sub(s.p1);
+    let w = t.p2.sub(t.p1);
+    let (_, _, vertex) =
+        line_line_intersection(s.p1, v, t.p1, w).ok_or("Las líneas paralelas no forman esquina.")?;
+
+    let far_s = if vertex.dist(s.p1) > vertex.dist(s.p2) { s.p1 } else { s.p2 };
+    let far_t = if vertex.dist(t.p1) > vertex.dist(t.p2) { t.p1 } else { t.p2 };
+    let len_s = vertex.dist(far_s);
+    let len_t = vertex.dist(far_t);
+    if d1 >= len_s - 0.01 || d2 >= len_t - 0.01 {
+        return Err("La medida es demasiado grande para esas líneas.".into());
+    }
+    let u = far_s.sub(vertex).scale(1.0 / len_s);
+    let z = far_t.sub(vertex).scale(1.0 / len_t);
+    let p = vertex.add(u.scale(d1));
+    let q = vertex.add(z.scale(d2));
+    doc.segments[idx1].p1 = far_s;
+    doc.segments[idx1].p2 = p;
+    doc.segments[idx1].group_id = None;
+    doc.segments[idx2].p1 = q;
+    doc.segments[idx2].p2 = far_t;
+    doc.segments[idx2].group_id = None;
+    doc.add_segment(p, q, s.kind, s.stroke_color, None);
+    doc.mark_changed();
+    Ok(())
+}
+
 pub fn corner_chamfer_or_fillet(
     doc: &mut Document,
     id1: u64,

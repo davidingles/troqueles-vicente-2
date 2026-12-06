@@ -434,6 +434,41 @@ pub struct LiveCornerCandidate {
     pub widget_screen: Pos2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCornerMode {
+    Fillet,
+    Chamfer,
+    ChamferAngle,
+}
+
+impl LiveCornerMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fillet => Self::Chamfer,
+            Self::Chamfer => Self::ChamferAngle,
+            Self::ChamferAngle => Self::Fillet,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fillet => "Radio",
+            Self::Chamfer => "Chaflán",
+            Self::ChamferAngle => "Chaflán ángulo",
+        }
+    }
+}
+
+/// Computes `(f1, f2)` leg multipliers along `(u1, u2)` such that for any angle `angle_deg`
+/// the chamfer chord length `|f1*v*u1 - f2*v*u2|` equals the symmetric chamfer length at `45°`.
+fn chamfer_leg_factors(half_angle: f64, angle_deg: f64) -> (f64, f64) {
+    let k = angle_deg.clamp(15.0, 75.0).to_radians().tan();
+    let cos_phi = (2.0 * half_angle).cos();
+    let denom = (1.0 + k * k - 2.0 * k * cos_phi).max(1e-9).sqrt();
+    let f1 = (2.0 * half_angle.sin()) / denom;
+    (f1, k * f1)
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveCornerDrag {
     pub anchor: LiveCornerCandidate,
@@ -441,6 +476,7 @@ pub struct LiveCornerDrag {
     pub start_screen: Pos2,
     pub is_dragging: bool,
     pub radius_mm: f64,
+    pub locked_length_mm: Option<f64>,
     pub was_already_selected: bool,
 }
 
@@ -596,7 +632,8 @@ pub struct CadApp {
     pub pending_os_clipboard_sync: bool,
     pub live_corner_drag: Option<LiveCornerDrag>,
     pub selected_live_corners: Vec<LiveCornerCandidate>,
-    pub live_corner_chamfer: bool,
+    pub live_corner_mode: LiveCornerMode,
+    pub live_corner_angle_deg: f64,
     pub live_corner_input: String,
 }
 
@@ -751,7 +788,8 @@ impl Default for CadApp {
             pending_os_clipboard_sync: false,
             live_corner_drag: None,
             selected_live_corners: Vec::new(),
-            live_corner_chamfer: false,
+            live_corner_mode: LiveCornerMode::Fillet,
+            live_corner_angle_deg: 45.0,
             live_corner_input: String::new(),
         }
     }
@@ -1254,16 +1292,24 @@ impl CadApp {
 
     /// Computes the exact maximum Radio or Chaflán value for a set of selected corners
     /// so adjacent curves sharing a segment meet cleanly without ever crossing over each other.
-    fn max_batch_live_corner_value(&self, corners: &[LiveCornerCandidate], chamfer: bool) -> f64 {
+    fn max_batch_live_corner_value(
+        &self,
+        corners: &[LiveCornerCandidate],
+        mode: LiveCornerMode,
+        angle_deg: f64,
+    ) -> f64 {
         let mut seg_factors: HashMap<u64, f64> = HashMap::new();
         for c in corners {
-            let k = if chamfer {
-                1.0
-            } else {
-                1.0 / c.half_angle.tan().max(1e-6)
+            let (k1, k2) = match mode {
+                LiveCornerMode::Fillet => {
+                    let k = 1.0 / c.half_angle.tan().max(1e-6);
+                    (k, k)
+                }
+                LiveCornerMode::Chamfer => (1.0, 1.0),
+                LiveCornerMode::ChamferAngle => chamfer_leg_factors(c.half_angle, angle_deg),
             };
-            *seg_factors.entry(c.seg1_id).or_insert(0.0) += k;
-            *seg_factors.entry(c.seg2_id).or_insert(0.0) += k;
+            *seg_factors.entry(c.seg1_id).or_insert(0.0) += k1;
+            *seg_factors.entry(c.seg2_id).or_insert(0.0) += k2;
         }
         let mut max_v = f64::INFINITY;
         for (seg_id, total_k) in seg_factors {
@@ -1285,12 +1331,18 @@ impl CadApp {
         }
     }
 
-    /// Applies a Radio (fillet) or Chaflán (chamfer) to one or more selected corner vertices in a single undo step.
-    fn apply_live_corners(&mut self, corners: &[LiveCornerCandidate], value_mm: f64, chamfer: bool) {
+    /// Applies a Radio (fillet), Chaflán (45°), or Chaflán ángulo to one or more selected corner vertices in a single undo step.
+    fn apply_live_corners(
+        &mut self,
+        corners: &[LiveCornerCandidate],
+        value_mm: f64,
+        mode: LiveCornerMode,
+        angle_deg: f64,
+    ) {
         if corners.is_empty() || !value_mm.is_finite() || value_mm < 0.1 {
             return;
         }
-        let max_v = self.max_batch_live_corner_value(corners, chamfer);
+        let max_v = self.max_batch_live_corner_value(corners, mode, angle_deg);
         let clamped_val = value_mm.min(max_v);
         if clamped_val < 0.1 {
             self.status = "No hay espacio suficiente en los segmentos compartidos para aplicar el ajuste.".into();
@@ -1299,7 +1351,25 @@ impl CadApp {
         self.doc.push_undo();
         let mut applied = 0usize;
         for c in corners {
-            if geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, clamped_val, !chamfer).is_ok() {
+            let res = match mode {
+                LiveCornerMode::Fillet => {
+                    geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, clamped_val, true)
+                }
+                LiveCornerMode::Chamfer => {
+                    geometry::corner_chamfer_or_fillet(&mut self.doc, c.seg1_id, c.seg2_id, clamped_val, false)
+                }
+                LiveCornerMode::ChamferAngle => {
+                    let (f1, f2) = chamfer_leg_factors(c.half_angle, angle_deg);
+                    geometry::corner_chamfer_asymmetric(
+                        &mut self.doc,
+                        c.seg1_id,
+                        c.seg2_id,
+                        clamped_val * f1,
+                        clamped_val * f2,
+                    )
+                }
+            };
+            if res.is_ok() {
                 applied += 1;
             }
         }
@@ -1307,15 +1377,17 @@ impl CadApp {
             self.doc.undo();
             self.status = "No se pudo aplicar el ajuste (medida demasiado grande para las esquinas).".into();
         } else {
-            let kind_lbl = if chamfer { "Chaflán" } else { "Radio" };
-            let sym = if chamfer { "Ch" } else { "R" };
-            self.status = format!(
-                "{kind_lbl} aplicado en {applied} vértice(s): {sym} {clamped_val:.1} mm."
-            );
+            self.status = match mode {
+                LiveCornerMode::Fillet => format!("Radio aplicado en {applied} vértice(s): R {clamped_val:.1} mm."),
+                LiveCornerMode::Chamfer => format!("Chaflán aplicado en {applied} vértice(s): Ch {clamped_val:.1} mm."),
+                LiveCornerMode::ChamferAngle => format!(
+                    "Chaflán ángulo aplicado en {applied} vértice(s): Ch {clamped_val:.1} mm · {angle_deg:.0}°."
+                ),
+            };
         }
     }
 
-    /// Draws a single Live Corner widget handle (circle bullseye for Radio, diamond bullseye for Chaflán).
+    /// Draws a single Live Corner widget handle (circle bullseye for Radio, diamond for Chaflán, tilted diamond for Chaflán ángulo).
     fn draw_single_corner_handle(
         &self,
         p: &egui::Painter,
@@ -1339,43 +1411,61 @@ impl CadApp {
         );
         p.circle_filled(v_s, if selected { 3.5 } else { 3.0 }, accent);
 
-        if self.live_corner_chamfer {
-            // Diamond bullseye for Chaflán
-            let d = 7.4_f32;
-            let pts = vec![
-                Pos2::new(w_s.x, w_s.y - d),
-                Pos2::new(w_s.x + d, w_s.y),
-                Pos2::new(w_s.x, w_s.y + d),
-                Pos2::new(w_s.x - d, w_s.y),
-            ];
-            p.add(egui::Shape::convex_polygon(pts.clone(), bg, Stroke::NONE));
-            p.add(egui::Shape::closed_line(pts, Stroke::new(1.9_f32, accent)));
-            p.circle_filled(w_s, 2.2, accent);
-        } else {
-            // Classic Illustrator circular bullseye for Radio
-            p.circle_filled(w_s, 6.8, bg);
-            p.circle_stroke(w_s, 6.8, Stroke::new(1.9_f32, accent));
-            p.circle_filled(w_s, 2.3, accent);
+        match self.live_corner_mode {
+            LiveCornerMode::Fillet => {
+                p.circle_filled(w_s, 6.8, bg);
+                p.circle_stroke(w_s, 6.8, Stroke::new(1.9_f32, accent));
+                p.circle_filled(w_s, 2.3, accent);
+            }
+            LiveCornerMode::Chamfer => {
+                let d = 7.4_f32;
+                let pts = vec![
+                    Pos2::new(w_s.x, w_s.y - d),
+                    Pos2::new(w_s.x + d, w_s.y),
+                    Pos2::new(w_s.x, w_s.y + d),
+                    Pos2::new(w_s.x - d, w_s.y),
+                ];
+                p.add(egui::Shape::convex_polygon(pts.clone(), bg, Stroke::NONE));
+                p.add(egui::Shape::closed_line(pts, Stroke::new(1.9_f32, accent)));
+                p.circle_filled(w_s, 2.2, accent);
+            }
+            LiveCornerMode::ChamferAngle => {
+                let d = 7.6_f32;
+                let pts = vec![
+                    Pos2::new(w_s.x - d * 0.4, w_s.y - d),
+                    Pos2::new(w_s.x + d, w_s.y - d * 0.2),
+                    Pos2::new(w_s.x + d * 0.4, w_s.y + d),
+                    Pos2::new(w_s.x - d, w_s.y + d * 0.2),
+                ];
+                p.add(egui::Shape::convex_polygon(pts.clone(), bg, Stroke::NONE));
+                p.add(egui::Shape::closed_line(pts, Stroke::new(1.9_f32, accent)));
+                p.circle_filled(w_s, 2.2, accent);
+            }
         }
 
         if show_hint {
-            let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+            let mode_lbl = self.live_corner_mode.label();
             let typed_suffix = if !self.live_corner_input.is_empty() {
                 format!(" · Valor: {} mm (Enter)", self.live_corner_input)
             } else {
                 String::new()
             };
+            let action_hint = if selected {
+                "2º clic+arrastrar: jalar · Teclear: medida"
+            } else {
+                "1º clic: seleccionar"
+            };
             p.text(
                 w_s + EguiVec2::new(11.0, -8.0),
                 Align2::LEFT_BOTTOM,
-                format!("{mode_lbl} · Clic: sel. · Arrastrar/teclear: medida · Rueda: Radio/Chaflán{typed_suffix}"),
+                format!("{mode_lbl} · {action_hint} · Rueda: Radio/Chaflán/Ángulo{typed_suffix}"),
                 FontId::proportional(11.5),
                 accent,
             );
         }
     }
 
-    /// Draws live Radio/Chaflán previews for a batch of corners at `value_mm`.
+    /// Draws live Radio/Chaflán/Chaflán ángulo previews for a batch of corners at `value_mm`.
     fn draw_live_corners_preview_batch(
         &self,
         painter: &egui::Painter,
@@ -1394,11 +1484,13 @@ impl CadApp {
         let trim_col = Color32::from_rgba_unmultiplied(0xf4, 0x3f, 0x5e, 150);
         let bg = if self.light_canvas { Color32::WHITE } else { Color32::from_rgb(0x0f, 0x17, 0x2a) };
 
-        let max_v = self.max_batch_live_corner_value(corners, self.live_corner_chamfer);
+        let mode = self.live_corner_mode;
+        let angle_deg = self.live_corner_angle_deg;
+        let max_v = self.max_batch_live_corner_value(corners, mode, angle_deg);
         let eff_val = value_mm.min(max_v);
         let at_max = max_v > 0.0 && (max_v - eff_val) < 0.05;
         let curve_col = if at_max {
-            Color32::from_rgb(0xf4, 0x3f, 0x5e) // Illustrator-style red limit indicator when curves meet
+            Color32::from_rgb(0xf4, 0x3f, 0x5e)
         } else {
             cyan
         };
@@ -1410,20 +1502,26 @@ impl CadApp {
                 self.draw_single_corner_handle(&p, canvas_rect, c, true, false);
                 continue;
             }
-            let offset = if self.live_corner_chamfer {
-                r
-            } else {
-                r / c.half_angle.tan()
+            let (off1, off2) = match mode {
+                LiveCornerMode::Fillet => {
+                    let o = r / c.half_angle.tan();
+                    (o, o)
+                }
+                LiveCornerMode::Chamfer => (r, r),
+                LiveCornerMode::ChamferAngle => {
+                    let (f1, f2) = chamfer_leg_factors(c.half_angle, angle_deg);
+                    (r * f1, r * f2)
+                }
             };
-            let t1 = c.vertex.add(c.u1.scale(offset));
-            let t2 = c.vertex.add(c.u2.scale(offset));
+            let t1 = c.vertex.add(c.u1.scale(off1));
+            let t2 = c.vertex.add(c.u2.scale(off2));
             let t1_s = self.cam.world_to_screen(canvas_rect, t1);
             let t2_s = self.cam.world_to_screen(canvas_rect, t2);
 
             draw_dashed_line(&p, t1_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
             draw_dashed_line(&p, t2_s, v_s, Stroke::new(1.3_f32, trim_col), 4.0, 4.0);
 
-            if self.live_corner_chamfer {
+            if mode != LiveCornerMode::Fillet {
                 p.line_segment([t1_s, t2_s], Stroke::new(2.4_f32, curve_col));
             } else {
                 let d_center = r / c.half_angle.sin();
@@ -1453,12 +1551,16 @@ impl CadApp {
 
         // Draw anchor handle + badge
         let r_disp = eff_val;
-        let d_handle = if self.live_corner_chamfer {
-            r_disp
-        } else {
-            r_disp / anchor.half_angle.sin()
+        let handle_w = match mode {
+            LiveCornerMode::Fillet => anchor.vertex.add(anchor.bisector.scale(r_disp / anchor.half_angle.sin())),
+            LiveCornerMode::Chamfer => anchor.vertex.add(anchor.bisector.scale(r_disp)),
+            LiveCornerMode::ChamferAngle => {
+                let (f1, f2) = chamfer_leg_factors(anchor.half_angle, angle_deg);
+                let t1 = anchor.vertex.add(anchor.u1.scale(r_disp * f1));
+                let t2 = anchor.vertex.add(anchor.u2.scale(r_disp * f2));
+                t1.add(t2).scale(0.5)
+            }
         };
-        let handle_w = anchor.vertex.add(anchor.bisector.scale(d_handle));
         let v_s = self.cam.world_to_screen(canvas_rect, anchor.vertex);
         let h_s = self.cam.world_to_screen(canvas_rect, handle_w);
         draw_dashed_line(&p, v_s, h_s, Stroke::new(1.1_f32, amber), 4.0, 4.0);
@@ -1466,7 +1568,6 @@ impl CadApp {
         p.circle_stroke(h_s, 7.0, Stroke::new(2.0_f32, if at_max { curve_col } else { amber }));
         p.circle_filled(h_s, 2.5, if at_max { curve_col } else { amber });
 
-        let sym = if self.live_corner_chamfer { "Chaflán" } else { "R" };
         let count_tag = if corners.len() > 1 {
             format!(" ({} vértices)", corners.len())
         } else {
@@ -1478,10 +1579,17 @@ impl CadApp {
         } else {
             String::new()
         };
+        let badge = match mode {
+            LiveCornerMode::Fillet => format!("R {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
+            LiveCornerMode::Chamfer => format!("Chaflán {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
+            LiveCornerMode::ChamferAngle => {
+                format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}")
+            }
+        };
         p.text(
             h_s + EguiVec2::new(12.0, -10.0),
             Align2::LEFT_BOTTOM,
-            format!("{sym} {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
+            badge,
             FontId::proportional(13.0),
             if at_max { curve_col } else { amber },
         );
@@ -2617,7 +2725,7 @@ impl CadApp {
                                     drag.radius_mm = val.max(0.0);
                                     drag.is_dragging = true;
                                 }
-                                let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+                                let mode_lbl = self.live_corner_mode.label();
                                 self.status = format!(
                                     "{mode_lbl}: {} mm (Enter para aplicar · Esc para cancelar).",
                                     self.live_corner_input
@@ -2751,8 +2859,9 @@ impl CadApp {
                         } else {
                             self.selected_live_corners.clone()
                         };
-                        let chamfer = self.live_corner_chamfer;
-                        self.apply_live_corners(&corners, val, chamfer);
+                        let mode = self.live_corner_mode;
+                        let angle_deg = self.live_corner_angle_deg;
+                        self.apply_live_corners(&corners, val, mode, angle_deg);
                         self.selected_live_corners.clear();
                         self.live_corner_input.clear();
                         return;
@@ -10815,21 +10924,41 @@ impl eframe::App for CadApp {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
 
-                // Middle-click while a corner widget is visible (or while dragging) toggles Radio <-> Chaflán
+                // Middle-click while a corner widget is visible (or while dragging) cycles:
+                // Radio -> Chaflán -> Chaflán ángulo (misma longitud, gira el ratón para cambiar ángulo) -> Radio
                 let mut live_corner_middle_consumed = false;
                 if (hovered_live_corner.is_some() || self.live_corner_drag.is_some())
                     && response.hovered()
                     && response.clicked_by(egui::PointerButton::Middle)
                 {
-                    self.live_corner_chamfer = !self.live_corner_chamfer;
+                    let prev_mode = self.live_corner_mode;
+                    self.live_corner_mode = prev_mode.next();
+                    if self.live_corner_mode == LiveCornerMode::ChamferAngle {
+                        self.live_corner_angle_deg = 45.0;
+                        if let Some(drag) = &mut self.live_corner_drag {
+                            if drag.radius_mm >= 0.1 {
+                                drag.locked_length_mm = Some(drag.radius_mm);
+                            }
+                        }
+                    } else if let Some(drag) = &mut self.live_corner_drag {
+                        drag.locked_length_mm = None;
+                    }
                     live_corner_middle_consumed = true;
-                    self.status = if self.live_corner_chamfer {
-                        "Esquina viva cambiada a CHAFLÁN (clic rueda para volver a Radio).".into()
-                    } else {
-                        "Esquina viva cambiada a RADIO (clic rueda para cambiar a Chaflán).".into()
+                    self.status = match self.live_corner_mode {
+                        LiveCornerMode::Fillet => {
+                            "Esquina viva: RADIO (clic rueda para pasar a Chaflán).".into()
+                        }
+                        LiveCornerMode::Chamfer => {
+                            "Esquina viva: CHAFLÁN 45° (clic rueda para ajustar ángulo manteniendo longitud).".into()
+                        }
+                        LiveCornerMode::ChamferAngle => {
+                            "Esquina viva: CHAFLÁN ÁNGULO — gira el ratón a un lado u otro para inclinar el chaflán con la misma longitud.".into()
+                        }
                     };
                 }
 
+                // 1st click on an UNSELECTED widget ONLY selects it (never drags accidentally, even if mouse moves).
+                // 2nd click (on an already-selected widget) starts dragging all selected widgets together (or deselects on click without drag).
                 let mut live_corner_consumed = self.live_corner_drag.is_some();
                 if self.live_corner_drag.is_none()
                     && pointer_on_widget
@@ -10841,16 +10970,14 @@ impl eframe::App for CadApp {
                             .selected_live_corners
                             .iter()
                             .any(|c| c.vertex.dist(corner.vertex) <= 0.2);
-                        let mut corners = self.selected_live_corners.clone();
-                        if !already_sel {
-                            corners.push(corner);
-                        }
+                        let corners = self.selected_live_corners.clone();
                         self.live_corner_drag = Some(LiveCornerDrag {
                             anchor: corner,
                             corners,
                             start_screen: sp,
                             is_dragging: false,
                             radius_mm: 0.0,
+                            locked_length_mm: None,
                             was_already_selected: already_sel,
                         });
                         live_corner_consumed = true;
@@ -10859,23 +10986,40 @@ impl eframe::App for CadApp {
                 if let Some(drag) = &mut self.live_corner_drag {
                     live_corner_consumed = true;
                     if ctx.input(|i| i.pointer.primary_down()) {
-                        if let Some(sp) = self.last_screen_mouse {
-                            if !drag.is_dragging && sp.distance(drag.start_screen) >= 4.0 {
-                                drag.is_dragging = true;
-                                self.live_corner_input.clear();
+                        if drag.was_already_selected {
+                            if let Some(sp) = self.last_screen_mouse {
+                                if !drag.is_dragging && sp.distance(drag.start_screen) >= 4.0 {
+                                    drag.is_dragging = true;
+                                    self.live_corner_input.clear();
+                                }
                             }
                         }
                         if drag.is_dragging && self.live_corner_input.is_empty() {
+                            let mode = self.live_corner_mode;
+                            if mode == LiveCornerMode::ChamferAngle {
+                                // Tilt angle according to mouse side relative to corner bisector
+                                let v_to_m = self.last_world_mouse.sub(drag.anchor.vertex);
+                                let perp = Vec2::new(-drag.anchor.bisector.y, drag.anchor.bisector.x);
+                                let side_sign = if drag.anchor.u1.dot(perp) >= 0.0 { 1.0 } else { -1.0 };
+                                let along = v_to_m.dot(drag.anchor.bisector).max(1.0);
+                                let across = v_to_m.dot(perp) * side_sign;
+                                let tilt_deg = across.atan2(along).to_degrees();
+                                self.live_corner_angle_deg = (45.0 - tilt_deg * 1.15).clamp(15.0, 75.0).round();
+                            }
+                            let angle_deg = self.live_corner_angle_deg;
                             // Compute exact batch max accounting for shared segments between adjacent selected corners
                             let mut seg_factors: HashMap<u64, f64> = HashMap::new();
                             for c in &drag.corners {
-                                let k = if self.live_corner_chamfer {
-                                    1.0
-                                } else {
-                                    1.0 / c.half_angle.tan().max(1e-6)
+                                let (k1, k2) = match mode {
+                                    LiveCornerMode::Fillet => {
+                                        let k = 1.0 / c.half_angle.tan().max(1e-6);
+                                        (k, k)
+                                    }
+                                    LiveCornerMode::Chamfer => (1.0, 1.0),
+                                    LiveCornerMode::ChamferAngle => chamfer_leg_factors(c.half_angle, angle_deg),
                                 };
-                                *seg_factors.entry(c.seg1_id).or_insert(0.0) += k;
-                                *seg_factors.entry(c.seg2_id).or_insert(0.0) += k;
+                                *seg_factors.entry(c.seg1_id).or_insert(0.0) += k1;
+                                *seg_factors.entry(c.seg2_id).or_insert(0.0) += k2;
                             }
                             let mut max_r = f64::INFINITY;
                             for (seg_id, total_k) in seg_factors {
@@ -10887,15 +11031,18 @@ impl eframe::App for CadApp {
                                 }
                             }
                             let max_r = if max_r.is_finite() { max_r.max(0.0) } else { 0.0 };
-                            let d_bis = self
-                                .last_world_mouse
-                                .sub(drag.anchor.vertex)
-                                .dot(drag.anchor.bisector)
-                                .max(0.0);
-                            let raw_r = if self.live_corner_chamfer {
-                                d_bis.clamp(0.0, max_r)
+                            let raw_r = if let Some(locked) = drag.locked_length_mm {
+                                locked.clamp(0.0, max_r)
                             } else {
-                                (d_bis * drag.anchor.half_angle.sin()).clamp(0.0, max_r)
+                                let d_bis = self
+                                    .last_world_mouse
+                                    .sub(drag.anchor.vertex)
+                                    .dot(drag.anchor.bisector)
+                                    .max(0.0);
+                                match mode {
+                                    LiveCornerMode::Fillet => (d_bis * drag.anchor.half_angle.sin()).clamp(0.0, max_r),
+                                    LiveCornerMode::Chamfer | LiveCornerMode::ChamferAngle => d_bis.clamp(0.0, max_r),
+                                }
                             };
                             drag.radius_mm = if (max_r - raw_r) < 0.25 {
                                 max_r
@@ -10908,7 +11055,7 @@ impl eframe::App for CadApp {
                     if ctx.input(|i| i.pointer.primary_released()) {
                         if let Some(fin) = self.live_corner_drag.take() {
                             if !fin.is_dragging {
-                                // Click on widget -> toggle selection in selected_live_corners
+                                // 1st click -> select; 2nd click without drag -> deselect
                                 if fin.was_already_selected {
                                     self.selected_live_corners
                                         .retain(|c| c.vertex.dist(fin.anchor.vertex) > 0.2);
@@ -10916,17 +11063,18 @@ impl eframe::App for CadApp {
                                     self.selected_live_corners.push(fin.anchor);
                                 }
                                 let n = self.selected_live_corners.len();
-                                let mode_lbl = if self.live_corner_chamfer { "Chaflán" } else { "Radio" };
+                                let mode_lbl = self.live_corner_mode.label();
                                 self.status = if n == 0 {
                                     "Vértice deseleccionado.".into()
                                 } else {
                                     format!(
-                                        "{n} vértice(s) seleccionados ({mode_lbl}) · Arrastra un widget, escribe la medida + Enter, o clic rueda para Radio/Chaflán."
+                                        "{n} vértice(s) seleccionados ({mode_lbl}) · 2º clic y arrastra para jalar, teclea medida + Enter, o clic rueda para Radio/Chaflán/Ángulo."
                                     )
                                 };
                             } else if fin.radius_mm >= 0.1 {
-                                let chamfer = self.live_corner_chamfer;
-                                self.apply_live_corners(&fin.corners, fin.radius_mm, chamfer);
+                                let mode = self.live_corner_mode;
+                                let angle_deg = self.live_corner_angle_deg;
+                                self.apply_live_corners(&fin.corners, fin.radius_mm, mode, angle_deg);
                                 self.selected_live_corners.clear();
                                 self.live_corner_input.clear();
                             }
