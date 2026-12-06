@@ -354,6 +354,16 @@ pub enum Draft {
         dir2: Vec2,
     },
     DimMoveLabel(u64),
+    DimAdjustOffset {
+        dim_id: u64,
+        orig_offset: Vec2,
+        anchor: Vec2,
+    },
+    DimScaleFont {
+        dim_id: u64,
+        orig_text_scale: f32,
+        start_screen: Pos2,
+    },
     PenBezier {
         nodes: Vec<crate::model::BezierNode>,
         drag: Option<PenDragTarget>,
@@ -1551,6 +1561,7 @@ impl CadApp {
                 text_pos: None,
                 color: col,
                 kind: DimensionKind::Linear,
+                text_scale: self.dim_scale,
                 arrow_scale: self.dim_arrow_scale,
                 ext_scale: self.dim_ext_scale,
             });
@@ -1595,6 +1606,7 @@ impl CadApp {
             text_pos,
             color: self.dim_color,
             kind,
+            text_scale: self.dim_scale,
             arrow_scale: self.dim_arrow_scale,
             ext_scale: self.dim_ext_scale,
         });
@@ -1634,6 +1646,7 @@ impl CadApp {
                 sweep_angle,
                 arc_radius,
             },
+            text_scale: self.dim_scale,
             arrow_scale: self.dim_arrow_scale,
             ext_scale: self.dim_ext_scale,
         });
@@ -2387,6 +2400,15 @@ impl CadApp {
 
         // Escape
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.offset = orig_offset;
+                }
+            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.text_scale = orig_text_scale;
+                }
+            }
             self.draft = None;
             self.selected.clear();
             self.last_anchor = None;
@@ -2754,13 +2776,48 @@ impl CadApp {
             self.status = "Desplazar (Shift+M): arrastra un rectángulo para envolver los trazos/extremos a desplazar.".into();
             return;
         }
-        // M: Acotar — cicla por todos los botones de la barra (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo)
+        // M: Acotar — si ya estás en Acotar y hay cotas: M×1 mueve la cota más cercana en paralelo; M×2 escala su fuente ahí mismo.
         if !shift && ctx.input(|i| i.key_pressed(Key::M)) {
             if self.tool != Tool::Dimension {
                 self.set_tool(Tool::Dimension);
                 self.dim_mode = DimMode::PointToPoint;
                 self.dim_axis_lock = DimAxisLock::Free;
-                self.status = "Acotar: Punto a punto. Pulsa M para pasar al siguiente modo.".into();
+                self.status = "Acotar (M): Punto a punto · M (×1): mover cota cercana en paralelo · M (×2): escalar fuente.".into();
+            } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+                // 2nd press of M -> restore offset and switch to live font scaling on that same dimension
+                let mut orig_ts = 1.0_f32;
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.offset = orig_offset;
+                    orig_ts = d.text_scale;
+                }
+                let start_screen = self.last_screen_mouse.unwrap_or(Pos2::ZERO);
+                self.draft = Some(Draft::DimScaleFont {
+                    dim_id,
+                    orig_text_scale: orig_ts,
+                    start_screen,
+                });
+                self.status = "Acotar (M×2): mueve el ratón para escalar el tamaño de fuente de la cota · Clic/Enter: fijar · Esc: cancelar.".into();
+            } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.text_scale = orig_text_scale;
+                }
+                self.status = "Escalado de fuente cancelado.".into();
+            } else if !self.doc.dimensions.is_empty() && self.mouse_over_canvas && self.draft.is_none() {
+                if let Some(did) = self.nearest_dimension(self.last_world_mouse, f64::INFINITY) {
+                    let orig_offset = self
+                        .doc
+                        .dimensions
+                        .iter()
+                        .find(|d| d.id == did)
+                        .map(|d| d.offset)
+                        .unwrap_or(Vec2::ZERO);
+                    self.draft = Some(Draft::DimAdjustOffset {
+                        dim_id: did,
+                        orig_offset,
+                        anchor: self.last_world_mouse,
+                    });
+                    self.status = "Acotar (M×1): mueve la cota en paralelo y haz clic para fijar · Pulsa M otra vez para escalar su fuente · Esc: cancelar.".into();
+                }
             } else {
                 self.draft = None;
                 match (self.dim_mode, self.dim_axis_lock) {
@@ -3486,6 +3543,34 @@ impl CadApp {
             Some(Draft::DimAnglePlace { vertex, dir1, dir2 }) => {
                 self.commit_angle_dimension(vertex, dir1, dir2, self.last_world_mouse);
             }
+            Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) => {
+                if let Some(cur_off) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.offset) {
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.offset = orig_offset;
+                    }
+                    self.doc.push_undo();
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.offset = cur_off;
+                    }
+                    self.doc.mark_changed();
+                    self.draft = None;
+                    self.status = "Cota reacomodada en paralelo.".into();
+                }
+            }
+            Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) => {
+                if let Some(cur_ts) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.text_scale) {
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.text_scale = orig_text_scale;
+                    }
+                    self.doc.push_undo();
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        d.text_scale = cur_ts;
+                    }
+                    self.doc.mark_changed();
+                    self.draft = None;
+                    self.status = format!("Tamaño de fuente de la cota fijado ({cur_ts:.2}×).");
+                }
+            }
             Some(Draft::DimMoveLabel(dim_id)) => {
                 let target = geometry::quantize_vec2_half_mm(self.last_world_mouse);
                 if let Some(dim) = self.doc.dimensions.iter().find(|d| d.id == dim_id).cloned() {
@@ -4085,6 +4170,34 @@ impl CadApp {
         }
         if let Some(Draft::ClipboardPaste { quadrant }) = self.draft {
             self.paste_clipboard_at(world_raw, quadrant);
+            return;
+        }
+        if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+            if let Some(cur_off) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.offset) {
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.offset = orig_offset;
+                }
+                self.doc.push_undo();
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.offset = cur_off;
+                }
+                self.doc.mark_changed();
+                self.status = "Cota reacomodada en paralelo.".into();
+            }
+            return;
+        }
+        if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+            if let Some(cur_ts) = self.doc.dimensions.iter().find(|d| d.id == dim_id).map(|d| d.text_scale) {
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.text_scale = orig_text_scale;
+                }
+                self.doc.push_undo();
+                if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                    d.text_scale = cur_ts;
+                }
+                self.doc.mark_changed();
+                self.status = format!("Tamaño de fuente de la cota fijado ({cur_ts:.2}×).");
+            }
             return;
         }
         if let Some(Draft::DimMoveLabel(dim_id)) = self.draft {
@@ -9437,7 +9550,7 @@ impl eframe::App for CadApp {
                 // Right: 2-row program & view controls tray (Theme + Calc. área / Auto-cotas + Mostrar caras + Mostrar rejilla)
                 egui::SidePanel::right("cad_bottom_program_icons")
                     .resizable(false)
-                    .exact_width(430.0)
+                    .exact_width(478.0)
                     .frame(
                         egui::Frame::NONE
                             .fill(card_bg)
@@ -9582,17 +9695,21 @@ impl eframe::App for CadApp {
                                 });
                             });
 
-                            // Tray Row 2: Auto-cotas (Ocultas / Principales / Todas) — ALWAYS VISIBLE
+                            // Tray Row 2: Auto-cotas (Ocultas / Principales / Todas) + fixed Texto slider — ALWAYS VISIBLE
                             ui.allocate_ui(EguiVec2::new(ui.available_width(), 24.0), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
-                                    if self.dims_mode != DimsMode::Hidden {
-                                        ui.add(
-                                            egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
-                                                .show_value(false),
-                                        )
-                                        .on_hover_text("Tamaño de texto de auto-cotas");
-                                    }
+                                    ui.add_enabled(
+                                        self.dims_mode != DimsMode::Hidden,
+                                        egui::Slider::new(&mut self.dims_font_size, 8.0..=22.0)
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text("Tamaño de texto de auto-cotas");
+                                    ui.label(
+                                        RichText::new("Texto")
+                                            .size(11.0)
+                                            .color(if self.dims_mode != DimsMode::Hidden { text_primary } else { text_muted }),
+                                    );
                                     for (mode, label) in [
                                         (DimsMode::Todas, "Todas"),
                                         (DimsMode::Principales, "Principales"),
@@ -9888,14 +10005,16 @@ impl eframe::App for CadApp {
                                 }
                             });
                             ui.separator();
-                            ui.label(RichText::new("Tamaño").size(13.5).strong().color(Color32::from_rgb(0x7d, 0xd3, 0xfc)));
-                            ui.add(
-                                egui::Slider::new(&mut self.dim_scale, 0.5..=3.0)
-                                    .step_by(0.1)
-                                    .show_value(true)
-                                    .suffix("×"),
-                            );
-                            ui.separator();
+                            ui.label(RichText::new("Tamaño").size(13.0).strong().color(Color32::from_rgb(0x7d, 0xd3, 0xfc)));
+                            let size_changed = ui
+                                .add(
+                                    egui::Slider::new(&mut self.dim_scale, 0.4..=4.0)
+                                        .step_by(0.1)
+                                        .show_value(true)
+                                        .suffix("×"),
+                                )
+                                .on_hover_text("Tamaño de texto de la cota")
+                                .changed();
                             ui.label(RichText::new("Flechas").size(13.0).strong().color(Color32::from_rgb(0x86, 0xef, 0xac)));
                             let arrow_changed = ui
                                 .add(
@@ -9922,13 +10041,20 @@ impl eframe::App for CadApp {
                                 "Aplicar a existentes",
                                 Color32::from_rgb(0x16, 0xa3, 0x4a),
                             );
-                            if self.dim_apply_existing && (arrow_changed || ext_changed || toggled_apply) {
+                            if self.dim_apply_existing && (size_changed || arrow_changed || ext_changed || toggled_apply) {
                                 for d in &mut self.doc.dimensions {
+                                    d.text_scale = self.dim_scale;
                                     d.arrow_scale = self.dim_arrow_scale;
                                     d.ext_scale = self.dim_ext_scale;
                                 }
                                 self.doc.mark_changed();
                             }
+                            ui.end_row();
+                            ui.label(
+                                RichText::new("Tips Acotar: M (×1) mover cota cercana en paralelo · M (×2) escalar fuente en vivo · Clic/Enter: fijar · Shift+N: mover número")
+                                    .size(11.5)
+                                    .color(if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x7d, 0xd3, 0xfc) }),
+                            );
                         }
                         Tool::Pen => {
                             let node_count = match &self.draft {
@@ -10822,6 +10948,16 @@ impl eframe::App for CadApp {
                     } else if self.parts.picking_face {
                         self.parts.picking_face = false;
                         self.status = "Selección de área para piezas cancelada.".into();
+                    } else if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, .. }) = self.draft.take() {
+                        if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                            d.offset = orig_offset;
+                        }
+                        self.status = "Movimiento paralelo de cota cancelado.".into();
+                    } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, .. }) = self.draft.take() {
+                        if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                            d.text_scale = orig_text_scale;
+                        }
+                        self.status = "Escalado de fuente de cota cancelado.".into();
                     } else if let Some(Draft::DimPlace { dims, .. }) = self.draft.take() {
                         // Right-click keeps established dimensions right where they are (no displacement, never disappears!)
                         self.commit_dimensions(dims, Vec2::ZERO, "fijada(s) en su sitio");
@@ -11324,10 +11460,30 @@ impl eframe::App for CadApp {
                 );
                 let is_ruler_drag = matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
                 let is_parallel_repeat = matches!(self.draft, Some(Draft::ParallelRepeat(_)));
+                // Live parallel move (M×1) and live font scaling (M×2) on nearest dimension
+                if let Some(Draft::DimAdjustOffset { dim_id, orig_offset, anchor }) = self.draft {
+                    if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                        let dir = d.p2.sub(d.p1).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+                        let normal = Vec2::new(-dir.y, dir.x);
+                        let proj = self.last_world_mouse.sub(anchor).dot(normal);
+                        d.offset = orig_offset.add(normal.scale(proj));
+                    }
+                } else if let Some(Draft::DimScaleFont { dim_id, orig_text_scale, start_screen }) = self.draft {
+                    if let Some(sp) = self.last_screen_mouse {
+                        let delta_px = (sp.x - start_screen.x) - (sp.y - start_screen.y);
+                        let new_scale = (orig_text_scale * (1.0 + delta_px / 140.0)).clamp(0.4, 5.0);
+                        if let Some(d) = self.doc.dimensions.iter_mut().find(|d| d.id == dim_id) {
+                            d.text_scale = (new_scale * 20.0).round() / 20.0;
+                        }
+                    }
+                }
+
                 let is_dim_modal = matches!(
                     self.draft,
                     Some(
                         Draft::DimMoveLabel(_)
+                            | Draft::DimAdjustOffset { .. }
+                            | Draft::DimScaleFont { .. }
                             | Draft::DimPlace { .. }
                             | Draft::DimCirclePlace { .. }
                             | Draft::DimAnglePlace { .. }

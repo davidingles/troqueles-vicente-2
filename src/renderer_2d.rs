@@ -344,38 +344,49 @@ pub fn draw_dimension_item_styled(
     let stroke_w = (1.3 * dim_scale.sqrt()).clamp(1.0, 3.0);
     let dim_stroke = Stroke::new(stroke_w, col);
 
-    // Extension lines from anchor points to displaced dimension line (scaled by ext_scale)
-    if offset.len() > 0.15 && ext_scale > 0.01 {
-        let a0 = cam.world_to_screen(canvas_rect, p1);
-        let b0 = cam.world_to_screen(canvas_rect, p2);
-        let ext_s = Stroke::new(0.95_f32, ext_col);
-        let frac = ext_scale.min(1.0);
-        let overshoot_px = (ext_scale - 1.0).max(0.0) * 10.0 * dim_scale;
-        let va = sa - a0;
-        let vb = sb - b0;
-        let a_start = sa - va * frac;
-        let b_start = sb - vb * frac;
-        let a_end = if va.length() > 1e-3 {
-            sa + va.normalized() * overshoot_px
+    // Extension lines (scaled by ext_scale: 0 = hidden, 1 = exact, >1 = overshoot; also witness ticks if offset == 0)
+    if ext_scale > 0.01 {
+        let ext_s = Stroke::new(1.0_f32, ext_col);
+        if offset.len() > 0.15 {
+            let a0 = cam.world_to_screen(canvas_rect, p1);
+            let b0 = cam.world_to_screen(canvas_rect, p2);
+            let frac = ext_scale.min(1.0);
+            let overshoot_px = (ext_scale - 1.0).max(0.0) * 18.0;
+            let va = sa - a0;
+            let vb = sb - b0;
+            let a_start = sa - va * frac;
+            let b_start = sb - vb * frac;
+            let a_end = if va.length() > 1e-3 {
+                sa + va.normalized() * overshoot_px
+            } else {
+                sa
+            };
+            let b_end = if vb.length() > 1e-3 {
+                sb + vb.normalized() * overshoot_px
+            } else {
+                sb
+            };
+            p.line_segment([a_start, a_end], ext_s);
+            p.line_segment([b_start, b_end], ext_s);
         } else {
-            sa
-        };
-        let b_end = if vb.length() > 1e-3 {
-            sb + vb.normalized() * overshoot_px
-        } else {
-            sb
-        };
-        p.line_segment([a_start, a_end], ext_s);
-        p.line_segment([b_start, b_end], ext_s);
+            let delta = sb - sa;
+            if delta.length() > 2.0 {
+                let u = delta.normalized();
+                let perp = EguiVec2::new(-u.y, u.x);
+                let tick = (9.0 * ext_scale).clamp(2.0, 42.0);
+                p.line_segment([sa - perp * tick, sa + perp * tick], ext_s);
+                p.line_segment([sb - perp * tick, sb + perp * tick], ext_s);
+            }
+        }
     }
 
     // Main dimension line
     p.line_segment([sa, sb], dim_stroke);
 
-    // Arrowheads at both ends scaled by `dim_scale * arrow_scale`
+    // Arrowheads at both ends scaled by `arrow_scale`
     let delta = sb - sa;
     let len_px = delta.length();
-    let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+    let eff_arrow = arrow_scale.clamp(0.15, 6.0);
     let arrow_len = (9.0 * eff_arrow).clamp(2.5, 48.0);
     let arrow_w = (3.4 * eff_arrow).clamp(1.0, 18.0);
     if len_px > 2.0 {
@@ -529,7 +540,7 @@ pub fn draw_dimension_typed_styled(
             // Single arrowhead at circumference `sb`
             let delta = sb - sa;
             let len_px = delta.length();
-            let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+            let eff_arrow = arrow_scale.clamp(0.15, 6.0);
             let arrow_len = (9.0 * eff_arrow).clamp(2.5, 48.0);
             let arrow_w = (3.4 * eff_arrow).clamp(1.0, 18.0);
             if len_px > 2.0 {
@@ -633,7 +644,7 @@ pub fn draw_dimension_typed_styled(
                 p.add(egui::Shape::line(arc_pts.clone(), dim_stroke));
 
                 // Arrowheads tangent to both arc ends
-                let eff_arrow = (dim_scale * arrow_scale).clamp(0.15, 6.0);
+                let eff_arrow = arrow_scale.clamp(0.15, 6.0);
                 let arrow_len = (8.5 * eff_arrow).clamp(2.5, 42.0);
                 let arrow_w = (3.2 * eff_arrow).clamp(1.0, 16.0);
                 // Start arrowhead pointing toward arc_pts[0]
@@ -892,7 +903,7 @@ pub fn draw_cad_scene(
             dim.text_pos,
             &dim.label,
             col,
-            dim_scale,
+            dim.text_scale,
             dim.arrow_scale,
             dim.ext_scale,
             &dim.kind,

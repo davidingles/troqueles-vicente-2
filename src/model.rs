@@ -231,6 +231,8 @@ pub struct Dimension {
     #[serde(default)]
     pub kind: DimensionKind,
     #[serde(default = "default_one_f32")]
+    pub text_scale: f32,
+    #[serde(default = "default_one_f32")]
     pub arrow_scale: f32,
     #[serde(default = "default_one_f32")]
     pub ext_scale: f32,
