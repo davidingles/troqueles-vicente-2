@@ -535,6 +535,7 @@ pub struct CadApp {
     pub array_copies: usize,
     pub scale_factor: f64,
     pub move_copy: bool,
+    pub move_dim_mode: bool,
     pub move_dist_mm: f64,
     pub move_use_dist: bool,
     pub move_repeat_armed: bool,
@@ -698,6 +699,7 @@ impl Default for CadApp {
             array_copies: 0,
             scale_factor: 1.0,
             move_copy: false,
+            move_dim_mode: false,
             move_dist_mm: 20.0,
             move_use_dist: false,
             move_repeat_armed: false,
@@ -871,6 +873,9 @@ impl CadApp {
         self.xy_dim_focus = false;
         self.move_use_dist = false;
         self.move_repeat_armed = false;
+        if next != Tool::Move {
+            self.move_dim_mode = false;
+        }
         self.line_bezier_mode = false;
         self.transform_drag = None;
         if next != Tool::Text && self.text_editing.is_some() {
@@ -5249,6 +5254,26 @@ impl CadApp {
                 }
             }
             Tool::Move => {
+                if self.move_dim_mode && self.draft.is_none() {
+                    if let Some(did) = self.nearest_dimension(world_raw, f64::INFINITY) {
+                        let orig_offset = self
+                            .doc
+                            .dimensions
+                            .iter()
+                            .find(|d| d.id == did)
+                            .map(|d| d.offset)
+                            .unwrap_or(Vec2::ZERO);
+                        self.draft = Some(Draft::DimAdjustOffset {
+                            dim_id: did,
+                            orig_offset,
+                            anchor: world_raw,
+                        });
+                        self.status = "Mover cota: desplaza el ratón en paralelo y haz clic o Enter para fijar · Esc: cancelar.".into();
+                    } else {
+                        self.status = "No hay cotas en el diseño para mover.".into();
+                    }
+                    return;
+                }
                 if let Some(Draft::Move {
                     ids,
                     origin,
@@ -10723,11 +10748,14 @@ impl eframe::App for CadApp {
                         Tool::Move => {
                             opt_check_btn(ui, &mut self.move_copy, "Copiar", Color32::from_rgb(0xd9, 0x77, 0x06));
                             opt_check_btn(ui, &mut self.tangent_snap_active, "Imán tangente", Color32::from_rgb(0xc0, 0x26, 0xd3));
-                            ui.label(
-                                RichText::new("AltGr+G: mover en paralelo la cota más cercana al puntero")
-                                    .size(11.5)
-                                    .color(if light { Color32::from_rgb(0xb4, 0x53, 0x09) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) }),
-                            );
+                            if opt_check_btn(ui, &mut self.move_dim_mode, "Mover cota (AltGr+G)", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                self.draft = None;
+                                self.status = if self.move_dim_mode {
+                                    "Mover cota activo: haz clic cerca de una cota para moverla en paralelo (o usa AltGr+G).".into()
+                                } else {
+                                    "Mover cota desactivado.".into()
+                                };
+                            }
                         }
                         Tool::Stretch => {
                             let ready_count = match &self.draft {
