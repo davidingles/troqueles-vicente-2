@@ -16,7 +16,7 @@ use crate::model::{
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
-use crate::spatial::{SnapKind, SnapResult, SpatialIndex};
+use crate::spatial::{SmartGuidesResult, SnapKind, SnapResult, SpatialIndex};
 use crate::templates::{
     self, B1Params, CatalogCategory, CatalogEntry, CatalogSource, DividerParams, TrayParams,
     TuckBoxParams,
@@ -65,6 +65,7 @@ pub enum Tool {
     Area,
     Text,
     Stamp,
+    Align,
 }
 
 impl Tool {
@@ -103,6 +104,7 @@ impl Tool {
             Tool::Area => "Calc. área",
             Tool::Text => "Texto",
             Tool::Stamp => "Estampas",
+            Tool::Align => "Centrado",
         }
     }
 
@@ -140,6 +142,7 @@ impl Tool {
                 | Tool::Zoom
                 | Tool::Text
                 | Tool::Stamp
+                | Tool::Align
         )
     }
 
@@ -201,6 +204,7 @@ impl Tool {
             Tool::Area => Color32::from_rgb(0x10, 0xb9, 0x81),
             Tool::Text => Color32::from_rgb(0xf5, 0x9e, 0x0b),
             Tool::Stamp => Color32::from_rgb(0x14, 0xb8, 0xa6),
+            Tool::Align => Color32::from_rgb(0xc0, 0x84, 0xfc),
         }
     }
 
@@ -239,6 +243,7 @@ impl Tool {
             Tool::Area => "Calc. área",
             Tool::Text => "Texto (A)",
             Tool::Stamp => "Estampas (colocar o añadir diseños multi-vector)",
+            Tool::Align => "Centrado (alinear y repartir elementos seleccionados)",
         }
     }
 }
@@ -501,6 +506,34 @@ const PALETTE: [([u8; 3], &str); 6] = [
     ([0xa8, 0x55, 0xf7], "Morado"),
 ];
 
+#[derive(Debug, Clone)]
+pub struct StampPreviewCard {
+    pub name: String,
+    pub path: PathBuf,
+    pub preview_segs: Vec<(Vec2, Vec2, [u8; 3])>,
+}
+
+fn load_stamp_preview_cards() -> Vec<StampPreviewCard> {
+    templates::list_stamps()
+        .into_iter()
+        .map(|(name, path)| {
+            let preview_segs = templates::load_stamp_doc(&path)
+                .map(|doc| {
+                    doc.segments
+                        .iter()
+                        .map(|s| (s.p1, s.p2, s.effective_rgb()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            StampPreviewCard {
+                name,
+                path,
+                preview_segs,
+            }
+        })
+        .collect()
+}
+
 pub struct CadApp {
     pub doc: Document,
     pub spatial: SpatialIndex,
@@ -650,9 +683,12 @@ pub struct CadApp {
     pub live_corner_input: String,
     pub dieboard_group_id: Option<u64>,
     pub saved_stamps: Vec<(String, PathBuf)>,
+    pub stamp_cards: Vec<StampPreviewCard>,
     pub stamp_name_input: String,
     pub active_stamp: Option<(String, PathBuf, Document)>,
     pub stamp_angle_deg: f64,
+    pub smart_guides_enabled: bool,
+    pub last_smart_guides: SmartGuidesResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,9 +848,12 @@ impl Default for CadApp {
             live_corner_input: String::new(),
             dieboard_group_id: None,
             saved_stamps: templates::list_stamps(),
+            stamp_cards: load_stamp_preview_cards(),
             stamp_name_input: String::new(),
             active_stamp: None,
             stamp_angle_deg: 0.0,
+            smart_guides_enabled: true,
+            last_smart_guides: SmartGuidesResult::default(),
         }
     }
 }
@@ -4422,7 +4461,7 @@ impl CadApp {
             return;
         }
         match self.tool {
-            Tool::Select => {
+            Tool::Select | Tool::Align => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if !self.selected.remove(&tid) {
@@ -8231,9 +8270,28 @@ impl CadApp {
         }
     }
 
+    fn refresh_stamp_cards(&mut self) {
+        self.saved_stamps = templates::list_stamps();
+        self.stamp_cards = load_stamp_preview_cards();
+    }
+
+    fn apply_align_op(&mut self, op: geometry::AlignOp) {
+        self.doc.push_undo();
+        match geometry::align_or_distribute_selected(&mut self.doc, &self.selected, op) {
+            Ok(count) => {
+                self.spatial.ensure_fresh(&self.doc);
+                self.status = format!("Centrado · {}: {} elementos ajustados.", op.label(), count);
+            }
+            Err(msg) => {
+                let _ = self.doc.undo();
+                self.status = msg;
+            }
+        }
+    }
+
     fn activate_stamp_tool(&mut self) {
         self.set_tool(Tool::Stamp);
-        self.saved_stamps = templates::list_stamps();
+        self.refresh_stamp_cards();
         if let Some((ref name, ref path, _)) = self.active_stamp.clone() {
             if path.exists() {
                 self.status = format!(
@@ -8285,7 +8343,7 @@ impl CadApp {
 
         match templates::save_stamp_doc(&name, &self.doc) {
             Ok((clean_name, path)) => {
-                self.saved_stamps = templates::list_stamps();
+                self.refresh_stamp_cards();
                 self.stamp_name_input.clear();
                 self.select_stamp_by_path(&clean_name, &path);
                 self.status = format!(
@@ -9924,6 +9982,67 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Centrado button (Adobe Illustrator-style Align & Distribute)
+                    {
+                        let is_active = self.tool == Tool::Align;
+                        let accent = Color32::from_rgb(0xc0, 0x84, 0xfc);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(72.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_text(
+                            "Centrado: alinear (izquierda, centro H/V, derecha, arriba, abajo) y repartir equidistante los elementos seleccionados",
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x6d, 0x28, 0xd9)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_active || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(38.0, 30.0),
+                        );
+                        icons::draw_align_icon(p, icon_rect, light, is_active);
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "Centrado",
+                            FontId::proportional(12.5),
+                            if is_active && light { Color32::WHITE } else { text_primary },
+                        );
+                        if resp.clicked() {
+                            self.set_tool(Tool::Align);
+                            let n_obj = geometry::count_selected_align_objects(&self.doc, &self.selected);
+                            self.status = format!(
+                                "Centrado: {n_obj} objeto(s) seleccionado(s) · Elige una opción abajo o selecciona elementos en el lienzo."
+                            );
+                        }
+                    }
+
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -10024,6 +10143,7 @@ impl eframe::App for CadApp {
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
+                        Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -11063,27 +11183,33 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Stamp => {
-                            let resp_txt = ui.add(
-                                egui::TextEdit::singleline(&mut self.stamp_name_input)
-                                    .desired_width(135.0)
-                                    .hint_text("Nombre estampa..."),
-                            );
-                            let enter_add = resp_txt.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if opt_action_btn(ui, "Añadir", Color32::from_rgb(0x16, 0xa3, 0x4a))
-                                || enter_add
-                            {
-                                self.add_current_canvas_as_stamp();
-                            }
-                            if opt_action_btn(
-                                ui,
-                                &format!("↻ {:.0}°", self.stamp_angle_deg),
-                                Color32::from_rgb(0x02, 0x84, 0xc7),
-                            ) {
-                                self.stamp_angle_deg = (self.stamp_angle_deg + 90.0) % 360.0;
-                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                                let resp_txt = ui.add(
+                                    egui::TextEdit::singleline(&mut self.stamp_name_input)
+                                        .desired_width(126.0)
+                                        .hint_text("Nombre estampa..."),
+                                );
+                                let enter_add = resp_txt.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if opt_action_btn(ui, "Añadir", Color32::from_rgb(0x16, 0xa3, 0x4a))
+                                        || enter_add
+                                    {
+                                        self.add_current_canvas_as_stamp();
+                                    }
+                                    if opt_action_btn(
+                                        ui,
+                                        &format!("↻ {:.0}°", self.stamp_angle_deg),
+                                        Color32::from_rgb(0x02, 0x84, 0xc7),
+                                    ) {
+                                        self.stamp_angle_deg = (self.stamp_angle_deg + 90.0) % 360.0;
+                                    }
+                                });
+                            });
                             ui.separator();
-                            if self.saved_stamps.is_empty() {
+                            if self.stamp_cards.is_empty() {
                                 ui.label(
                                     RichText::new("Sin estampas aún · Dibuja un diseño y pulsa 'Añadir'")
                                         .size(12.5)
@@ -11091,35 +11217,167 @@ impl eframe::App for CadApp {
                                 );
                             } else {
                                 let active_path = self.active_stamp.as_ref().map(|(_, p, _)| p.clone());
-                                let stamps_snapshot = self.saved_stamps.clone();
+                                let cards_snapshot = self.stamp_cards.clone();
                                 let mut pick_stamp: Option<(String, PathBuf)> = None;
                                 let mut delete_path: Option<(String, PathBuf)> = None;
-                                for (sname, spath) in &stamps_snapshot {
-                                    let is_cur = active_path.as_ref() == Some(spath);
-                                    if opt_mode_btn(ui, sname, is_cur, Color32::from_rgb(0x0d, 0x94, 0x88)) {
-                                        pick_stamp = Some((sname.clone(), spath.clone()));
-                                    }
-                                    if is_cur
-                                        && ui
-                                            .small_button(
-                                                RichText::new("✕").color(Color32::from_rgb(0xf8, 0x71, 0x71)),
-                                            )
-                                            .on_hover_text(format!("Eliminar estampa '{sname}'"))
-                                            .clicked()
-                                    {
-                                        delete_path = Some((sname.clone(), spath.clone()));
-                                    }
-                                }
+
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("estampas_cards_scroll")
+                                    .max_height(74.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            for card in &cards_snapshot {
+                                                let is_cur = active_path.as_ref() == Some(&card.path);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    EguiVec2::new(78.0, 66.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let hovered = resp.hovered();
+                                                let accent = Color32::from_rgb(0x14, 0xb8, 0xa6);
+                                                let bg = if is_cur {
+                                                    if light {
+                                                        Color32::from_rgb(0xcc, 0xfb, 0xf1)
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(0x14, 0xb8, 0xa6, 48)
+                                                    }
+                                                } else if hovered {
+                                                    btn_hover
+                                                } else {
+                                                    card_bg
+                                                };
+                                                let border = if is_cur {
+                                                    Stroke::new(1.8_f32, accent)
+                                                } else if hovered {
+                                                    Stroke::new(1.2_f32, accent)
+                                                } else {
+                                                    Stroke::new(1.0_f32, card_border)
+                                                };
+                                                let p = ui.painter();
+                                                p.rect_filled(rect, 6.0, bg);
+                                                p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+
+                                                // Miniature vector preview inside top area of card
+                                                let prev_rect = Rect::from_min_max(
+                                                    Pos2::new(rect.min.x + 5.0, rect.min.y + 4.0),
+                                                    Pos2::new(rect.max.x - 5.0, rect.max.y - 18.0),
+                                                );
+                                                let prev_bg = if light {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(0x07, 0x0b, 0x12)
+                                                };
+                                                p.rect_filled(prev_rect, 3.0, prev_bg);
+                                                if !card.preview_segs.is_empty() {
+                                                    let mut min_x = f64::INFINITY;
+                                                    let mut max_x = f64::NEG_INFINITY;
+                                                    let mut min_y = f64::INFINITY;
+                                                    let mut max_y = f64::NEG_INFINITY;
+                                                    for &(a, b, _) in &card.preview_segs {
+                                                        min_x = min_x.min(a.x).min(b.x);
+                                                        max_x = max_x.max(a.x).max(b.x);
+                                                        min_y = min_y.min(a.y).min(b.y);
+                                                        max_y = max_y.max(a.y).max(b.y);
+                                                    }
+                                                    let w = (max_x - min_x).max(1e-3);
+                                                    let h = (max_y - min_y).max(1e-3);
+                                                    let inner = prev_rect.shrink(3.0);
+                                                    let scale = ((inner.width() as f64) / w)
+                                                        .min((inner.height() as f64) / h);
+                                                    let cx = 0.5 * (min_x + max_x);
+                                                    let cy = 0.5 * (min_y + max_y);
+                                                    let to_card = |pt: Vec2| -> Pos2 {
+                                                        Pos2::new(
+                                                            inner.center().x + ((pt.x - cx) * scale) as f32,
+                                                            inner.center().y - ((pt.y - cy) * scale) as f32,
+                                                        )
+                                                    };
+                                                    let clip_p = p.with_clip_rect(prev_rect);
+                                                    for &(a, b, rgb) in &card.preview_segs {
+                                                        let col = if light && rgb[0] > 230 && rgb[1] > 230 && rgb[2] > 230 {
+                                                            Color32::from_rgb(0x11, 0x18, 0x27)
+                                                        } else {
+                                                            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                                        };
+                                                        clip_p.line_segment(
+                                                            [to_card(a), to_card(b)],
+                                                            Stroke::new(1.1_f32, col),
+                                                        );
+                                                    }
+                                                }
+
+                                                // Stamp name at bottom of card
+                                                let short_name: String = if card.name.chars().count() > 10 {
+                                                    format!("{}…", card.name.chars().take(9).collect::<String>())
+                                                } else {
+                                                    card.name.clone()
+                                                };
+                                                p.text(
+                                                    Pos2::new(rect.center().x, rect.max.y - 9.0),
+                                                    Align2::CENTER_CENTER,
+                                                    short_name,
+                                                    FontId::proportional(10.5),
+                                                    if is_cur {
+                                                        if light { Color32::from_rgb(0x0f, 0x76, 0x6e) } else { Color32::WHITE }
+                                                    } else {
+                                                        text_primary
+                                                    },
+                                                );
+
+                                                // Small delete '×' corner hitbox on active or hovered card
+                                                let del_rect = Rect::from_min_max(
+                                                    Pos2::new(rect.max.x - 15.0, rect.min.y + 1.0),
+                                                    Pos2::new(rect.max.x - 1.0, rect.min.y + 15.0),
+                                                );
+                                                let pointer_in_del = ui
+                                                    .input(|i| i.pointer.hover_pos())
+                                                    .map_or(false, |pos| del_rect.contains(pos));
+                                                if is_cur || hovered {
+                                                    p.rect_filled(
+                                                        del_rect,
+                                                        3.0,
+                                                        if pointer_in_del {
+                                                            Color32::from_rgb(0xdc, 0x26, 0x26)
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 175)
+                                                        },
+                                                    );
+                                                    p.text(
+                                                        del_rect.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        "×",
+                                                        FontId::proportional(11.0),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+
+                                                let clicked = resp
+                                                    .on_hover_text(format!(
+                                                        "Estampa '{}' · Clic para cargar en el puntero (× arriba derecha para borrar)",
+                                                        card.name
+                                                    ))
+                                                    .clicked();
+                                                if clicked {
+                                                    if pointer_in_del {
+                                                        delete_path = Some((card.name.clone(), card.path.clone()));
+                                                    } else {
+                                                        pick_stamp = Some((card.name.clone(), card.path.clone()));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+
                                 if let Some((n, p)) = pick_stamp {
                                     self.select_stamp_by_path(&n, &p);
                                 }
                                 if let Some((n, p)) = delete_path {
                                     match templates::delete_stamp(&p) {
                                         Ok(_) => {
-                                            self.saved_stamps = templates::list_stamps();
+                                            self.refresh_stamp_cards();
                                             self.active_stamp = None;
-                                            if let Some((next_n, next_p)) = self.saved_stamps.first().cloned() {
-                                                self.select_stamp_by_path(&next_n, &next_p);
+                                            if let Some(next) = self.stamp_cards.first().cloned() {
+                                                self.select_stamp_by_path(&next.name, &next.path);
                                             }
                                             self.status = format!("Estampa '{n}' eliminada.");
                                         }
@@ -11127,6 +11385,85 @@ impl eframe::App for CadApp {
                                     }
                                 }
                             }
+                        }
+                        Tool::Align => {
+                            let n_obj = geometry::count_selected_align_objects(&self.doc, &self.selected);
+                            let align_ops = [
+                                (geometry::AlignOp::Left, "Izq.", "Alinear a la izquierda"),
+                                (geometry::AlignOp::CenterH, "Centro H", "Centrar horizontalmente"),
+                                (geometry::AlignOp::Right, "Der.", "Alinear a la derecha"),
+                                (geometry::AlignOp::Top, "Arriba", "Alinear arriba"),
+                                (geometry::AlignOp::CenterV, "Centro V", "Centrar verticalmente"),
+                                (geometry::AlignOp::Bottom, "Abajo", "Alinear abajo"),
+                                (geometry::AlignOp::DistributeH, "Repartir X", "Repartir equidistante en eje horizontal (3+ elementos)"),
+                                (geometry::AlignOp::DistributeV, "Repartir Y", "Repartir equidistante en eje vertical (3+ elementos)"),
+                            ];
+                            for (idx, (op, short_lbl, tip)) in align_ops.iter().enumerate() {
+                                if idx == 3 || idx == 6 {
+                                    ui.separator();
+                                }
+                                let min_req = if matches!(op, geometry::AlignOp::DistributeH | geometry::AlignOp::DistributeV) {
+                                    3
+                                } else {
+                                    2
+                                };
+                                let enabled = n_obj >= min_req;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(66.0, 52.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let accent = if idx >= 6 {
+                                    Color32::from_rgb(0x14, 0xb8, 0xa6)
+                                } else {
+                                    Color32::from_rgb(0xc0, 0x84, 0xfc)
+                                };
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if hovered && enabled {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if hovered && enabled {
+                                    Stroke::new(1.4_f32, disp_accent)
+                                } else {
+                                    Stroke::new(1.0_f32, card_border)
+                                };
+                                let fg = if enabled {
+                                    disp_accent
+                                } else {
+                                    text_muted
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 6.0, bg);
+                                p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+                                let ico_r = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 18.0),
+                                    EguiVec2::new(26.0, 22.0),
+                                );
+                                icons::draw_align_op_icon(p, ico_r, *op, fg);
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 10.0),
+                                    Align2::CENTER_CENTER,
+                                    *short_lbl,
+                                    FontId::proportional(11.0),
+                                    if enabled { text_primary } else { text_muted },
+                                );
+                                if resp.on_hover_text(*tip).clicked() {
+                                    self.apply_align_op(*op);
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{n_obj} obj."))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if n_obj >= 2 {
+                                        Color32::from_rgb(0xc0, 0x84, 0xfc)
+                                    } else {
+                                        text_muted
+                                    }),
+                            );
                         }
                         Tool::Guide => {
                             if opt_mode_btn(ui, "— Horizontal", !self.guide_use_angle && self.guide_horizontal, Color32::from_rgb(0x0d, 0x94, 0x88)) {
@@ -11430,8 +11767,18 @@ impl eframe::App for CadApp {
                         } else {
                             self.last_snap = SnapResult { point: raw, kind: None };
                         }
+                        self.last_smart_guides = SmartGuidesResult::default();
                     } else {
-                        self.last_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                        let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                        if self.smart_guides_enabled {
+                            let (snapped, sg) =
+                                self.spatial.eval_smart_guides(&self.doc, base_snap, snap_tol_mm);
+                            self.last_snap = snapped;
+                            self.last_smart_guides = sg;
+                        } else {
+                            self.last_snap = base_snap;
+                            self.last_smart_guides = SmartGuidesResult::default();
+                        }
                     }
                 }
 
@@ -12286,7 +12633,7 @@ impl eframe::App for CadApp {
                     && !transform_handle_active
                     && (matches!(
                         self.tool,
-                        Tool::Select | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom
+                        Tool::Select | Tool::Align | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom
                     ) || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
@@ -12308,7 +12655,7 @@ impl eframe::App for CadApp {
                             let min = Vec2::new(start.x.min(current.x), start.y.min(current.y));
                             let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
                             match self.tool {
-                                Tool::Select | Tool::Transform => {
+                                Tool::Select | Tool::Align | Tool::Transform => {
                                     let seg_ids = self.spatial.segments_in_box(&self.doc, min, max);
                                     let guide_ids = if self.tool == Tool::Transform {
                                         Vec::new()
@@ -12659,6 +13006,15 @@ impl eframe::App for CadApp {
                 }
                 if matches!(self.tool, Tool::Line | Tool::Pen) && !self.doc.bezier_paths.is_empty() {
                     self.draw_persistent_spline_handles(&painter, canvas_rect, hovered_spline_handle);
+                }
+                if self.mouse_over_canvas && self.smart_guides_enabled && self.last_smart_guides.is_active() {
+                    renderer_2d::draw_smart_guides(
+                        &painter,
+                        canvas_rect,
+                        &self.cam,
+                        self.last_snap.point,
+                        self.last_smart_guides,
+                    );
                 }
                 if self.mouse_over_canvas
                     || (self.tool == Tool::Transform && !self.selected.is_empty())

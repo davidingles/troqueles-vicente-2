@@ -3437,6 +3437,358 @@ pub fn add_dieboard_template(
     })
 }
 
+/// Alignment and equidistant distribution operations (Adobe Illustrator-style "Centrado").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignOp {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+    DistributeH,
+    DistributeV,
+}
+
+impl AlignOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlignOp::Left => "Izquierda",
+            AlignOp::CenterH => "Centrar H",
+            AlignOp::Right => "Derecha",
+            AlignOp::Top => "Arriba",
+            AlignOp::CenterV => "Centrar V",
+            AlignOp::Bottom => "Abajo",
+            AlignOp::DistributeH => "Repartir H",
+            AlignOp::DistributeV => "Repartir V",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AlignObject {
+    seg_indices: Vec<usize>,
+    bezier_indices: Vec<usize>,
+    text_indices: Vec<usize>,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl AlignObject {
+    fn cx(&self) -> f64 {
+        0.5 * (self.min_x + self.max_x)
+    }
+    fn cy(&self) -> f64 {
+        0.5 * (self.min_y + self.max_y)
+    }
+    fn width(&self) -> f64 {
+        (self.max_x - self.min_x).max(0.0)
+    }
+    fn height(&self) -> f64 {
+        (self.max_y - self.min_y).max(0.0)
+    }
+}
+
+/// Groups currently selected elements into rigid objects (by `group_id` or connected segment vertices,
+/// plus standalone Bézier paths and texts) so aligning/distributing moves each figure as a unit.
+fn collect_selected_align_objects(doc: &Document, selected: &HashSet<u64>) -> Vec<AlignObject> {
+    let mut objects: Vec<AlignObject> = Vec::new();
+    let mut visited_segs: HashSet<usize> = HashSet::new();
+
+    // 1. Collect selected segment indices
+    let sel_seg_indices: Vec<usize> = doc
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| selected.contains(&s.id))
+        .map(|(i, _)| i)
+        .collect();
+
+    // Group segments sharing the same group_id first
+    let mut by_group: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut ungrouped: Vec<usize> = Vec::new();
+    for &idx in &sel_seg_indices {
+        if let Some(gid) = doc.segments[idx].group_id {
+            by_group.entry(gid).or_default().push(idx);
+        } else {
+            ungrouped.push(idx);
+        }
+    }
+
+    for (_, indices) in by_group {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &i in &indices {
+            visited_segs.insert(i);
+            let s = &doc.segments[i];
+            min_x = min_x.min(s.p1.x).min(s.p2.x);
+            max_x = max_x.max(s.p1.x).max(s.p2.x);
+            min_y = min_y.min(s.p1.y).min(s.p2.y);
+            max_y = max_y.max(s.p1.y).max(s.p2.y);
+        }
+        if min_x.is_finite() {
+            objects.push(AlignObject {
+                seg_indices: indices,
+                bezier_indices: Vec::new(),
+                text_indices: Vec::new(),
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            });
+        }
+    }
+
+    // Connected components among ungrouped selected segments (tolerance 0.25 mm)
+    let tol = 0.25;
+    for &start in &ungrouped {
+        if visited_segs.contains(&start) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        visited_segs.insert(start);
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            let sc = &doc.segments[cur];
+            for &other in &ungrouped {
+                if visited_segs.contains(&other) {
+                    continue;
+                }
+                let so = &doc.segments[other];
+                if sc.p1.dist(so.p1) <= tol
+                    || sc.p1.dist(so.p2) <= tol
+                    || sc.p2.dist(so.p1) <= tol
+                    || sc.p2.dist(so.p2) <= tol
+                {
+                    visited_segs.insert(other);
+                    queue.push_back(other);
+                }
+            }
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &i in &comp {
+            let s = &doc.segments[i];
+            min_x = min_x.min(s.p1.x).min(s.p2.x);
+            max_x = max_x.max(s.p1.x).max(s.p2.x);
+            min_y = min_y.min(s.p1.y).min(s.p2.y);
+            max_y = max_y.max(s.p1.y).max(s.p2.y);
+        }
+        if min_x.is_finite() {
+            objects.push(AlignObject {
+                seg_indices: comp,
+                bezier_indices: Vec::new(),
+                text_indices: Vec::new(),
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            });
+        }
+    }
+
+    // Attach selected BezierPaths whose group matches an existing object, or add standalone
+    for (bi, bp) in doc.bezier_paths.iter().enumerate() {
+        if !selected.contains(&bp.id) {
+            continue;
+        }
+        // Check if already represented via segment group_id == bp.id
+        if let Some(obj) = objects.iter_mut().find(|o| {
+            o.seg_indices
+                .first()
+                .and_then(|&si| doc.segments[si].group_id)
+                == Some(bp.id)
+        }) {
+            obj.bezier_indices.push(bi);
+            continue;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for n in &bp.nodes {
+            min_x = min_x.min(n.anchor.x);
+            max_x = max_x.max(n.anchor.x);
+            min_y = min_y.min(n.anchor.y);
+            max_y = max_y.max(n.anchor.y);
+        }
+        if min_x.is_finite() {
+            objects.push(AlignObject {
+                seg_indices: Vec::new(),
+                bezier_indices: vec![bi],
+                text_indices: Vec::new(),
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            });
+        }
+    }
+
+    // Standalone selected texts
+    for (ti, t) in doc.texts.iter().enumerate() {
+        if !selected.contains(&t.id) {
+            continue;
+        }
+        let approx_w = (t.content.chars().count().max(1) as f64) * (t.size_mm as f64) * 0.55;
+        let approx_h = t.size_mm as f64;
+        objects.push(AlignObject {
+            seg_indices: Vec::new(),
+            bezier_indices: Vec::new(),
+            text_indices: vec![ti],
+            min_x: t.pos.x,
+            max_x: t.pos.x + approx_w,
+            min_y: t.pos.y,
+            max_y: t.pos.y + approx_h,
+        });
+    }
+
+    objects
+}
+
+/// Counts how many distinct alignable objects are currently selected.
+pub fn count_selected_align_objects(doc: &Document, selected: &HashSet<u64>) -> usize {
+    collect_selected_align_objects(doc, selected).len()
+}
+
+/// Aligns or equidistantly distributes the currently selected objects (Adobe Illustrator style).
+/// Returns the number of objects affected.
+pub fn align_or_distribute_selected(
+    doc: &mut Document,
+    selected: &HashSet<u64>,
+    op: AlignOp,
+) -> Result<usize, String> {
+    let mut objects = collect_selected_align_objects(doc, selected);
+    let min_needed = match op {
+        AlignOp::DistributeH | AlignOp::DistributeV => 3,
+        _ => 2,
+    };
+    if objects.len() < min_needed {
+        return Err(if min_needed == 3 {
+            format!(
+                "Selecciona al menos 3 elementos para '{}' (actualmente {}).",
+                op.label(),
+                objects.len()
+            )
+        } else {
+            format!(
+                "Selecciona al menos 2 elementos para '{}' (actualmente {}).",
+                op.label(),
+                objects.len()
+            )
+        });
+    }
+
+    let sel_min_x = objects.iter().map(|o| o.min_x).fold(f64::INFINITY, f64::min);
+    let sel_max_x = objects.iter().map(|o| o.max_x).fold(f64::NEG_INFINITY, f64::max);
+    let sel_min_y = objects.iter().map(|o| o.min_y).fold(f64::INFINITY, f64::min);
+    let sel_max_y = objects.iter().map(|o| o.max_y).fold(f64::NEG_INFINITY, f64::max);
+    let sel_cx = 0.5 * (sel_min_x + sel_max_x);
+    let sel_cy = 0.5 * (sel_min_y + sel_max_y);
+
+    let mut deltas: Vec<Vec2> = vec![Vec2::ZERO; objects.len()];
+
+    match op {
+        AlignOp::Left => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].x = sel_min_x - o.min_x;
+            }
+        }
+        AlignOp::CenterH => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].x = sel_cx - o.cx();
+            }
+        }
+        AlignOp::Right => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].x = sel_max_x - o.max_x;
+            }
+        }
+        AlignOp::Top => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].y = sel_max_y - o.max_y;
+            }
+        }
+        AlignOp::CenterV => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].y = sel_cy - o.cy();
+            }
+        }
+        AlignOp::Bottom => {
+            for (i, o) in objects.iter().enumerate() {
+                deltas[i].y = sel_min_y - o.min_y;
+            }
+        }
+        AlignOp::DistributeH => {
+            objects.sort_by(|a, b| a.cx().partial_cmp(&b.cx()).unwrap_or(std::cmp::Ordering::Equal));
+            deltas = vec![Vec2::ZERO; objects.len()];
+            let n = objects.len();
+            let total_w: f64 = objects.iter().map(|o| o.width()).sum();
+            let span = objects[n - 1].max_x - objects[0].min_x;
+            let gap = (span - total_w) / ((n - 1) as f64);
+            let mut cursor_x = objects[0].min_x;
+            for i in 0..n {
+                deltas[i].x = cursor_x - objects[i].min_x;
+                cursor_x += objects[i].width() + gap;
+            }
+        }
+        AlignOp::DistributeV => {
+            objects.sort_by(|a, b| a.cy().partial_cmp(&b.cy()).unwrap_or(std::cmp::Ordering::Equal));
+            deltas = vec![Vec2::ZERO; objects.len()];
+            let n = objects.len();
+            let total_h: f64 = objects.iter().map(|o| o.height()).sum();
+            let span = objects[n - 1].max_y - objects[0].min_y;
+            let gap = (span - total_h) / ((n - 1) as f64);
+            let mut cursor_y = objects[0].min_y;
+            for i in 0..n {
+                deltas[i].y = cursor_y - objects[i].min_y;
+                cursor_y += objects[i].height() + gap;
+            }
+        }
+    }
+
+    for (obj, d) in objects.iter().zip(deltas.iter()) {
+        if d.x.abs() < 1e-9 && d.y.abs() < 1e-9 {
+            continue;
+        }
+        for &si in &obj.seg_indices {
+            if let Some(s) = doc.segments.get_mut(si) {
+                s.p1 = s.p1.add(*d);
+                s.p2 = s.p2.add(*d);
+            }
+        }
+        for &bi in &obj.bezier_indices {
+            if let Some(bp) = doc.bezier_paths.get_mut(bi) {
+                for n in &mut bp.nodes {
+                    n.anchor = n.anchor.add(*d);
+                    if let Some(hi) = &mut n.handle_in {
+                        *hi = hi.add(*d);
+                    }
+                    if let Some(ho) = &mut n.handle_out {
+                        *ho = ho.add(*d);
+                    }
+                }
+            }
+        }
+        for &ti in &obj.text_indices {
+            if let Some(t) = doc.texts.get_mut(ti) {
+                t.pos = t.pos.add(*d);
+            }
+        }
+    }
+
+    doc.mark_changed();
+    Ok(objects.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3979,5 +4331,45 @@ mod tests {
         assert_eq!(doc.segments.len(), count_before);
         assert!((res2.board_width_mm - 380.0).abs() < 1e-6);
         assert!((res2.board_height_mm - 280.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn align_and_distribute_moves_rigid_shapes_equidistantly() {
+        let mut doc = Document::new();
+        // 3 separate 20x20 squares at x=[0..20], x=[30..50], x=[100..120], staggered in Y
+        let r1 = add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(20.0, 20.0), StrokeKind::Cut, None).unwrap();
+        let r2 = add_rectangle(&mut doc, Vec2::new(30.0, 40.0), Vec2::new(50.0, 60.0), StrokeKind::Cut, None).unwrap();
+        let r3 = add_rectangle(&mut doc, Vec2::new(100.0, 10.0), Vec2::new(120.0, 30.0), StrokeKind::Cut, None).unwrap();
+        let sel: HashSet<u64> = r1.iter().chain(r2.iter()).chain(r3.iter()).copied().collect();
+
+        assert_eq!(count_selected_align_objects(&doc, &sel), 3);
+
+        // Equidistant Horizontal Distribute: total span = 120, total width = 60 -> gap = 30 -> r2 should move to x=[50..70]
+        align_or_distribute_selected(&mut doc, &sel, AlignOp::DistributeH).unwrap();
+        let r2_min_x = r2.iter().map(|id| {
+            let s = &doc.segments[doc.find_segment_index(*id).unwrap()];
+            s.p1.x.min(s.p2.x)
+        }).fold(f64::INFINITY, f64::min);
+        assert!((r2_min_x - 50.0).abs() < 1e-6, "Expected r2 min_x = 50, got {r2_min_x}");
+
+        // Center vertically: selection y in [0, 60] -> cy = 30 -> all 3 squares should have y in [20, 40]
+        align_or_distribute_selected(&mut doc, &sel, AlignOp::CenterV).unwrap();
+        for group in [&r1, &r2, &r3] {
+            let min_y = group.iter().map(|id| {
+                let s = &doc.segments[doc.find_segment_index(*id).unwrap()];
+                s.p1.y.min(s.p2.y)
+            }).fold(f64::INFINITY, f64::min);
+            assert!((min_y - 20.0).abs() < 1e-6, "Expected centered min_y = 20, got {min_y}");
+        }
+
+        // Align Left: all 3 squares should have min_x = 0
+        align_or_distribute_selected(&mut doc, &sel, AlignOp::Left).unwrap();
+        for group in [&r1, &r2, &r3] {
+            let min_x = group.iter().map(|id| {
+                let s = &doc.segments[doc.find_segment_index(*id).unwrap()];
+                s.p1.x.min(s.p2.x)
+            }).fold(f64::INFINITY, f64::min);
+            assert!(min_x.abs() < 1e-6, "Expected left-aligned min_x = 0, got {min_x}");
+        }
     }
 }

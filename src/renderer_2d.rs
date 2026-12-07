@@ -5,7 +5,7 @@ use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, Vec2 as
 
 use crate::model::{Camera2D, DimensionKind, Document, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
-use crate::spatial::{SnapKind, SnapResult};
+use crate::spatial::{SmartGuidesResult, SnapKind, SnapResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DimsMode {
@@ -1036,9 +1036,95 @@ pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, sn
             ];
             p.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.6, col)));
         }
+        SnapKind::Center => {
+            let pink = Color32::from_rgb(0xf4, 0x72, 0xb6);
+            p.circle_stroke(s, 5.5, Stroke::new(1.5_f32, pink));
+            p.line_segment([Pos2::new(s.x - 8.0, s.y), Pos2::new(s.x + 8.0, s.y)], Stroke::new(1.2_f32, pink));
+            p.line_segment([Pos2::new(s.x, s.y - 8.0), Pos2::new(s.x, s.y + 8.0)], Stroke::new(1.2_f32, pink));
+        }
         SnapKind::Edge | SnapKind::Guide => {
             p.circle(s, 4.5, fill, Stroke::new(1.5, col));
         }
+        SnapKind::SmartGuide => {
+            let pink = Color32::from_rgb(0xf4, 0x72, 0xb6);
+            p.circle_filled(s, 2.8, pink);
+        }
+    }
+}
+
+/// Renders Adobe Illustrator-style subtle pink Smart Guides:
+/// - Virtual circle center crosshair + "centro" tag when hovering the center of any circle.
+/// - Thin subtle pink alignment lines when aligned vertically (X) or horizontally (Y) with another figure.
+pub fn draw_smart_guides(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    cursor_world: Vec2,
+    sg: SmartGuidesResult,
+) {
+    if !sg.is_active() {
+        return;
+    }
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+    let pink_line = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xf4, 0x72, 0xb6, 155));
+    let pink_soft = Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(0xf4, 0x72, 0xb6, 110));
+    let pink_text = Color32::from_rgb(0xf4, 0x72, 0xb6);
+    let cur_s = cam.world_to_screen(canvas_rect, cursor_world);
+
+    // 1. Vertical Smart Guide (aligned X with another element)
+    if let Some((gx, anchor)) = sg.v_guide {
+        let anchor_s = cam.world_to_screen(canvas_rect, anchor);
+        let sx = cam.world_to_screen(canvas_rect, Vec2::new(gx, cursor_world.y)).x;
+        let y0 = anchor_s.y.min(cur_s.y) - 18.0;
+        let y1 = anchor_s.y.max(cur_s.y) + 18.0;
+        p.line_segment([Pos2::new(sx, y0), Pos2::new(sx, y1)], pink_line);
+        // Subtle anchor tick at the matched element
+        let r = 3.0_f32;
+        p.line_segment([Pos2::new(anchor_s.x - r, anchor_s.y), Pos2::new(anchor_s.x + r, anchor_s.y)], pink_line);
+        p.line_segment([Pos2::new(anchor_s.x, anchor_s.y - r), Pos2::new(anchor_s.x, anchor_s.y + r)], pink_line);
+    }
+
+    // 2. Horizontal Smart Guide (aligned Y with another element)
+    if let Some((gy, anchor)) = sg.h_guide {
+        let anchor_s = cam.world_to_screen(canvas_rect, anchor);
+        let sy = cam.world_to_screen(canvas_rect, Vec2::new(cursor_world.x, gy)).y;
+        let x0 = anchor_s.x.min(cur_s.x) - 18.0;
+        let x1 = anchor_s.x.max(cur_s.x) + 18.0;
+        p.line_segment([Pos2::new(x0, sy), Pos2::new(x1, sy)], pink_line);
+        let r = 3.0_f32;
+        p.line_segment([Pos2::new(anchor_s.x - r, anchor_s.y), Pos2::new(anchor_s.x + r, anchor_s.y)], pink_line);
+        p.line_segment([Pos2::new(anchor_s.x, anchor_s.y - r), Pos2::new(anchor_s.x, anchor_s.y + r)], pink_line);
+    }
+
+    // 3. Virtual Circle Center highlight ("centro")
+    if let Some((center, radius)) = sg.circle_center {
+        let cs = cam.world_to_screen(canvas_rect, center);
+        let r_px = (radius * cam.zoom) as f32;
+        if r_px > 6.0 && r_px < 2000.0 {
+            // Very subtle pink dashed/thin ring around the detected circle
+            p.circle_stroke(cs, r_px, pink_soft);
+        }
+        p.line_segment([Pos2::new(cs.x - 10.0, cs.y), Pos2::new(cs.x + 10.0, cs.y)], pink_line);
+        p.line_segment([Pos2::new(cs.x, cs.y - 10.0), Pos2::new(cs.x, cs.y + 10.0)], pink_line);
+        p.text(
+            cs + EguiVec2::new(9.0, -9.0),
+            Align2::LEFT_BOTTOM,
+            "centro",
+            FontId::proportional(11.0),
+            pink_text,
+        );
+    } else if sg.v_guide.is_some() && sg.h_guide.is_some() {
+        p.text(
+            cur_s + EguiVec2::new(8.0, -8.0),
+            Align2::LEFT_BOTTOM,
+            "intersección",
+            FontId::proportional(10.5),
+            pink_text,
+        );
     }
 }
 

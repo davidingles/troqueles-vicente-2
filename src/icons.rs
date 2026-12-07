@@ -442,6 +442,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::Stamp => {
             draw_estampas_icon(painter, rect, false, false);
         }
+        Tool::Align => {
+            draw_align_icon(painter, rect, false, false);
+        }
     }
 }
 
@@ -997,4 +1000,126 @@ pub fn draw_estampas_icon(painter: &Painter, rect: Rect, light: bool, active: bo
         [Pos2::new(c.x - w * 0.92, y_ink), Pos2::new(c.x + w * 0.92, y_ink)],
         Stroke::new(1.7_f32, main_col),
     );
+}
+
+/// Draws a crisp Adobe Illustrator-style "Centrado" (Align & Distribute) icon:
+/// vertical center axis + two horizontally centered bars of different widths.
+pub fn draw_align_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let main_col = if active && light {
+        Color32::WHITE
+    } else if light {
+        Color32::from_rgb(0x6d, 0x28, 0xd9)
+    } else {
+        Color32::from_rgb(0xc0, 0x84, 0xfc)
+    };
+    let fill = Color32::from_rgba_unmultiplied(main_col.r(), main_col.g(), main_col.b(), 65);
+    let s = Stroke::new(1.4_f32, main_col);
+
+    // Vertical center alignment axis
+    painter.line_segment(
+        [Pos2::new(c.x, c.y - h * 0.92), Pos2::new(c.x, c.y + h * 0.92)],
+        Stroke::new(1.5_f32, main_col),
+    );
+    // Top wider rectangle centered on axis
+    let top_bar = Rect::from_center_size(
+        Pos2::new(c.x, c.y - h * 0.34),
+        EguiVec2::new(w * 1.65, h * 0.44),
+    );
+    painter.rect_filled(top_bar, 1.5, fill);
+    painter.rect_stroke(top_bar, 1.5, s, egui::StrokeKind::Inside);
+    // Bottom narrower rectangle centered on axis
+    let bot_bar = Rect::from_center_size(
+        Pos2::new(c.x, c.y + h * 0.36),
+        EguiVec2::new(w * 1.05, h * 0.44),
+    );
+    painter.rect_filled(bot_bar, 1.5, fill);
+    painter.rect_stroke(bot_bar, 1.5, s, egui::StrokeKind::Inside);
+}
+
+/// Draws a miniature Illustrator-style icon for each Align / Distribute sub-tool.
+pub fn draw_align_op_icon(painter: &Painter, rect: Rect, op: crate::geometry::AlignOp, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let axis = Stroke::new(1.5_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 85);
+    let stroke = Stroke::new(1.1_f32, col);
+
+    match op {
+        crate::geometry::AlignOp::Left => {
+            let x = c.x - w * 0.85;
+            painter.line_segment([Pos2::new(x, c.y - h), Pos2::new(x, c.y + h)], axis);
+            let r1 = Rect::from_min_max(Pos2::new(x + 2.0, c.y - h * 0.65), Pos2::new(c.x + w * 0.85, c.y - h * 0.12));
+            let r2 = Rect::from_min_max(Pos2::new(x + 2.0, c.y + h * 0.12), Pos2::new(c.x + w * 0.25, c.y + h * 0.65));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::CenterH => {
+            painter.line_segment([Pos2::new(c.x, c.y - h), Pos2::new(c.x, c.y + h)], axis);
+            let r1 = Rect::from_center_size(Pos2::new(c.x, c.y - h * 0.38), EguiVec2::new(w * 1.65, h * 0.48));
+            let r2 = Rect::from_center_size(Pos2::new(c.x, c.y + h * 0.38), EguiVec2::new(w * 1.0, h * 0.48));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::Right => {
+            let x = c.x + w * 0.85;
+            painter.line_segment([Pos2::new(x, c.y - h), Pos2::new(x, c.y + h)], axis);
+            let r1 = Rect::from_min_max(Pos2::new(c.x - w * 0.85, c.y - h * 0.65), Pos2::new(x - 2.0, c.y - h * 0.12));
+            let r2 = Rect::from_min_max(Pos2::new(c.x - w * 0.25, c.y + h * 0.12), Pos2::new(x - 2.0, c.y + h * 0.65));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::Top => {
+            let y = c.y - h * 0.85;
+            painter.line_segment([Pos2::new(c.x - w, y), Pos2::new(c.x + w, y)], axis);
+            let r1 = Rect::from_min_max(Pos2::new(c.x - w * 0.65, y + 2.0), Pos2::new(c.x - w * 0.12, c.y + h * 0.85));
+            let r2 = Rect::from_min_max(Pos2::new(c.x + w * 0.12, y + 2.0), Pos2::new(c.x + w * 0.65, c.y + h * 0.25));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::CenterV => {
+            painter.line_segment([Pos2::new(c.x - w, c.y), Pos2::new(c.x + w, c.y)], axis);
+            let r1 = Rect::from_center_size(Pos2::new(c.x - w * 0.38, c.y), EguiVec2::new(w * 0.48, h * 1.65));
+            let r2 = Rect::from_center_size(Pos2::new(c.x + w * 0.38, c.y), EguiVec2::new(w * 0.48, h * 1.0));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::Bottom => {
+            let y = c.y + h * 0.85;
+            painter.line_segment([Pos2::new(c.x - w, y), Pos2::new(c.x + w, y)], axis);
+            let r1 = Rect::from_min_max(Pos2::new(c.x - w * 0.65, c.y - h * 0.85), Pos2::new(c.x - w * 0.12, y - 2.0));
+            let r2 = Rect::from_min_max(Pos2::new(c.x + w * 0.12, c.y - h * 0.25), Pos2::new(c.x + w * 0.65, y - 2.0));
+            painter.rect_filled(r1, 1.0, fill);
+            painter.rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(r2, 1.0, fill);
+            painter.rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Inside);
+        }
+        crate::geometry::AlignOp::DistributeH => {
+            for dx in [-w * 0.68, 0.0, w * 0.68] {
+                let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y), EguiVec2::new(w * 0.34, h * 1.3));
+                painter.rect_filled(r, 1.0, fill);
+                painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
+            }
+        }
+        crate::geometry::AlignOp::DistributeV => {
+            for dy in [-h * 0.68, 0.0, h * 0.68] {
+                let r = Rect::from_center_size(Pos2::new(c.x, c.y + dy), EguiVec2::new(w * 1.3, h * 0.34));
+                painter.rect_filled(r, 1.0, fill);
+                painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
+            }
+        }
+    }
 }

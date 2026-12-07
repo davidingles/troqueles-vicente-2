@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
+
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 
-use crate::geometry::{dist_point_to_segment, line_line_intersection, segment_intersects_box};
+use crate::geometry::{detect_circles, dist_point_to_segment, line_line_intersection, segment_intersects_box};
 use crate::model::{Document, Guide, Vec2};
 
 #[derive(Debug, Clone, Copy)]
@@ -35,8 +37,10 @@ pub enum SnapKind {
     Endpoint,
     Midpoint,
     Intersection,
+    Center,
     Edge,
     Guide,
+    SmartGuide,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,9 +49,29 @@ pub struct SnapResult {
     pub kind: Option<SnapKind>,
 }
 
+/// Active Adobe Illustrator-style Smart Guides for the current cursor position.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SmartGuidesResult {
+    /// Virtual circle center hovered/snapped: `(center_mm, radius_mm)`.
+    pub circle_center: Option<(Vec2, f64)>,
+    /// Vertical smart guide (aligned X): `(x_mm, anchor_point)`.
+    pub v_guide: Option<(f64, Vec2)>,
+    /// Horizontal smart guide (aligned Y): `(y_mm, anchor_point)`.
+    pub h_guide: Option<(f64, Vec2)>,
+}
+
+impl SmartGuidesResult {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.circle_center.is_some() || self.v_guide.is_some() || self.h_guide.is_some()
+    }
+}
+
 pub struct SpatialIndex {
     revision: u64,
     tree: RTree<IndexedSegment>,
+    circle_centers: Vec<(Vec2, f64)>,
+    smart_anchors: Vec<Vec2>,
 }
 
 impl Default for SpatialIndex {
@@ -55,6 +79,8 @@ impl Default for SpatialIndex {
         Self {
             revision: 0,
             tree: RTree::new(),
+            circle_centers: Vec::new(),
+            smart_anchors: Vec::new(),
         }
     }
 }
@@ -76,6 +102,69 @@ impl SpatialIndex {
             })
             .collect();
         self.tree = RTree::bulk_load(entries);
+
+        // Rebuild cached virtual circle centers & Illustrator-style smart guide anchors
+        let circles = detect_circles(doc);
+        self.circle_centers.clear();
+        let mut circle_seg_ids: HashSet<u64> = HashSet::new();
+        for c in &circles {
+            self.circle_centers.push((c.center, c.radius));
+            for &sid in &c.seg_ids {
+                circle_seg_ids.insert(sid);
+            }
+        }
+
+        let mut raw_anchors: Vec<Vec2> = Vec::new();
+        // 1. Circle centers + 4 cardinal quadrant points (top, bottom, left, right)
+        for &(center, r) in &self.circle_centers {
+            raw_anchors.push(center);
+            raw_anchors.push(Vec2::new(center.x - r, center.y));
+            raw_anchors.push(Vec2::new(center.x + r, center.y));
+            raw_anchors.push(Vec2::new(center.x, center.y - r));
+            raw_anchors.push(Vec2::new(center.x, center.y + r));
+        }
+        // 2. Non-circle segment endpoints + group bounding-box centers
+        let mut group_bounds: HashMap<u64, (f64, f64, f64, f64)> = HashMap::new();
+        for s in &doc.segments {
+            if circle_seg_ids.contains(&s.id) {
+                continue;
+            }
+            raw_anchors.push(s.p1);
+            raw_anchors.push(s.p2);
+            if let Some(gid) = s.group_id {
+                let b = group_bounds
+                    .entry(gid)
+                    .or_insert((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY));
+                b.0 = b.0.min(s.p1.x).min(s.p2.x);
+                b.1 = b.1.max(s.p1.x).max(s.p2.x);
+                b.2 = b.2.min(s.p1.y).min(s.p2.y);
+                b.3 = b.3.max(s.p1.y).max(s.p2.y);
+            }
+        }
+        for (_, (min_x, max_x, min_y, max_y)) in group_bounds {
+            if min_x.is_finite() {
+                raw_anchors.push(Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y)));
+            }
+        }
+        for bp in &doc.bezier_paths {
+            for n in &bp.nodes {
+                raw_anchors.push(n.anchor);
+            }
+        }
+
+        // Deduplicate anchors on a 0.2 mm grid so smart-guide scanning stays ultra-fast
+        let mut seen: HashSet<(i64, i64)> = HashSet::with_capacity(raw_anchors.len());
+        self.smart_anchors.clear();
+        for pt in raw_anchors {
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                continue;
+            }
+            let key = ((pt.x * 5.0).round() as i64, (pt.y * 5.0).round() as i64);
+            if seen.insert(key) {
+                self.smart_anchors.push(pt);
+            }
+        }
+
         self.revision = doc.revision;
     }
 
@@ -272,6 +361,25 @@ impl SpatialIndex {
             }
         }
 
+        // 2.5. Virtual circle centers (Illustrator Smart Guides: hover center of any circle)
+        {
+            let mut center_best = tol * 1.15;
+            for &(center, _radius) in &self.circle_centers {
+                let d = pt.dist(center);
+                if d < center_best {
+                    center_best = d;
+                    best_pt = center;
+                    best_kind = Some(SnapKind::Center);
+                }
+            }
+            if best_kind.is_some() {
+                return SnapResult {
+                    point: best_pt,
+                    kind: best_kind,
+                };
+            }
+        }
+
         // 3. Midpoints
         let mut mid_best = tol * 0.85;
         for seg in &candidates {
@@ -334,6 +442,80 @@ impl SpatialIndex {
             point: best_pt,
             kind: best_kind,
         }
+    }
+
+    /// Evaluates Adobe Illustrator-style Smart Guides for `pt`:
+    /// - Detects virtual circle centers (`circle_center`).
+    /// - Detects vertical (X) and horizontal (Y) alignment with other figures/anchors in the document.
+    /// - If `base_snap.kind` is `None`, snaps `x` and/or `y` to the triggered smart guide axis.
+    pub fn eval_smart_guides(
+        &mut self,
+        doc: &Document,
+        mut snap: SnapResult,
+        tol: f64,
+    ) -> (SnapResult, SmartGuidesResult) {
+        self.ensure_fresh(doc);
+        let mut sg = SmartGuidesResult::default();
+        let pt = snap.point;
+
+        // 1. Check virtual circle center highlight
+        let mut best_cd = tol * 1.25;
+        for &(center, r) in &self.circle_centers {
+            let d = pt.dist(center);
+            if d < best_cd {
+                best_cd = d;
+                sg.circle_center = Some((center, r));
+            }
+        }
+
+        // 2. Check X and Y axis alignment with other elements in the document
+        let align_tol = (tol * 0.72).max(0.15);
+        let min_sep = (tol * 0.85).max(0.5);
+        let mut best_dx = align_tol;
+        let mut best_dy = align_tol;
+        let mut best_vx_dist = f64::INFINITY;
+        let mut best_hy_dist = f64::INFINITY;
+
+        for &anchor in &self.smart_anchors {
+            let sep = pt.dist(anchor);
+            if sep < min_sep {
+                continue;
+            }
+            let dx = (pt.x - anchor.x).abs();
+            if dx < best_dx || ((dx - best_dx).abs() < 1e-4 && sep < best_vx_dist) {
+                if dx < best_dx - 1e-4 || sep < best_vx_dist {
+                    best_dx = dx;
+                    best_vx_dist = sep;
+                    sg.v_guide = Some((anchor.x, anchor));
+                }
+            }
+            let dy = (pt.y - anchor.y).abs();
+            if dy < best_dy || ((dy - best_dy).abs() < 1e-4 && sep < best_hy_dist) {
+                if dy < best_dy - 1e-4 || sep < best_hy_dist {
+                    best_dy = dy;
+                    best_hy_dist = sep;
+                    sg.h_guide = Some((anchor.y, anchor));
+                }
+            }
+        }
+
+        // Snap free cursor to triggered smart guide axes
+        if snap.kind.is_none() {
+            let mut snapped = false;
+            if let Some((gx, _)) = sg.v_guide {
+                snap.point.x = gx;
+                snapped = true;
+            }
+            if let Some((gy, _)) = sg.h_guide {
+                snap.point.y = gy;
+                snapped = true;
+            }
+            if snapped {
+                snap.kind = Some(SnapKind::SmartGuide);
+            }
+        }
+
+        (snap, sg)
     }
 
     /// Finds the exact nearest discrete point to `pt` across the entire document:
