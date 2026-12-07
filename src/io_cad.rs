@@ -266,6 +266,79 @@ fn parse_length_mm(s: &str) -> Option<f64> {
     }
 }
 
+fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some([r, g, b])
+    } else if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        Some([r, g, b])
+    } else {
+        None
+    }
+}
+
+fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" || s == "transparent" {
+        return None;
+    }
+    if s.starts_with('#') {
+        return parse_hex_color(&s);
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let nums = parse_nums(inner);
+        if nums.len() >= 3 {
+            return Some([
+                nums[0].clamp(0.0, 255.0).round() as u8,
+                nums[1].clamp(0.0, 255.0).round() as u8,
+                nums[2].clamp(0.0, 255.0).round() as u8,
+            ]);
+        }
+    }
+    match s.as_str() {
+        "black" => Some([0x00, 0x00, 0x00]),
+        "white" => Some([0xff, 0xff, 0xff]),
+        "red" => Some([0xef, 0x44, 0x44]),
+        "green" => Some([0x22, 0xc5, 0x5e]),
+        "lime" => Some([0x84, 0xcc, 0x16]),
+        "blue" => Some([0x00, 0x9e, 0xe3]),
+        "cyan" | "aqua" => Some([0x06, 0xb6, 0xd4]),
+        "magenta" | "fuchsia" => Some([0xe5, 0x00, 0x7d]),
+        "yellow" => Some([0xfa, 0xcc, 0x15]),
+        "orange" => Some([0xf9, 0x73, 0x16]),
+        "purple" => Some([0xa8, 0x55, 0xf7]),
+        "gray" | "grey" => Some([0x94, 0xa3, 0xb8]),
+        _ => None,
+    }
+}
+
+fn extract_svg_stroke_color(tag: &str, inherited: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    if let Some(st) = extract_attr(tag, "stroke") {
+        if let Some(rgb) = parse_css_color(st) {
+            return Some(rgb);
+        }
+    }
+    if let Some(style) = extract_attr(tag, "style") {
+        for decl in style.split(';') {
+            let mut parts = decl.splitn(2, ':');
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                if k.trim().eq_ignore_ascii_case("stroke") {
+                    if let Some(rgb) = parse_css_color(v) {
+                        return Some(rgb);
+                    }
+                }
+            }
+        }
+    }
+    inherited
+}
+
 fn is_fold_hint(tag: &str, group_fold: bool) -> bool {
     let lower = tag.to_ascii_lowercase();
     if lower.contains("crease")
@@ -491,8 +564,9 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         }
     }
 
-    let mut raw_segs: Vec<(Vec2, Vec2, StrokeKind)> = Vec::new();
+    let mut raw_segs: Vec<(Vec2, Vec2, StrokeKind, Option<[u8; 3]>)> = Vec::new();
     let mut group_fold_stack: Vec<bool> = vec![false];
+    let mut group_color_stack: Vec<Option<[u8; 3]>> = vec![None];
 
     let mut pos = 0usize;
     while let Some(lt) = svg_text[pos..].find('<') {
@@ -507,15 +581,22 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
             if group_fold_stack.len() > 1 {
                 group_fold_stack.pop();
             }
+            if group_color_stack.len() > 1 {
+                group_color_stack.pop();
+            }
             continue;
         }
         if trimmed.starts_with("<g") && !trimmed.ends_with("/>") {
             let parent = *group_fold_stack.last().unwrap_or(&false);
+            let parent_col = *group_color_stack.last().unwrap_or(&None);
             group_fold_stack.push(is_fold_hint(trimmed, parent));
+            group_color_stack.push(extract_svg_stroke_color(trimmed, parent_col));
             continue;
         }
 
         let group_fold = *group_fold_stack.last().unwrap_or(&false);
+        let group_col = *group_color_stack.last().unwrap_or(&None);
+        let stroke_col = extract_svg_stroke_color(trimmed, group_col);
         let kind = if is_fold_hint(trimmed, group_fold) {
             StrokeKind::Fold
         } else {
@@ -530,7 +611,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
             let p1 = Vec2::new(x1 * mm_per_unit, y1 * mm_per_unit);
             let p2 = Vec2::new(x2 * mm_per_unit, y2 * mm_per_unit);
             if p1.dist(p2) > 0.05 {
-                raw_segs.push((p1, p2, kind));
+                raw_segs.push((p1, p2, kind, stroke_col));
             }
         } else if trimmed.starts_with("<rect") {
             let x = extract_attr(trimmed, "x").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
@@ -542,10 +623,10 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                 let p1 = Vec2::new(x + w, y);
                 let p2 = Vec2::new(x + w, y + h);
                 let p3 = Vec2::new(x, y + h);
-                raw_segs.push((p0, p1, kind));
-                raw_segs.push((p1, p2, kind));
-                raw_segs.push((p2, p3, kind));
-                raw_segs.push((p3, p0, kind));
+                raw_segs.push((p0, p1, kind, stroke_col));
+                raw_segs.push((p1, p2, kind, stroke_col));
+                raw_segs.push((p2, p3, kind, stroke_col));
+                raw_segs.push((p3, p0, kind, stroke_col));
             }
         } else if trimmed.starts_with("<polyline") || trimmed.starts_with("<polygon") {
             let closed = trimmed.starts_with("<polygon");
@@ -557,11 +638,11 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                     .collect();
                 for w in pts.windows(2) {
                     if w[0].dist(w[1]) > 0.05 {
-                        raw_segs.push((w[0], w[1], kind));
+                        raw_segs.push((w[0], w[1], kind, stroke_col));
                     }
                 }
                 if closed && pts.len() >= 3 && pts[0].dist(*pts.last().unwrap()) > 0.05 {
-                    raw_segs.push((*pts.last().unwrap(), pts[0], kind));
+                    raw_segs.push((*pts.last().unwrap(), pts[0], kind, stroke_col));
                 }
             }
         } else if trimmed.starts_with("<circle") {
@@ -577,6 +658,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         Vec2::new(cx + r * a0.cos(), cy + r * a0.sin()),
                         Vec2::new(cx + r * a1.cos(), cy + r * a1.sin()),
                         kind,
+                        stroke_col,
                     ));
                 }
             }
@@ -586,7 +668,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                     let p1 = a * mm_per_unit;
                     let p2 = b * mm_per_unit;
                     if p1.dist(p2) > 0.05 {
-                        raw_segs.push((p1, p2, kind));
+                        raw_segs.push((p1, p2, kind, stroke_col));
                     }
                 }
             }
@@ -602,7 +684,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for &(a, b, _) in &raw_segs {
+    for &(a, b, _, _) in &raw_segs {
         min_x = min_x.min(a.x).min(b.x);
         max_x = max_x.max(a.x).max(b.x);
         min_y = min_y.min(a.y).min(b.y);
@@ -611,10 +693,10 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
 
-    for (a, b, kind) in raw_segs {
+    for (a, b, kind, stroke_col) in raw_segs {
         let p1 = Vec2::new(a.x - cx, -(a.y - cy));
         let p2 = Vec2::new(b.x - cx, -(b.y - cy));
-        doc.add_segment(p1, p2, kind, None, None);
+        doc.add_segment(p1, p2, kind, stroke_col, None);
     }
 
     Ok(doc)

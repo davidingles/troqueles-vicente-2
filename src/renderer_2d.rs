@@ -941,6 +941,8 @@ pub fn draw_cad_scene(
         let rgb = seg.effective_rgb();
         let base_col = if light_canvas && rgb[0] > 235 && rgb[1] > 235 && rgb[2] > 235 {
             Color32::from_rgb(0x11, 0x18, 0x27)
+        } else if !light_canvas && rgb[0] < 24 && rgb[1] < 24 && rgb[2] < 24 {
+            Color32::from_rgb(0xe2, 0xe8, 0xf0)
         } else {
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         };

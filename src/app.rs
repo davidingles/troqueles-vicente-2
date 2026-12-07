@@ -9638,227 +9638,57 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    ui.add_space(4.0);
-                    // --- HERRAMIENTAS ESPECIALES (a la derecha de 2D / 2D+3D / 3D) ---
-                    let special_frame = egui::Frame::NONE
-                        .fill(if light {
-                            Color32::from_rgb(0xee, 0xf2, 0xff)
+                    // Imagen overlay controls (only shown when an artwork image is loaded)
+                    if self.artwork.is_some() {
+                        ui.add_space(4.0);
+                        let popup_id = ui.make_persistent_id("special_artwork_popup");
+                        let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                        let btn = egui::Button::new(
+                            RichText::new("Imagen").size(11.5).strong().color(Color32::WHITE),
+                        )
+                        .fill(if is_open {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
                         } else {
-                            Color32::from_rgba_unmultiplied(0x43, 0x38, 0xca, 28)
+                            Color32::from_rgb(0x31, 0x2e, 0x81)
                         })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if light {
-                                Color32::from_rgb(0xa5, 0xb4, 0xfc)
-                            } else {
-                                Color32::from_rgba_unmultiplied(0x81, 0x8c, 0xf8, 120)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .min_size(EguiVec2::new(0.0, 24.0));
+                        let resp = ui
+                            .add(btn)
+                            .on_hover_text("Ajustar visibilidad, opacidad y ancho de la imagen de referencia");
+                        if resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+                        let mut remove_art = false;
+                        egui::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &resp,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(195.0);
+                                if let Some(art) = &mut self.artwork {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut art.visible, "Visible");
+                                        if ui.small_button("Quitar").clicked() {
+                                            remove_art = true;
+                                        }
+                                    });
+                                    ui.add(egui::Slider::new(&mut art.opacity, 0.05..=1.0).text("Opacidad"));
+                                    let old_w = art.width_mm.max(1.0);
+                                    let mut new_w = old_w;
+                                    if wheel_f64(ui, "Ancho mm", &mut new_w, 5.0, 10.0, 4000.0) {
+                                        let ratio = new_w / old_w;
+                                        art.width_mm = new_w;
+                                        art.height_mm *= ratio;
+                                    }
+                                }
                             },
-                        ))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 2));
-
-                    special_frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
-                            ui.label(
-                                RichText::new("✦ ESPECIALES")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(if light {
-                                        Color32::from_rgb(0x43, 0x38, 0xca)
-                                    } else {
-                                        Color32::from_rgb(0xfb, 0xbf, 0x24)
-                                    }),
-                            );
-
-                            let special_pill = |ui: &mut egui::Ui, label: &str, active: bool, tip: &str| -> egui::Response {
-                                let fill = if active {
-                                    Color32::from_rgb(0x02, 0x84, 0xc7)
-                                } else if light {
-                                    Color32::from_rgb(0x4f, 0x46, 0xe5)
-                                } else {
-                                    Color32::from_rgb(0x31, 0x2e, 0x81)
-                                };
-                                let stroke = if active {
-                                    Stroke::new(1.5_f32, Color32::from_rgb(0x7d, 0xd3, 0xfc))
-                                } else {
-                                    Stroke::new(1.1_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
-                                };
-                                let btn = egui::Button::new(
-                                    RichText::new(label).size(11.5).strong().color(Color32::WHITE),
-                                )
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(egui::CornerRadius::same(12))
-                                .min_size(EguiVec2::new(0.0, 24.0));
-                                ui.add(btn).on_hover_text(tip)
-                            };
-
-                            // 1. Calcular Hendidos
-                            {
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    EguiVec2::new(142.0, 24.0),
-                                    egui::Sense::click(),
-                                );
-                                let hovered = resp.hovered();
-                                let fill = if hovered {
-                                    Color32::from_rgb(0x63, 0x66, 0xf1)
-                                } else if light {
-                                    Color32::from_rgb(0x4f, 0x46, 0xe5)
-                                } else {
-                                    Color32::from_rgb(0x37, 0x30, 0xa3)
-                                };
-                                let border = if hovered {
-                                    Stroke::new(1.5_f32, Color32::from_rgb(0xfb, 0xbf, 0x24))
-                                } else {
-                                    Stroke::new(1.2_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
-                                };
-                                let p = ui.painter();
-                                p.rect_filled(rect, 12.0, fill);
-                                p.rect_stroke(rect, 12.0, border, egui::StrokeKind::Inside);
-
-                                let icon_rect = Rect::from_center_size(
-                                    Pos2::new(rect.min.x + 16.0, rect.center().y),
-                                    EguiVec2::splat(15.0),
-                                );
-                                icons::draw_calc_folds_icon(p, icon_rect);
-                                p.text(
-                                    Pos2::new(rect.min.x + 29.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    "Calcular Hendidos",
-                                    FontId::proportional(11.5),
-                                    Color32::WHITE,
-                                );
-
-                                if resp
-                                    .on_hover_text(
-                                        "Analiza el troquel y clasifica automáticamente líneas de corte (azul) y hendidos/dobleces (rojo)",
-                                    )
-                                    .clicked()
-                                {
-                                    let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
-                                    self.selected.clear();
-                                    self.cam_3d.auto_fitted = false;
-                                    self.status = format!(
-                                        "Calcular Hendidos: {cuts} líneas de corte (azul) y {folds} hendidos (rojo) detectados."
-                                    );
-                                }
-                            }
-
-                            // 2. (Elegir Base y Apoyo movidos a sub-herramientas de la card 'Técnico')
-
-                            // 5. Doblaje 3D (popup)
-                            {
-                                let popup_id = ui.make_persistent_id("special_doblaje_3d_popup");
-                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                                let resp = special_pill(
-                                    ui,
-                                    &format!("Doblaje 3D ({:.0}%)", self.fold_progress * 100.0),
-                                    is_open || self.fold_animating,
-                                    "Controles de plegado 3D, material, grosor y exportación GLB/OBJ",
-                                );
-                                if resp.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                }
-                                egui::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(210.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(format!("Plegado {:.0}%", self.fold_progress * 100.0)).strong());
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                let play_lbl = if self.fold_animating { "Pausa" } else { "Animar" };
-                                                if ui.small_button(play_lbl).clicked() {
-                                                    self.fold_animating = !self.fold_animating;
-                                                    if self.fold_animating && self.view_mode == ViewMode::Mode2D {
-                                                        self.view_mode = ViewMode::Split;
-                                                    }
-                                                }
-                                            });
-                                        });
-                                        if ui.add(egui::Slider::new(&mut self.fold_progress, 0.0..=1.2).show_value(false)).changed() {
-                                            if self.view_mode == ViewMode::Mode2D {
-                                                self.view_mode = ViewMode::Split;
-                                            }
-                                        }
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            for mat in [BoardMaterial::Kraft, BoardMaterial::White, BoardMaterial::DarkGray] {
-                                                let active = self.board_material == mat;
-                                                let btn = egui::Button::new(
-                                                    RichText::new(mat.label()).size(11.5).color(if active { Color32::WHITE } else { text_muted }),
-                                                )
-                                                .fill(if active { Color32::from_rgb(0x02, 0x84, 0xc7) } else { btn_bg });
-                                                if ui.add_sized([62.0, 23.0], btn).clicked() {
-                                                    self.board_material = mat;
-                                                }
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                        wheel_f64(ui, "Grosor (mm)", &mut self.board_thickness_mm, 0.5, 0.3, 10.0);
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. GLB")).clicked() {
-                                                ui.memory_mut(|m| m.close_popup());
-                                                self.action_export_glb();
-                                            }
-                                            if ui.add_sized([96.0, 24.0], egui::Button::new("Exp. OBJ")).clicked() {
-                                                ui.memory_mut(|m| m.close_popup());
-                                                self.action_export_obj();
-                                            }
-                                        });
-                                    },
-                                );
-                            }
-
-                            // 6. Imagen overlay controls (only shown when an artwork image is loaded)
-                            if self.artwork.is_some() {
-                                let popup_id = ui.make_persistent_id("special_artwork_popup");
-                                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
-                                let resp = special_pill(
-                                    ui,
-                                    "Imagen",
-                                    is_open,
-                                    "Ajustar visibilidad, opacidad y ancho de la imagen de referencia",
-                                );
-                                if resp.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
-                                }
-                                let mut remove_art = false;
-                                egui::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(195.0);
-                                        if let Some(art) = &mut self.artwork {
-                                            ui.horizontal(|ui| {
-                                                ui.checkbox(&mut art.visible, "Visible");
-                                                if ui.small_button("Quitar").clicked() {
-                                                    remove_art = true;
-                                                }
-                                            });
-                                            ui.add(egui::Slider::new(&mut art.opacity, 0.05..=1.0).text("Opacidad"));
-                                            let old_w = art.width_mm.max(1.0);
-                                            let mut new_w = old_w;
-                                            if wheel_f64(ui, "Ancho mm", &mut new_w, 5.0, 10.0, 4000.0) {
-                                                let ratio = new_w / old_w;
-                                                art.width_mm = new_w;
-                                                art.height_mm *= ratio;
-                                            }
-                                        }
-                                    },
-                                );
-                                if remove_art {
-                                    self.artwork = None;
-                                }
-                            }
-                        });
-                    });
+                        );
+                        if remove_art {
+                            self.artwork = None;
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -10381,7 +10211,7 @@ impl eframe::App for CadApp {
                 // Right: 2-row program & view controls tray (Theme + Calc. área / Auto-cotas + Mostrar caras + Mostrar rejilla)
                 egui::SidePanel::right("cad_bottom_program_icons")
                     .resizable(false)
-                    .exact_width(478.0)
+                    .exact_width(518.0)
                     .frame(
                         egui::Frame::NONE
                             .fill(card_bg)
@@ -10513,6 +10343,30 @@ impl eframe::App for CadApp {
                                             text_primary
                                         };
                                         ui.checkbox(&mut self.show_faces, RichText::new("Mostrar caras").color(lbl_col));
+                                    });
+                                    ui.scope(|ui| {
+                                        let accent = Color32::from_rgb(0xf4, 0x72, 0xb6);
+                                        let v = ui.visuals_mut();
+                                        v.widgets.inactive.bg_fill = if self.smart_guides_enabled {
+                                            Color32::from_rgba_unmultiplied(0xf4, 0x72, 0xb6, 65)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(0xf4, 0x72, 0xb6, 22)
+                                        };
+                                        v.widgets.inactive.bg_stroke = Stroke::new(1.3_f32, accent);
+                                        v.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, accent);
+                                        v.widgets.hovered.bg_stroke = Stroke::new(1.6_f32, accent);
+                                        v.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+                                        v.selection.bg_fill = accent;
+                                        let lbl_col = if self.smart_guides_enabled {
+                                            if light { Color32::from_rgb(0xbe, 0x18, 0x5d) } else { accent }
+                                        } else {
+                                            text_primary
+                                        };
+                                        ui.checkbox(
+                                            &mut self.smart_guides_enabled,
+                                            RichText::new("Guías inteligentes").color(lbl_col),
+                                        )
+                                        .on_hover_text("Activar/desactivar guías inteligentes rosas y detección de centros virtuales");
                                     });
                                 });
                             });
