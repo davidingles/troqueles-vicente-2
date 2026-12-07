@@ -323,6 +323,13 @@ pub struct MeasuredArea {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenSubMode {
+    Normal,
+    MakeStraight,
+    MakeCurved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PenDragTarget {
     NewNode(usize),
     Anchor(usize),
@@ -666,6 +673,7 @@ pub struct CadApp {
     pub light_canvas: bool,
     pub pencil_smooth_mm: f64,
     pub active_spline_drag: Option<(u64, PenDragTarget)>,
+    pub pen_sub_mode: PenSubMode,
     pub text_color: [u8; 3],
     pub text_size_mm: f32,
     pub text_apply_all: bool,
@@ -834,6 +842,7 @@ impl Default for CadApp {
             light_canvas: false,
             pencil_smooth_mm: 0.8,
             active_spline_drag: None,
+            pen_sub_mode: PenSubMode::Normal,
             text_color: [0xf5, 0x9e, 0x0b],
             text_size_mm: 16.0,
             text_apply_all: false,
@@ -1183,7 +1192,33 @@ impl CadApp {
             self.status = "No se pudo reconstruir una cadena continua de trazos.".into();
             return;
         }
-        let nodes = geometry::polyline_to_smooth_bezier_nodes(&pts, closed, 1.5);
+        // Preserve exact vertex positions & straight vector geometry by placing handles at 1/3 along each edge.
+        let n_pts = pts.len();
+        let mut nodes: Vec<crate::model::BezierNode> = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            let a = pts[i];
+            let prev = if i > 0 {
+                Some(pts[i - 1])
+            } else if closed {
+                Some(pts[n_pts - 1])
+            } else {
+                None
+            };
+            let next = if i + 1 < n_pts {
+                Some(pts[i + 1])
+            } else if closed {
+                Some(pts[0])
+            } else {
+                None
+            };
+            let handle_in = prev.map(|p| a.add(p.sub(a).scale(1.0 / 3.0)));
+            let handle_out = next.map(|nx| a.add(nx.sub(a).scale(1.0 / 3.0)));
+            nodes.push(crate::model::BezierNode {
+                anchor: a,
+                handle_in,
+                handle_out,
+            });
+        }
         let n_nodes = nodes.len();
         self.doc.push_undo();
         let chain_set: HashSet<u64> = chain_ids.into_iter().collect();
@@ -1205,9 +1240,95 @@ impl CadApp {
         }
         self.spatial.ensure_fresh(&self.doc);
         self.set_tool(Tool::Pen);
+        self.pen_sub_mode = PenSubMode::Normal;
         self.status = format!(
-            "Convertido a spline nativa de Pluma con {n_nodes} nodos y manejadores editables."
+            "Convertido a spline sin alterar la forma ({n_nodes} nodos con manejadores · Ctrl+arrastrar: manejador individual)."
         );
+    }
+
+    fn set_bezier_node_curved(bp: &mut crate::model::BezierPath, idx: usize, make_curved: bool) {
+        let n = bp.nodes.len();
+        if idx >= n {
+            return;
+        }
+        if !make_curved {
+            bp.nodes[idx].handle_in = None;
+            bp.nodes[idx].handle_out = None;
+            return;
+        }
+        let a = bp.nodes[idx].anchor;
+        let prev = if idx > 0 {
+            Some(bp.nodes[idx - 1].anchor)
+        } else if bp.closed && n >= 2 {
+            Some(bp.nodes[n - 1].anchor)
+        } else {
+            None
+        };
+        let next = if idx + 1 < n {
+            Some(bp.nodes[idx + 1].anchor)
+        } else if bp.closed && n >= 2 {
+            Some(bp.nodes[0].anchor)
+        } else {
+            None
+        };
+        let tension = 0.28_f64;
+        match (prev, next) {
+            (Some(p), Some(nx)) => {
+                let d_in = a.dist(p) * tension;
+                let d_out = a.dist(nx) * tension;
+                let tangent = nx
+                    .sub(p)
+                    .normalized()
+                    .or_else(|| nx.sub(a).normalized())
+                    .unwrap_or(Vec2::new(1.0, 0.0));
+                bp.nodes[idx].handle_in = Some(a.sub(tangent.scale(d_in)));
+                bp.nodes[idx].handle_out = Some(a.add(tangent.scale(d_out)));
+            }
+            (Some(p), None) => {
+                bp.nodes[idx].handle_in = Some(a.add(p.sub(a).scale(tension)));
+                bp.nodes[idx].handle_out = None;
+            }
+            (None, Some(nx)) => {
+                bp.nodes[idx].handle_in = None;
+                bp.nodes[idx].handle_out = Some(a.add(nx.sub(a).scale(tension)));
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn apply_pen_mode_to_selected_spline(&mut self, make_curved: bool) {
+        let bp_ids: Vec<u64> = self
+            .doc
+            .bezier_paths
+            .iter()
+            .filter(|bp| {
+                self.selected.contains(&bp.id)
+                    || self
+                        .doc
+                        .segments
+                        .iter()
+                        .any(|s| s.group_id == Some(bp.id) && self.selected.contains(&s.id))
+            })
+            .map(|bp| bp.id)
+            .collect();
+        if bp_ids.is_empty() {
+            return;
+        }
+        self.doc.push_undo();
+        for bp_id in &bp_ids {
+            if let Some(bp) = self.doc.bezier_paths.iter_mut().find(|b| b.id == *bp_id) {
+                for i in 0..bp.nodes.len() {
+                    Self::set_bezier_node_curved(bp, i, make_curved);
+                }
+            }
+            geometry::rebuild_bezier_segments(&mut self.doc, *bp_id);
+        }
+        self.spatial.ensure_fresh(&self.doc);
+        self.status = if make_curved {
+            "Pluma · Hacer curvo: vértices suavizados con manejadores en ambos lados.".into()
+        } else {
+            "Pluma · Hacer rectos: vértices convertidos en esquinas rectas.".into()
+        };
     }
 
     fn convert_nearest_line_to_bezier(&mut self, pt: Vec2) -> bool {
@@ -9181,7 +9302,7 @@ public class MapiHelper {{\n\
                     ui.radio_value(
                         &mut self.pdf_page_mode,
                         io_cad::PdfPageMode::FitA4,
-                        "Tamaño folio A4 (ajustado automáticamente)",
+                        "Tamaño folio A4 vertical (210 × 297 mm)",
                     );
                     ui.add_space(12.0);
                     ui.separator();
@@ -10354,7 +10475,7 @@ impl eframe::App for CadApp {
                         Tool::Zoom => "Zoom: usa el slider abajo para alejar/acercar · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L→P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
                         Tool::Perpendicular => "Perpendicular (L→P): selecciona la línea base (o usa L→P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
-                        Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
+                        Tool::Pen => "Pluma Bézier: clic = esquina · clic + arrastrar = curva · Ctrl/Alt + arrastrar = manejador individual · Abajo: Hacer rectos / Hacer curvo / Convertir a Spline.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
                         Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mediatriz => "Mediatriz · W: guía · W×2: corte · W×3: hendido rojo · Funciona con paralelas o no paralelas · Si seleccionas 2 líneas antes de pulsar W, ignora las intermedias · Clic izq.: confirmar.",
@@ -11042,10 +11163,66 @@ impl eframe::App for CadApp {
                                     }
                                 }
                             }
-                            if node_count == 0
-                                && opt_action_btn(ui, "Convertir selección a Spline", Color32::from_rgb(0x93, 0x33, 0xea))
-                            {
-                                self.convert_selected_to_bezier_spline();
+                            if node_count == 0 {
+                                if opt_mode_btn(
+                                    ui,
+                                    "Pluma",
+                                    self.pen_sub_mode == PenSubMode::Normal,
+                                    Color32::from_rgb(0x93, 0x33, 0xea),
+                                ) {
+                                    self.pen_sub_mode = PenSubMode::Normal;
+                                    self.status = "Pluma normal: dibuja curvas o arrastra manejadores (Ctrl: manejador individual).".into();
+                                }
+                                if opt_mode_btn(
+                                    ui,
+                                    "Hacer rectos",
+                                    self.pen_sub_mode == PenSubMode::MakeStraight,
+                                    Color32::from_rgb(0xd9, 0x77, 0x06),
+                                ) {
+                                    self.pen_sub_mode = if self.pen_sub_mode == PenSubMode::MakeStraight {
+                                        PenSubMode::Normal
+                                    } else {
+                                        PenSubMode::MakeStraight
+                                    };
+                                    if self.pen_sub_mode == PenSubMode::MakeStraight {
+                                        self.status = "Hacer rectos activo: haz clic en cualquier vértice/nodo de una curva para quitar sus manejadores y hacerlo recto.".into();
+                                    }
+                                }
+                                if opt_mode_btn(
+                                    ui,
+                                    "Hacer curvo",
+                                    self.pen_sub_mode == PenSubMode::MakeCurved,
+                                    Color32::from_rgb(0x02, 0x84, 0xc7),
+                                ) {
+                                    self.pen_sub_mode = if self.pen_sub_mode == PenSubMode::MakeCurved {
+                                        PenSubMode::Normal
+                                    } else {
+                                        PenSubMode::MakeCurved
+                                    };
+                                    if self.pen_sub_mode == PenSubMode::MakeCurved {
+                                        self.status = "Hacer curvo activo: haz clic en cualquier vértice duro/esquina para sacarle manejadores curvos en ambos lados.".into();
+                                    }
+                                }
+                                ui.separator();
+                                if opt_action_btn(ui, "Convertir a Spline", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                    self.convert_selected_to_bezier_spline();
+                                }
+                                let has_sel_spline = self.doc.bezier_paths.iter().any(|bp| {
+                                    self.selected.contains(&bp.id)
+                                        || self
+                                            .doc
+                                            .segments
+                                            .iter()
+                                            .any(|s| s.group_id == Some(bp.id) && self.selected.contains(&s.id))
+                                });
+                                if has_sel_spline {
+                                    if opt_action_btn(ui, "Todo recto", Color32::from_rgb(0xb4, 0x53, 0x09)) {
+                                        self.apply_pen_mode_to_selected_spline(false);
+                                    }
+                                    if opt_action_btn(ui, "Todo curvo", Color32::from_rgb(0x0e, 0xa5, 0xe9)) {
+                                        self.apply_pen_mode_to_selected_spline(true);
+                                    }
+                                }
                             }
                         }
                         Tool::Perpendicular => {
@@ -12655,10 +12832,34 @@ impl eframe::App for CadApp {
                                 if let Some((bp_id, target)) =
                                     self.hit_test_persistent_spline_handle(canvas_rect, sp)
                                 {
-                                    self.doc.push_undo();
-                                    self.active_spline_drag = Some((bp_id, target));
-                                    self.draft = None;
-                                    spline_handle_active = true;
+                                    if self.tool == Tool::Pen
+                                        && matches!(self.pen_sub_mode, PenSubMode::MakeStraight | PenSubMode::MakeCurved)
+                                    {
+                                        let node_idx = match target {
+                                            PenDragTarget::Anchor(i)
+                                            | PenDragTarget::HandleIn(i)
+                                            | PenDragTarget::HandleOut(i)
+                                            | PenDragTarget::NewNode(i) => i,
+                                        };
+                                        let make_curved = self.pen_sub_mode == PenSubMode::MakeCurved;
+                                        self.doc.push_undo();
+                                        if let Some(bp) = self.doc.bezier_paths.iter_mut().find(|b| b.id == bp_id) {
+                                            Self::set_bezier_node_curved(bp, node_idx, make_curved);
+                                        }
+                                        geometry::rebuild_bezier_segments(&mut self.doc, bp_id);
+                                        self.spatial.ensure_fresh(&self.doc);
+                                        self.status = if make_curved {
+                                            "Vértice convertido a curvo con manejadores en ambos lados.".into()
+                                        } else {
+                                            "Vértice convertido a esquina recta (sin manejadores).".into()
+                                        };
+                                        spline_handle_active = true;
+                                    } else {
+                                        self.doc.push_undo();
+                                        self.active_spline_drag = Some((bp_id, target));
+                                        self.draft = None;
+                                        spline_handle_active = true;
+                                    }
                                 }
                             }
                         }
@@ -12678,7 +12879,7 @@ impl eframe::App for CadApp {
                                             let a = bp.nodes[i].anchor;
                                             let v = raw.sub(a);
                                             bp.nodes[i].handle_out = Some(raw);
-                                            if !alt && bp.nodes[i].handle_in.is_some() {
+                                            if !alt && !ctrl && bp.nodes[i].handle_in.is_some() {
                                                 bp.nodes[i].handle_in = Some(a.sub(v));
                                             }
                                             changed = true;
@@ -12687,7 +12888,7 @@ impl eframe::App for CadApp {
                                             let a = bp.nodes[i].anchor;
                                             let v = raw.sub(a);
                                             bp.nodes[i].handle_in = Some(raw);
-                                            if !alt && bp.nodes[i].handle_out.is_some() {
+                                            if !alt && !ctrl && bp.nodes[i].handle_out.is_some() {
                                                 bp.nodes[i].handle_out = Some(a.sub(v));
                                             }
                                             changed = true;
@@ -12721,7 +12922,7 @@ impl eframe::App for CadApp {
 
                 // Illustrator-style Bezier Pen tool (also active when editing a smoothed pencil spline in Draft::PenBezier)
                 let is_pen_active = !spline_handle_active
-                    && (self.tool == Tool::Pen
+                    && ((self.tool == Tool::Pen && self.pen_sub_mode == PenSubMode::Normal)
                         || (matches!(self.tool, Tool::Line | Tool::Pencil)
                             && matches!(self.draft, Some(Draft::PenBezier { .. }))))
                     && !matches!(self.draft, Some(Draft::RulerGuideDrag { .. }));
@@ -12816,7 +13017,7 @@ impl eframe::App for CadApp {
                                         let v = raw.sub(a);
                                         if v.len() > drag_tol {
                                             nodes[i].handle_out = Some(a.add(v));
-                                            if !alt {
+                                            if !alt && !ctrl {
                                                 nodes[i].handle_in = Some(a.sub(v));
                                             }
                                         }
@@ -12825,7 +13026,7 @@ impl eframe::App for CadApp {
                                         let a = nodes[i].anchor;
                                         let v = raw.sub(a);
                                         nodes[i].handle_out = Some(raw);
-                                        if !alt && nodes[i].handle_in.is_some() {
+                                        if !alt && !ctrl && nodes[i].handle_in.is_some() {
                                             nodes[i].handle_in = Some(a.sub(v));
                                         }
                                     }
@@ -12833,7 +13034,7 @@ impl eframe::App for CadApp {
                                         let a = nodes[i].anchor;
                                         let v = raw.sub(a);
                                         nodes[i].handle_in = Some(raw);
-                                        if !alt && nodes[i].handle_out.is_some() {
+                                        if !alt && !ctrl && nodes[i].handle_out.is_some() {
                                             nodes[i].handle_out = Some(a.sub(v));
                                         }
                                     }

@@ -1248,12 +1248,8 @@ pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, St
             (pw, ph, 1.0, margin - min_x, margin - min_y)
         }
         PdfPageMode::FitA4 => {
-            // Standard A4 folio: 210 x 297 mm; auto-rotate landscape if design is wider than tall
-            let (pw, ph): (f64, f64) = if design_w > design_h {
-                (297.0, 210.0)
-            } else {
-                (210.0, 297.0)
-            };
+            // Standard vertical A4 folio: 210 x 297 mm (always portrait)
+            let (pw, ph): (f64, f64) = (210.0, 297.0);
             let margin = 12.0;
             let avail_w = (pw - 2.0 * margin).max(10.0);
             let avail_h = (ph - 2.0 * margin).max(10.0);
@@ -1414,8 +1410,8 @@ mod tests {
         let pdf_a4 = export_pdf_bytes(&doc, PdfPageMode::FitA4).expect("PDF A4 should succeed");
         let s2 = String::from_utf8_lossy(&pdf_a4);
         assert!(s2.starts_with("%PDF-1.4"));
-        // Landscape A4: 297 x 210 mm = 841.890 x 595.276 pt
-        assert!(s2.contains("841.890 595.276"));
+        // Portrait A4 folio: 210 x 297 mm = 595.276 x 841.890 pt
+        assert!(s2.contains("595.276 841.890"));
     }
 
     #[test]
