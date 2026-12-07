@@ -445,6 +445,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::Align => {
             draw_align_icon(painter, rect, false, false);
         }
+        Tool::Tecnico => {
+            draw_tecnico_icon(painter, rect, col);
+        }
     }
 }
 
@@ -1122,4 +1125,110 @@ pub fn draw_align_op_icon(painter: &Painter, rect: Rect, op: crate::geometry::Al
             }
         }
     }
+}
+
+/// Draws a crisp Stopwatch ("cronómetro") icon for Recent Saved Files ("Recientes").
+pub fn draw_recent_stopwatch_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = Pos2::new(rect.center().x, rect.center().y + rect.height() * 0.08);
+    let r = (rect.width().min(rect.height()) * 0.38).max(3.5);
+    let s = Stroke::new(1.4_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30);
+
+    // Top crown button & stem
+    let top_y = c.y - r;
+    painter.line_segment([Pos2::new(c.x, top_y), Pos2::new(c.x, top_y - r * 0.36)], s);
+    painter.line_segment(
+        [Pos2::new(c.x - r * 0.38, top_y - r * 0.36), Pos2::new(c.x + r * 0.38, top_y - r * 0.36)],
+        Stroke::new(1.6_f32, col),
+    );
+    // Side angled push-button (classic stopwatch detail)
+    painter.line_segment(
+        [
+            Pos2::new(c.x + r * 0.66, c.y - r * 0.66),
+            Pos2::new(c.x + r * 0.94, c.y - r * 0.94),
+        ],
+        s,
+    );
+    // Watch dial
+    painter.circle_filled(c, r, fill);
+    painter.circle_stroke(c, r, s);
+    // Hands (12 o'clock and 2 o'clock)
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.62)], s);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.48, c.y - r * 0.25)], Stroke::new(1.2_f32, col));
+    painter.circle_filled(c, 1.2, col);
+}
+
+/// Draws a crisp technical diagnostic gear/wrench icon for the "Técnico" category card.
+pub fn draw_tecnico_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.36).max(5.0);
+    let s = Stroke::new(1.5_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 38);
+
+    // Outer gear teeth (8 teeth)
+    let teeth = 8usize;
+    let mut pts = Vec::with_capacity(teeth * 4);
+    let r_in = r * 0.78;
+    let r_out = r * 1.10;
+    for k in 0..teeth {
+        let a0 = (k as f32) * TAU / (teeth as f32);
+        let step = TAU / (teeth as f32);
+        pts.push(Pos2::new(c.x + (a0 + step * 0.08).cos() * r_in, c.y + (a0 + step * 0.08).sin() * r_in));
+        pts.push(Pos2::new(c.x + (a0 + step * 0.22).cos() * r_out, c.y + (a0 + step * 0.22).sin() * r_out));
+        pts.push(Pos2::new(c.x + (a0 + step * 0.56).cos() * r_out, c.y + (a0 + step * 0.56).sin() * r_out));
+        pts.push(Pos2::new(c.x + (a0 + step * 0.70).cos() * r_in, c.y + (a0 + step * 0.70).sin() * r_in));
+    }
+    painter.add(egui::Shape::closed_line(pts, s));
+    painter.circle_filled(c, r * 0.44, fill);
+    painter.circle_stroke(c, r * 0.44, s);
+}
+
+/// Draws a bold classic Red Cross (hospital / pharmacy style) for cleaning overlapping strokes.
+pub fn draw_red_cross_icon(painter: &Painter, rect: Rect) {
+    let c = rect.center();
+    let s = (rect.width().min(rect.height()) * 0.86).max(8.0);
+    let arm_w = s * 0.34;
+    let red = Color32::from_rgb(0xef, 0x44, 0x44);
+    let border = Color32::from_rgb(0xfc, 0xa5, 0xa5);
+
+    let v_bar = Rect::from_center_size(c, EguiVec2::new(arm_w, s));
+    let h_bar = Rect::from_center_size(c, EguiVec2::new(s, arm_w));
+    painter.rect_filled(v_bar, 1.5, red);
+    painter.rect_filled(h_bar, 1.5, red);
+    // Subtle inner highlight
+    painter.rect_stroke(
+        Rect::from_center_size(c, EguiVec2::new(arm_w - 1.5, s - 1.5)),
+        1.0,
+        Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 110)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws a crisp "El dibujante" icon: blue cut box frame + auto-detected red/magenta fold creases + pen nib.
+pub fn draw_dibujante_icon(painter: &Painter, rect: Rect) {
+    let r = rect.shrink(1.5);
+    let cut = Stroke::new(1.6_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let fold = Stroke::new(1.6_f32, Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let nib_col = Color32::from_rgb(0xfb, 0xbf, 0x24);
+
+    // Blue cut outer box
+    let box_r = Rect::from_min_max(
+        Pos2::new(r.min.x, r.min.y + r.height() * 0.14),
+        Pos2::new(r.max.x - r.width() * 0.18, r.max.y),
+    );
+    painter.rect_stroke(box_r, 1.0, cut, egui::StrokeKind::Middle);
+    // Red/magenta fold lines inside
+    painter.line_segment(
+        [Pos2::new(box_r.center().x, box_r.min.y + 1.0), Pos2::new(box_r.center().x, box_r.max.y - 1.0)],
+        fold,
+    );
+    painter.line_segment(
+        [Pos2::new(box_r.min.x + 1.0, box_r.center().y), Pos2::new(box_r.max.x - 1.0, box_r.center().y)],
+        fold,
+    );
+    // Diagonal drafting pencil / nib at top-right
+    let tip = Pos2::new(box_r.center().x + 2.0, box_r.center().y - 2.0);
+    let top = Pos2::new(r.max.x, r.min.y);
+    painter.line_segment([tip, top], Stroke::new(2.2_f32, nib_col));
+    painter.circle_filled(tip, 1.8, Color32::WHITE);
 }

@@ -66,6 +66,7 @@ pub enum Tool {
     Text,
     Stamp,
     Align,
+    Tecnico,
 }
 
 impl Tool {
@@ -105,6 +106,7 @@ impl Tool {
             Tool::Text => "Texto",
             Tool::Stamp => "Estampas",
             Tool::Align => "Centrado",
+            Tool::Tecnico => "Técnico",
         }
     }
 
@@ -143,6 +145,7 @@ impl Tool {
                 | Tool::Text
                 | Tool::Stamp
                 | Tool::Align
+                | Tool::Tecnico
         )
     }
 
@@ -204,6 +207,7 @@ impl Tool {
             Tool::Text => Color32::from_rgb(0xf5, 0x9e, 0x0b),
             Tool::Stamp => Color32::from_rgb(0x14, 0xb8, 0xa6),
             Tool::Align => Color32::from_rgb(0xc0, 0x84, 0xfc),
+            Tool::Tecnico => Color32::from_rgb(0x22, 0xd3, 0xee),
         }
     }
 
@@ -243,6 +247,7 @@ impl Tool {
             Tool::Text => "Texto (A)",
             Tool::Stamp => "Estampas (colocar o añadir diseños multi-vector)",
             Tool::Align => "Centrado (alinear y repartir elementos seleccionados)",
+            Tool::Tecnico => "Técnico (limpieza de solapadas, El dibujante, Elegir Base y Apoyo)",
         }
     }
 }
@@ -688,6 +693,7 @@ pub struct CadApp {
     pub stamp_angle_deg: f64,
     pub smart_guides_enabled: bool,
     pub last_smart_guides: SmartGuidesResult,
+    pub recent_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,6 +859,7 @@ impl Default for CadApp {
             stamp_angle_deg: 0.0,
             smart_guides_enabled: true,
             last_smart_guides: SmartGuidesResult::default(),
+            recent_files: templates::load_recent_files(),
         }
     }
 }
@@ -4455,7 +4462,7 @@ impl CadApp {
             return;
         }
         match self.tool {
-            Tool::Select | Tool::Align => {
+            Tool::Select | Tool::Align | Tool::Tecnico => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if !self.selected.remove(&tid) {
@@ -7951,6 +7958,104 @@ impl CadApp {
         }
     }
 
+    fn record_recent_saved(&mut self, path: &PathBuf) {
+        self.recent_files = templates::record_recent_file(path);
+    }
+
+    fn open_recent_file(&mut self, path: PathBuf) {
+        if !path.exists() {
+            self.status = format!("El archivo reciente ya no existe: {}", path.display());
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo")
+            .to_string();
+        let loaded = if ext == "json" {
+            io_cad::load_project_json(&path)
+        } else {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    if ext == "dxf" {
+                        io_cad::import_dxf(&text)
+                    } else {
+                        io_cad::import_svg(&text)
+                    }
+                }
+                Err(e) => Err(format!("Error leyendo archivo: {e}")),
+            }
+        };
+        match loaded {
+            Ok(doc) => {
+                let count = doc.segments.len();
+                self.doc = doc;
+                self.dieboard_group_id = None;
+                self.selected.clear();
+                self.draft = None;
+                self.preferred_base_pt = None;
+                self.picking_base = false;
+                self.pending_fit = true;
+                self.last_project_path = Some(path);
+                self.status = format!("Archivo reciente abierto: '{name}' ({count} trazos).");
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    fn action_clean_overlaps(&mut self) {
+        if self.doc.segments.len() < 2 {
+            self.status = "Limpieza técnica: no hay suficientes trazos para analizar solapamientos.".into();
+            return;
+        }
+        self.doc.push_undo();
+        let removed = geometry::clean_overlapping_segments(&mut self.doc);
+        if removed == 0 {
+            let _ = self.doc.undo();
+            self.status = "Limpieza técnica: el troquel está limpio, no hay líneas superpuestas.".into();
+        } else {
+            self.selected.clear();
+            self.spatial.ensure_fresh(&self.doc);
+            self.planar.revision = 0;
+            self.status = format!(
+                "Limpieza técnica: {removed} línea(s) superpuesta(s) eliminada(s) dejando solo un trazo."
+            );
+        }
+    }
+
+    fn action_el_dibujante(&mut self) {
+        if self.doc.segments.is_empty() {
+            self.status = "El dibujante: no hay trazos en el lienzo.".into();
+            return;
+        }
+        self.doc.push_undo();
+        // 1. Pintar primero todo del azul estándar de corte (#009ee3)
+        for s in &mut self.doc.segments {
+            s.kind = StrokeKind::Cut;
+            s.stroke_color = None;
+        }
+        for bp in &mut self.doc.bezier_paths {
+            bp.kind = StrokeKind::Cut;
+            bp.stroke_color = None;
+        }
+        self.doc.mark_changed();
+        // 2. Calcular automáticamente qué líneas son hendidos (rojo/magenta #e5007d)
+        let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
+        self.selected.clear();
+        self.spatial.ensure_fresh(&self.doc);
+        self.cam_3d.auto_fitted = false;
+        self.status = format!(
+            "El dibujante: todo normalizado a azul y clasificados {cuts} cortes (azul) y {folds} hendidos (rojo)."
+        );
+    }
+
     fn action_export_svg(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Exportar SVG 1:1 en milímetros")
@@ -7963,7 +8068,8 @@ impl CadApp {
         let svg = io_cad::export_svg_1to1(&self.doc);
         match std::fs::write(&path, svg) {
             Ok(_) => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.svg");
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.svg").to_string();
+                self.record_recent_saved(&path);
                 self.status = format!("SVG 1:1 mm exportado: '{name}'.");
             }
             Err(e) => self.status = format!("Error exportando SVG: {e}"),
@@ -7982,7 +8088,8 @@ impl CadApp {
         let dxf = io_cad::export_dxf_1to1(&self.doc);
         match std::fs::write(&path, dxf) {
             Ok(_) => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.dxf");
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel.dxf").to_string();
+                self.record_recent_saved(&path);
                 self.status = format!("DXF 1:1 mm exportado: '{name}'.");
             }
             Err(e) => self.status = format!("Error exportando DXF: {e}"),
@@ -8002,6 +8109,7 @@ impl CadApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or("proyecto.tv2.json")
                     .to_string();
+                self.record_recent_saved(&path);
                 self.last_project_path = Some(path);
                 self.status = format!("Proyecto guardado: '{name}'.");
             }
@@ -9240,6 +9348,71 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Recientes (cronómetro -> últimos 5 archivos guardados)
+                    {
+                        let recent_popup_id = ui.make_persistent_id("top_recent_files_popup");
+                        let is_open = ui.memory(|m| m.is_popup_open(recent_popup_id));
+                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let rec_col = if light {
+                            Color32::from_rgb(0x03, 0x69, 0xa1)
+                        } else {
+                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(
+                            rect,
+                            5.0,
+                            Stroke::new(1.0_f32, if is_open || hovered { rec_col } else { btn_border }),
+                            egui::StrokeKind::Inside,
+                        );
+                        icons::draw_recent_stopwatch_icon(p, rect.shrink(2.5), if hovered || is_open { text_primary } else { rec_col });
+                        let resp = resp.on_hover_text("Recientes (últimos 5 archivos guardados)");
+                        if resp.clicked() {
+                            self.recent_files = templates::load_recent_files();
+                            ui.memory_mut(|m| m.toggle_popup(recent_popup_id));
+                        }
+                        let mut open_recent: Option<PathBuf> = None;
+                        egui::popup_below_widget(
+                            ui,
+                            recent_popup_id,
+                            &resp,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(240.0);
+                                ui.label(RichText::new("Archivos guardados recientemente").strong().size(12.0));
+                                ui.separator();
+                                if self.recent_files.is_empty() {
+                                    ui.label(
+                                        RichText::new("Aún no hay archivos guardados.")
+                                            .size(11.5)
+                                            .color(text_muted),
+                                    );
+                                } else {
+                                    for (idx, path) in self.recent_files.iter().take(5).enumerate() {
+                                        let fname = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("archivo");
+                                        let tip = path.to_string_lossy().to_string();
+                                        if ui
+                                            .button(format!("{}.  {}", idx + 1, fname))
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            open_recent = Some(path.clone());
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(p) = open_recent {
+                            self.open_recent_file(p);
+                        }
+                    }
+
                     // File icons: Abrir (yellow folder), Importar (green folder), Guardar (yellow floppy), Exportar (green floppy), Ploter (red floppy)
                     let yellow_ico = if light { Color32::from_rgb(0xb4, 0x7b, 0x04) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) };
                     let green_ico = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
@@ -9572,38 +9745,7 @@ impl eframe::App for CadApp {
                                 }
                             }
 
-                            // 2. Elegir Base (herramienta separada)
-                            if special_pill(
-                                ui,
-                                if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
-                                self.picking_base,
-                                "Haz clic dentro de cualquier cara cerrada para fijarla como BASE del plegado 3D",
-                            )
-                            .clicked()
-                            {
-                                self.picking_base = !self.picking_base;
-                                if self.picking_base {
-                                    self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
-                                }
-                            }
-
-                            // 3. Apoyo (herramienta separada)
-                            if special_pill(
-                                ui,
-                                "Apoyo",
-                                false,
-                                "Restablece el apoyo automático a la cara principal del troquel",
-                            )
-                            .clicked()
-                            {
-                                self.picking_base = false;
-                                self.preferred_base_pt = None;
-                                self.planar.revision = 0;
-                                self.cam_3d.auto_fitted = false;
-                                self.status = "Apoyo automático restablecido a la cara principal.".into();
-                            }
-
-                            // 4. (Girar 90° movido al gizmo 2D en la esquina superior derecha del lienzo)
+                            // 2. (Elegir Base y Apoyo movidos a sub-herramientas de la card 'Técnico')
 
                             // 5. Doblaje 3D (popup)
                             {
@@ -10110,6 +10252,65 @@ impl eframe::App for CadApp {
                             self.status = format!("Biblioteca filtrada: {}.", cat.label());
                         }
                     }
+
+                    // Card 'Técnico' a la derecha de 'Otros': análisis, optimización, limpieza, El dibujante, Base y Apoyo
+                    {
+                        let is_active = self.tool == Tool::Tecnico;
+                        let accent = Color32::from_rgb(0x22, 0xd3, 0xee);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(98.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x02, 0x84, 0xc7)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_active || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(36.0, 30.0),
+                        );
+                        icons::draw_tecnico_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "Técnico",
+                            FontId::proportional(12.5),
+                            if is_active { Color32::WHITE } else { text_primary },
+                        );
+
+                        if resp
+                            .on_hover_text("Técnico: limpieza de líneas superpuestas, El dibujante, Elegir Base y Apoyo (abajo en Opciones)")
+                            .clicked()
+                        {
+                            self.set_tool(Tool::Tecnico);
+                            self.status = "Técnico activo: elige una herramienta de análisis y limpieza abajo.".into();
+                        }
+                    }
                     });
                 });
             });
@@ -10138,6 +10339,7 @@ impl eframe::App for CadApp {
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
                         Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
+                        Tool::Tecnico => "Técnico: Cruz roja elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo) · Elegir Base y Apoyo para plegado 3D.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -11458,6 +11660,105 @@ impl eframe::App for CadApp {
                                         text_muted
                                     }),
                             );
+                        }
+                        Tool::Tecnico => {
+                            // 1. Cruz Roja: Limpiar líneas superpuestas
+                            {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(112.0, 54.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let red = Color32::from_rgb(0xef, 0x44, 0x44);
+                                let bg = if hovered { btn_hover } else { card_bg };
+                                let border = if hovered {
+                                    Stroke::new(1.5_f32, red)
+                                } else {
+                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 120))
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 7.0, bg);
+                                p.rect_stroke(rect, 7.0, border, egui::StrokeKind::Inside);
+                                let ico_r = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 19.0),
+                                    EguiVec2::splat(22.0),
+                                );
+                                icons::draw_red_cross_icon(p, ico_r);
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 10.0),
+                                    Align2::CENTER_CENTER,
+                                    "Limpiar solapadas",
+                                    FontId::proportional(11.0),
+                                    text_primary,
+                                );
+                                if resp
+                                    .on_hover_text("Analiza todos los trazos y elimina líneas duplicadas o superpuestas dejando solo un trazo")
+                                    .clicked()
+                                {
+                                    self.action_clean_overlaps();
+                                }
+                            }
+
+                            // 2. El dibujante: normaliza todo a azul (corte) y detecta automáticamente hendidos (rojo)
+                            {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(104.0, 54.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let blue = Color32::from_rgb(0x00, 0x9e, 0xe3);
+                                let bg = if hovered { btn_hover } else { card_bg };
+                                let border = if hovered {
+                                    Stroke::new(1.5_f32, blue)
+                                } else {
+                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 130))
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 7.0, bg);
+                                p.rect_stroke(rect, 7.0, border, egui::StrokeKind::Inside);
+                                let ico_r = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 19.0),
+                                    EguiVec2::splat(22.0),
+                                );
+                                icons::draw_dibujante_icon(p, ico_r);
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 10.0),
+                                    Align2::CENTER_CENTER,
+                                    "El dibujante",
+                                    FontId::proportional(11.0),
+                                    text_primary,
+                                );
+                                if resp
+                                    .on_hover_text("Pinta primero todo del azul de corte (#009ee3) y calcula automáticamente los hendidos (rojo/magenta)")
+                                    .clicked()
+                                {
+                                    self.action_el_dibujante();
+                                }
+                            }
+
+                            ui.separator();
+
+                            // 3. Elegir Base (movido desde la barra superior)
+                            if opt_mode_btn(
+                                ui,
+                                if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
+                                self.picking_base,
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
+                                self.picking_base = !self.picking_base;
+                                if self.picking_base {
+                                    self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
+                                }
+                            }
+
+                            // 4. Apoyo (movido desde la barra superior)
+                            if opt_action_btn(ui, "Apoyo", Color32::from_rgb(0x4f, 0x46, 0xe5)) {
+                                self.picking_base = false;
+                                self.preferred_base_pt = None;
+                                self.planar.revision = 0;
+                                self.cam_3d.auto_fitted = false;
+                                self.status = "Apoyo automático restablecido a la cara principal.".into();
+                            }
                         }
                         Tool::Guide => {
                             if opt_mode_btn(ui, "— Horizontal", !self.guide_use_angle && self.guide_horizontal, Color32::from_rgb(0x0d, 0x94, 0x88)) {

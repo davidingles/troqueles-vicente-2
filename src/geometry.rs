@@ -3789,6 +3789,201 @@ pub fn align_or_distribute_selected(
     Ok(objects.len())
 }
 
+/// Analyzes all segments in `doc` and removes any exact or partial collinear overlapping
+/// segments so that no two strokes sit on top of each other (essential for physical die-making).
+/// Disjoint collinear segments are preserved untouched.
+/// Returns the number of redundant/overlapping segments removed.
+pub fn clean_overlapping_segments(doc: &mut Document) -> usize {
+    let orig_count = doc.segments.len();
+    if orig_count < 2 {
+        return 0;
+    }
+
+    let angle_tol = 0.008_f64; // ~0.45 deg
+    let dist_tol = 0.15_f64; // 0.15 mm perpendicular tolerance
+    let overlap_tol = 0.15_f64; // 0.15 mm minimum overlap along line
+
+    struct LineFamily {
+        origin: Vec2,
+        dir: Vec2,
+        perp_d: f64,
+        members: Vec<usize>,
+    }
+
+    let mut families: Vec<LineFamily> = Vec::new();
+    let mut keep_as_is: Vec<usize> = Vec::new();
+
+    for (idx, s) in doc.segments.iter().enumerate() {
+        let v = s.p2.sub(s.p1);
+        let len = v.len();
+        if len < 0.05 {
+            continue; // degenerate zero-length segment gets dropped
+        }
+        let mut u = v.scale(1.0 / len);
+        if u.x < -1e-6 || (u.x.abs() <= 1e-6 && u.y < 0.0) {
+            u = u.scale(-1.0);
+        }
+        let d = s.p1.cross(u);
+
+        let mut matched = None;
+        for (fi, fam) in families.iter().enumerate() {
+            if u.cross(fam.dir).abs() <= angle_tol {
+                let d1 = s.p1.sub(fam.origin).cross(fam.dir).abs();
+                let d2 = s.p2.sub(fam.origin).cross(fam.dir).abs();
+                if d1 <= dist_tol && d2 <= dist_tol && (d - fam.perp_d).abs() <= dist_tol * 2.0 {
+                    matched = Some(fi);
+                    break;
+                }
+            }
+        }
+        if let Some(fi) = matched {
+            families[fi].members.push(idx);
+        } else {
+            families.push(LineFamily {
+                origin: s.p1,
+                dir: u,
+                perp_d: d,
+                members: vec![idx],
+            });
+        }
+    }
+
+    let mut new_segments: Vec<Segment> = Vec::with_capacity(orig_count);
+    let mut any_changed = false;
+
+    for fam in families {
+        if fam.members.len() == 1 {
+            keep_as_is.push(fam.members[0]);
+            continue;
+        }
+
+        // Project all members onto the family's canonical axis
+        let mut intervals: Vec<(f64, f64, usize)> = fam
+            .members
+            .iter()
+            .map(|&idx| {
+                let s = &doc.segments[idx];
+                let t1 = s.p1.sub(fam.origin).dot(fam.dir);
+                let t2 = s.p2.sub(fam.origin).dot(fam.dir);
+                if t1 <= t2 {
+                    (t1, t2, idx)
+                } else {
+                    (t2, t1, idx)
+                }
+            })
+            .collect();
+
+        intervals.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        // Check whether any two intervals in this family actually overlap
+        let mut has_overlap = false;
+        let mut max_end = intervals[0].1;
+        for &(t0, t1, _) in &intervals[1..] {
+            if t0 < max_end - overlap_tol {
+                has_overlap = true;
+                break;
+            }
+            max_end = max_end.max(t1);
+        }
+
+        if !has_overlap {
+            for (_, _, idx) in intervals {
+                keep_as_is.push(idx);
+            }
+            continue;
+        }
+
+        // Merge overlapping intervals into single clean non-overlapping segments
+        any_changed = true;
+        let mut cur_start = intervals[0].0;
+        let mut cur_end = intervals[0].1;
+        let mut cur_rep = intervals[0].2;
+        let mut cur_merged = false;
+
+        let push_span = |out: &mut Vec<Segment>,
+                         doc_segs: &[Segment],
+                         origin: Vec2,
+                         dir: Vec2,
+                         t0: f64,
+                         t1: f64,
+                         rep_idx: usize,
+                         merged: bool| {
+            let rep = &doc_segs[rep_idx];
+            if !merged {
+                out.push(rep.clone());
+            } else {
+                let p1 = origin.add(dir.scale(t0));
+                let p2 = origin.add(dir.scale(t1));
+                if p1.dist(p2) >= 0.05 {
+                    out.push(Segment {
+                        id: rep.id,
+                        p1,
+                        p2,
+                        kind: rep.kind,
+                        stroke_color: rep.stroke_color,
+                        group_id: rep.group_id,
+                    });
+                }
+            }
+        };
+
+        for &(t0, t1, idx) in &intervals[1..] {
+            if t0 < cur_end - overlap_tol {
+                // Overlapping! Keep Cut priority if one is Cut and the other is Fold
+                if doc.segments[cur_rep].kind == StrokeKind::Fold
+                    && doc.segments[idx].kind == StrokeKind::Cut
+                {
+                    cur_rep = idx;
+                }
+                if t1 > cur_end + 1e-4 {
+                    cur_end = t1;
+                    cur_merged = true;
+                }
+            } else {
+                push_span(
+                    &mut new_segments,
+                    &doc.segments,
+                    fam.origin,
+                    fam.dir,
+                    cur_start,
+                    cur_end,
+                    cur_rep,
+                    cur_merged,
+                );
+                cur_start = t0;
+                cur_end = t1;
+                cur_rep = idx;
+                cur_merged = false;
+            }
+        }
+        push_span(
+            &mut new_segments,
+            &doc.segments,
+            fam.origin,
+            fam.dir,
+            cur_start,
+            cur_end,
+            cur_rep,
+            cur_merged,
+        );
+    }
+
+    for idx in keep_as_is {
+        new_segments.push(doc.segments[idx].clone());
+    }
+
+    let removed = orig_count.saturating_sub(new_segments.len());
+    if any_changed || removed > 0 {
+        doc.segments = new_segments;
+        doc.mark_changed();
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4371,5 +4566,24 @@ mod tests {
             }).fold(f64::INFINITY, f64::min);
             assert!(min_x.abs() < 1e-6, "Expected left-aligned min_x = 0, got {min_x}");
         }
+    }
+
+    #[test]
+    fn clean_overlapping_segments_removes_duplicates_and_partial_overlaps_keeping_disjoint() {
+        let mut doc = Document::new();
+        // 3 stacked/overlapping segments on y = 0: [0..100], [100..0] (reversed duplicate), [40..140] (partial overlap)
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(40.0, 0.0), Vec2::new(140.0, 0.0), StrokeKind::Cut, None, None);
+        // Separate disjoint collinear segment on y = 0: [200..250] — must NOT be merged or removed!
+        doc.add_segment(Vec2::new(200.0, 0.0), Vec2::new(250.0, 0.0), StrokeKind::Cut, None, None);
+
+        let removed = clean_overlapping_segments(&mut doc);
+        assert_eq!(removed, 2, "Expected 2 redundant overlapping segments removed");
+        assert_eq!(doc.segments.len(), 2, "Expected 1 merged span [0..140] + 1 disjoint span [200..250]");
+        let mut lens: Vec<f64> = doc.segments.iter().map(|s| s.length()).collect();
+        lens.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((lens[0] - 50.0).abs() < 1e-4);
+        assert!((lens[1] - 140.0).abs() < 1e-4);
     }
 }
