@@ -162,7 +162,6 @@ impl Tool {
             Tool::SmartTrim => Some("T"),
             Tool::Intersect => Some("I"),
             Tool::Extend => Some("F"),
-            Tool::Erase => Some("D"),
             Tool::ErasePartial => Some("E"),
             Tool::Zoom => Some("Z"),
             _ => None,
@@ -235,7 +234,7 @@ impl Tool {
             Tool::Chamfer => "Chaflán",
             Tool::Fillet => "Radio",
             Tool::Scale => "Escalar",
-            Tool::Erase => "Delete (D / B)",
+            Tool::Erase => "Delete (borrar con un clic)",
             Tool::ErasePartial => "Borrado parcial (E)",
             Tool::Zoom => "Zoom (Z)",
             Tool::Tangent => "Tangente",
@@ -3253,11 +3252,6 @@ impl CadApp {
             self.status = "Intersección (I) activa: haz clic cerca de dos trazos abiertos.".into();
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::B)) {
-            self.set_tool(Tool::Erase);
-            self.status = "Delete (D) activo: clic en trazo completo o guía para borrar.".into();
-            return;
-        }
         if ctx.input(|i| i.key_pressed(Key::D)) {
             if !self.selected.is_empty() {
                 self.doc.push_undo();
@@ -5544,7 +5538,7 @@ impl CadApp {
                     self.selected.remove(&tid);
                     self.doc.mark_changed();
                     self.status = "Delete: texto eliminado.".into();
-                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, false) {
+                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, true) {
                     self.delete_connected_or_guide(id, is_guide, "Delete");
                 }
             }
@@ -10159,7 +10153,7 @@ impl eframe::App for CadApp {
                         Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
                         Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
-                        Tool::Erase => "D: borra el círculo, cuadrado, rectángulo o cadena completa de trazos unidos (o guía) · Clic o arrastrar cuadro.",
+                        Tool::Erase => "Delete: haz clic en cualquier círculo, cuadrado, rectángulo, cadena completa, texto o guía para borrarlo (o arrastra un cuadro).",
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
                         Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
                         Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
@@ -13036,6 +13030,20 @@ impl eframe::App for CadApp {
                 }
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);
+                    if self.tool == Tool::Erase {
+                        if let Some(sp) = self.last_screen_mouse {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                            let icon_size = EguiVec2::splat(22.0);
+                            // Position the rubber eraser icon so its lower-left erasing corner touches the pointer
+                            let icon_rect = Rect::from_center_size(
+                                sp + EguiVec2::new(8.0, -8.0),
+                                icon_size,
+                            );
+                            let col = Tool::Erase.accent();
+                            icons::draw_tool_icon(&painter, icon_rect, Tool::Erase, col);
+                            painter.circle_filled(sp, 2.2, col);
+                        }
+                    }
                 }
                 if self.tool != Tool::Dimension {
                     if let Some(drag) = &self.live_corner_drag {
