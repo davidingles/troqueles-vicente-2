@@ -2612,7 +2612,7 @@ impl CadApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
         let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
@@ -8248,7 +8248,14 @@ impl CadApp {
     }
 
     fn action_export_pdf_file(&mut self) {
-        let pdf_bytes = match io_cad::export_pdf_bytes(&self.doc, self.pdf_page_mode) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+        let pdf_bytes = match io_cad::export_pdf_bytes(
+            &self.doc,
+            self.pdf_page_mode,
+            Some(&self.planar),
+            self.dims_mode,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 self.status = e;
@@ -8286,7 +8293,14 @@ impl CadApp {
     }
 
     fn action_email_pdf(&mut self) {
-        let pdf_bytes = match io_cad::export_pdf_bytes(&self.doc, self.pdf_page_mode) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+        let pdf_bytes = match io_cad::export_pdf_bytes(
+            &self.doc,
+            self.pdf_page_mode,
+            Some(&self.planar),
+            self.dims_mode,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 self.status = e;
@@ -9731,6 +9745,7 @@ impl eframe::App for CadApp {
                     // Recientes (cronómetro -> últimos 5 archivos guardados)
                     {
                         let recent_popup_id = ui.make_persistent_id("top_recent_files_popup");
+                        let recent_idx_id = recent_popup_id.with("kbd_idx");
                         let is_open = ui.memory(|m| m.is_popup_open(recent_popup_id));
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
                         let hovered = resp.hovered();
@@ -9751,6 +9766,7 @@ impl eframe::App for CadApp {
                         let resp = resp.on_hover_text("Recientes (últimos 5 archivos guardados)");
                         if resp.clicked() {
                             self.recent_files = templates::load_recent_files();
+                            ui.data_mut(|d| d.insert_temp(recent_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(recent_popup_id));
                         }
                         let mut open_recent: Option<PathBuf> = None;
@@ -9760,32 +9776,206 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                ui.set_min_width(240.0);
-                                ui.label(RichText::new("Archivos guardados recientemente").strong().size(12.0));
-                                ui.separator();
-                                if self.recent_files.is_empty() {
-                                    ui.label(
-                                        RichText::new("Aún no hay archivos guardados.")
-                                            .size(11.5)
-                                            .color(text_muted),
-                                    );
-                                } else {
-                                    for (idx, path) in self.recent_files.iter().take(5).enumerate() {
-                                        let fname = path
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("archivo");
-                                        let tip = path.to_string_lossy().to_string();
-                                        if ui
-                                            .button(format!("{}.  {}", idx + 1, fname))
-                                            .on_hover_text(tip)
-                                            .clicked()
-                                        {
-                                            open_recent = Some(path.clone());
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
+                                let items: Vec<PathBuf> = self.recent_files.iter().take(5).cloned().collect();
+                                let count = items.len();
+                                let mut sel_idx: usize = ui
+                                    .data(|d| d.get_temp::<usize>(recent_idx_id))
+                                    .unwrap_or(0);
+                                if count > 0 {
+                                    sel_idx = sel_idx.min(count - 1);
+                                }
+
+                                // Keyboard navigation: ArrowUp / ArrowDown / Tab / Shift+Tab / Enter / Escape
+                                let (move_next, move_prev, activate, close_esc) = ui.ctx().input_mut(|i| {
+                                    let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                                    let enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                                    let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                                        || i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                                    let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                                        || i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+                                    (down, up, enter, esc)
+                                });
+                                if close_esc {
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                if count > 0 {
+                                    if move_next {
+                                        sel_idx = (sel_idx + 1) % count;
+                                    } else if move_prev {
+                                        sel_idx = (sel_idx + count - 1) % count;
+                                    }
+                                    if activate {
+                                        open_recent = Some(items[sel_idx].clone());
+                                        ui.memory_mut(|m| m.close_popup());
                                     }
                                 }
+
+                                ui.set_min_width(350.0);
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(6, 6))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Archivos recientes")
+                                                    .strong()
+                                                    .size(14.0)
+                                                    .color(text_primary),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new("↑↓ / Tab · Enter")
+                                                        .size(11.0)
+                                                        .color(text_muted),
+                                                );
+                                            });
+                                        });
+                                        ui.separator();
+                                        if items.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("Aún no hay archivos guardados recientemente.")
+                                                    .size(13.0)
+                                                    .color(text_muted),
+                                            );
+                                            ui.add_space(4.0);
+                                        } else {
+                                            let row_bg = if light {
+                                                Color32::from_rgb(0xf8, 0xfa, 0xfc)
+                                            } else {
+                                                Color32::from_rgb(0x16, 0x1e, 0x2e)
+                                            };
+                                            let row_sel_bg = if light {
+                                                Color32::from_rgb(0xe0, 0xf2, 0xfe)
+                                            } else {
+                                                Color32::from_rgb(0x13, 0x30, 0x4c)
+                                            };
+                                            let row_border = if light {
+                                                Color32::from_rgb(0xcb, 0xd5, 0xe1)
+                                            } else {
+                                                Color32::from_rgb(0x28, 0x35, 0x48)
+                                            };
+
+                                            for (idx, path) in items.iter().enumerate() {
+                                                let fname = path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("archivo");
+                                                let folder = path
+                                                    .parent()
+                                                    .and_then(|p| p.to_str())
+                                                    .unwrap_or("");
+                                                let ext = path
+                                                    .extension()
+                                                    .and_then(|e| e.to_str())
+                                                    .unwrap_or("FILE")
+                                                    .to_ascii_uppercase();
+                                                let badge_col = match ext.as_str() {
+                                                    "SVG" => Color32::from_rgb(0x02, 0x84, 0xc7),
+                                                    "DXF" => Color32::from_rgb(0xd9, 0x77, 0x06),
+                                                    "PDF" => Color32::from_rgb(0xe1, 0x1d, 0x48),
+                                                    "JSON" => Color32::from_rgb(0x16, 0xa3, 0x4a),
+                                                    _ => rec_col,
+                                                };
+                                                let is_sel = idx == sel_idx;
+                                                let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                    EguiVec2::new(ui.available_width(), 44.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if r_resp.hovered() {
+                                                    sel_idx = idx;
+                                                }
+                                                let highlighted = is_sel || r_resp.hovered();
+                                                let rp = ui.painter();
+                                                rp.rect_filled(
+                                                    r_rect,
+                                                    7.0,
+                                                    if highlighted { row_sel_bg } else { row_bg },
+                                                );
+                                                rp.rect_stroke(
+                                                    r_rect,
+                                                    7.0,
+                                                    Stroke::new(
+                                                        if highlighted { 1.5_f32 } else { 1.0_f32 },
+                                                        if highlighted { badge_col } else { row_border },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                // Extension badge pill on left
+                                                let badge_rect = Rect::from_min_size(
+                                                    Pos2::new(r_rect.min.x + 9.0, r_rect.center().y - 12.0),
+                                                    EguiVec2::new(42.0, 24.0),
+                                                );
+                                                rp.rect_filled(
+                                                    badge_rect,
+                                                    5.0,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        badge_col.r(),
+                                                        badge_col.g(),
+                                                        badge_col.b(),
+                                                        if light { 32 } else { 48 },
+                                                    ),
+                                                );
+                                                rp.rect_stroke(
+                                                    badge_rect,
+                                                    5.0,
+                                                    Stroke::new(1.0_f32, badge_col),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                rp.text(
+                                                    badge_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    &ext,
+                                                    egui::FontId::proportional(11.0),
+                                                    badge_col,
+                                                );
+                                                // Filename + folder subtitle
+                                                let tx = badge_rect.max.x + 10.0;
+                                                rp.text(
+                                                    Pos2::new(tx, r_rect.min.y + 14.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    format!("{}.  {}", idx + 1, fname),
+                                                    egui::FontId::proportional(13.5),
+                                                    text_primary,
+                                                );
+                                                let short_folder = if folder.chars().count() > 42 {
+                                                    let tail: String = folder
+                                                        .chars()
+                                                        .rev()
+                                                        .take(39)
+                                                        .collect::<Vec<_>>()
+                                                        .into_iter()
+                                                        .rev()
+                                                        .collect();
+                                                    format!("…{tail}")
+                                                } else {
+                                                    folder.to_string()
+                                                };
+                                                rp.text(
+                                                    Pos2::new(tx, r_rect.min.y + 31.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    short_folder,
+                                                    egui::FontId::proportional(11.0),
+                                                    text_muted,
+                                                );
+                                                if highlighted {
+                                                    rp.text(
+                                                        Pos2::new(r_rect.max.x - 12.0, r_rect.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        "↵",
+                                                        egui::FontId::proportional(14.0),
+                                                        badge_col,
+                                                    );
+                                                }
+                                                let tip = path.to_string_lossy().to_string();
+                                                if r_resp.on_hover_text(tip).clicked() {
+                                                    open_recent = Some(path.clone());
+                                                    ui.memory_mut(|m| m.close_popup());
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.data_mut(|d| d.insert_temp(recent_idx_id, sel_idx));
                             },
                         );
                         if let Some(p) = open_recent {
@@ -9814,42 +10004,214 @@ impl eframe::App for CadApp {
                     // Guardar / Exportar unificado (SVG / DXF / PDF / Imagen)
                     {
                         let save_popup_id = ui.make_persistent_id("top_save_export_popup");
+                        let save_idx_id = save_popup_id.with("kbd_idx");
+                        let is_open = ui.memory(|m| m.is_popup_open(save_popup_id));
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
                         let hovered = resp.hovered();
                         let p = ui.painter();
-                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
-                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
+                        p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
+                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if is_open || hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
                         let resp = resp.on_hover_text("Guardar / Exportar (SVG, DXF, PDF)");
                         if resp.clicked() {
+                            ui.data_mut(|d| d.insert_temp(save_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(save_popup_id));
                         }
+                        let mut chosen_save_action: Option<usize> = None;
                         egui::popup_below_widget(
                             ui,
                             save_popup_id,
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                ui.set_min_width(185.0);
-                                if ui.button("Guardar SVG (1:1 mm)").clicked() {
+                                let save_items: [(&str, &str, &str, Color32); 4] = [
+                                    (
+                                        "SVG",
+                                        "Guardar SVG (1:1 mm)",
+                                        "Vectorial exacto en milímetros",
+                                        Color32::from_rgb(0x02, 0x84, 0xc7),
+                                    ),
+                                    (
+                                        "DXF",
+                                        "Guardar DXF (1:1 mm)",
+                                        "CAD para AutoCAD y láser / ploter",
+                                        Color32::from_rgb(0xd9, 0x77, 0x06),
+                                    ),
+                                    (
+                                        "PDF",
+                                        "Guardar / Enviar PDF...",
+                                        "Escala 1:1 o folio A4 · Enviar por correo",
+                                        Color32::from_rgb(0xe1, 0x1d, 0x48),
+                                    ),
+                                    (
+                                        "IMG",
+                                        "Colocar imagen (PNG/JPG)",
+                                        "Superponer gráfica o referencia en el lienzo",
+                                        Color32::from_rgb(0x93, 0x33, 0xea),
+                                    ),
+                                ];
+                                let count = save_items.len();
+                                let mut sel_idx: usize = ui
+                                    .data(|d| d.get_temp::<usize>(save_idx_id))
+                                    .unwrap_or(0)
+                                    .min(count - 1);
+
+                                // Keyboard navigation: ArrowUp / ArrowDown / Tab / Shift+Tab / Enter / Escape
+                                let (move_next, move_prev, activate, close_esc) = ui.ctx().input_mut(|i| {
+                                    let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                                    let enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                                    let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                                        || i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                                    let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                                        || i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+                                    (down, up, enter, esc)
+                                });
+                                if close_esc {
                                     ui.memory_mut(|m| m.close_popup());
-                                    self.action_export_svg();
                                 }
-                                if ui.button("Guardar DXF (1:1 mm)").clicked() {
+                                if move_next {
+                                    sel_idx = (sel_idx + 1) % count;
+                                } else if move_prev {
+                                    sel_idx = (sel_idx + count - 1) % count;
+                                }
+                                if activate {
+                                    chosen_save_action = Some(sel_idx);
                                     ui.memory_mut(|m| m.close_popup());
-                                    self.action_export_dxf();
                                 }
-                                if ui.button("Guardar / Enviar PDF...").clicked() {
-                                    ui.memory_mut(|m| m.close_popup());
-                                    self.show_pdf_modal = true;
-                                }
-                                ui.separator();
-                                if ui.button("Colocar imagen (PNG/JPG)").clicked() {
-                                    ui.memory_mut(|m| m.close_popup());
-                                    self.action_load_artwork(ctx);
-                                }
+
+                                ui.set_min_width(310.0);
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(6, 6))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Guardar y exportar")
+                                                    .strong()
+                                                    .size(14.0)
+                                                    .color(text_primary),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new("↑↓ / Tab · Enter")
+                                                        .size(11.0)
+                                                        .color(text_muted),
+                                                );
+                                            });
+                                        });
+                                        ui.separator();
+
+                                        let row_bg = if light {
+                                            Color32::from_rgb(0xf8, 0xfa, 0xfc)
+                                        } else {
+                                            Color32::from_rgb(0x16, 0x1e, 0x2e)
+                                        };
+                                        let row_sel_bg = if light {
+                                            Color32::from_rgb(0xe0, 0xf2, 0xfe)
+                                        } else {
+                                            Color32::from_rgb(0x13, 0x30, 0x4c)
+                                        };
+                                        let row_border = if light {
+                                            Color32::from_rgb(0xcb, 0xd5, 0xe1)
+                                        } else {
+                                            Color32::from_rgb(0x28, 0x35, 0x48)
+                                        };
+
+                                        for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
+                                            if idx == 3 {
+                                                ui.separator();
+                                            }
+                                            let is_sel = idx == sel_idx;
+                                            let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                EguiVec2::new(ui.available_width(), 44.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if r_resp.hovered() {
+                                                sel_idx = idx;
+                                            }
+                                            let highlighted = is_sel || r_resp.hovered();
+                                            let rp = ui.painter();
+                                            rp.rect_filled(
+                                                r_rect,
+                                                7.0,
+                                                if highlighted { row_sel_bg } else { row_bg },
+                                            );
+                                            rp.rect_stroke(
+                                                r_rect,
+                                                7.0,
+                                                Stroke::new(
+                                                    if highlighted { 1.5_f32 } else { 1.0_f32 },
+                                                    if highlighted { *accent } else { row_border },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let badge_rect = Rect::from_min_size(
+                                                Pos2::new(r_rect.min.x + 9.0, r_rect.center().y - 12.0),
+                                                EguiVec2::new(40.0, 24.0),
+                                            );
+                                            rp.rect_filled(
+                                                badge_rect,
+                                                5.0,
+                                                Color32::from_rgba_unmultiplied(
+                                                    accent.r(),
+                                                    accent.g(),
+                                                    accent.b(),
+                                                    if light { 32 } else { 48 },
+                                                ),
+                                            );
+                                            rp.rect_stroke(
+                                                badge_rect,
+                                                5.0,
+                                                Stroke::new(1.0_f32, *accent),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            rp.text(
+                                                badge_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                *badge,
+                                                egui::FontId::proportional(11.5),
+                                                *accent,
+                                            );
+                                            let tx = badge_rect.max.x + 10.0;
+                                            rp.text(
+                                                Pos2::new(tx, r_rect.min.y + 14.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                *title,
+                                                egui::FontId::proportional(14.0),
+                                                text_primary,
+                                            );
+                                            rp.text(
+                                                Pos2::new(tx, r_rect.min.y + 31.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                *subtitle,
+                                                egui::FontId::proportional(11.0),
+                                                text_muted,
+                                            );
+                                            if highlighted {
+                                                rp.text(
+                                                    Pos2::new(r_rect.max.x - 12.0, r_rect.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    "↵",
+                                                    egui::FontId::proportional(14.0),
+                                                    *accent,
+                                                );
+                                            }
+                                            if r_resp.clicked() {
+                                                chosen_save_action = Some(idx);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    });
+                                ui.data_mut(|d| d.insert_temp(save_idx_id, sel_idx));
                             },
                         );
+                        match chosen_save_action {
+                            Some(0) => self.action_export_svg(),
+                            Some(1) => self.action_export_dxf(),
+                            Some(2) => self.show_pdf_modal = true,
+                            Some(3) => self.action_load_artwork(ctx),
+                            _ => {}
+                        }
                     }
 
                     // Ploter de corte (icono de ploter)

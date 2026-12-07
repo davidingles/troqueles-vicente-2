@@ -14,6 +14,216 @@ pub enum DimsMode {
     Todas,
 }
 
+/// A visible automatic dimension in world millimeter coordinates, shared between
+/// the 2D canvas renderer and the vector PDF exporter so both match exactly.
+#[derive(Debug, Clone)]
+pub struct VisibleAutoDim {
+    pub p1: Vec2,
+    pub p2: Vec2,
+    pub ext1: Option<Vec2>,
+    pub ext2: Option<Vec2>,
+    pub label: String,
+    pub is_vertical: bool,
+    pub is_overall: bool,
+}
+
+fn face_poly_bounds(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for pt in poly {
+        min_x = min_x.min(pt.x);
+        min_y = min_y.min(pt.y);
+        max_x = max_x.max(pt.x);
+        max_y = max_y.max(pt.y);
+    }
+    Some((Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)))
+}
+
+/// Computes the exact list of visible automatic dimensions in world (mm) coordinates:
+/// - `Hidden`: none.
+/// - `Principales`: ONLY the 3 principal box dimensions (ancho, largo y alto: BASE width/height + adjacent panel width) — NO global/overall sheet dimensions.
+/// - `Todas`: global/overall cut+fold dimensions (ignoring the wooden dieboard) + BASE + adjacent + all remaining faces.
+pub fn collect_visible_auto_dims(
+    planar: &PlanarGraph,
+    dims_mode: DimsMode,
+    ext_mm: f64,
+) -> Vec<VisibleAutoDim> {
+    let mut out = Vec::new();
+    if dims_mode == DimsMode::Hidden {
+        return out;
+    }
+
+    // 1. Overall cut+fold dimensions (ONLY in `Todas`, never in `Principales`).
+    //    `planar.bbox` already ignores wooden dieboard segments.
+    if dims_mode == DimsMode::Todas {
+        if let Some((bmin, bmax)) = planar.bbox {
+            let total_w = bmax.x - bmin.x;
+            let total_h = bmax.y - bmin.y;
+            if total_w > 1.0 {
+                let y_dim = bmin.y - ext_mm;
+                out.push(VisibleAutoDim {
+                    p1: Vec2::new(bmin.x, y_dim),
+                    p2: Vec2::new(bmax.x, y_dim),
+                    ext1: Some(Vec2::new(bmin.x, bmin.y)),
+                    ext2: Some(Vec2::new(bmax.x, bmin.y)),
+                    label: format!("{total_w:.1} mm"),
+                    is_vertical: false,
+                    is_overall: true,
+                });
+            }
+            if total_h > 1.0 {
+                let x_dim = bmax.x + ext_mm;
+                out.push(VisibleAutoDim {
+                    p1: Vec2::new(x_dim, bmin.y),
+                    p2: Vec2::new(x_dim, bmax.y),
+                    ext1: Some(Vec2::new(bmax.x, bmin.y)),
+                    ext2: Some(Vec2::new(bmax.x, bmax.y)),
+                    label: format!("{total_h:.1} mm"),
+                    is_vertical: true,
+                    is_overall: true,
+                });
+            }
+        }
+    }
+
+    // 2. Internal AREA dimensions (Principales = BASE width + BASE height + adjacent panel width)
+    if !planar.faces.is_empty() {
+        let base_face = planar
+            .faces
+            .iter()
+            .find(|f| Some(f.id) == planar.base_face_id)
+            .or_else(|| {
+                planar.faces.iter().max_by(|a, b| {
+                    a.area_mm2
+                        .partial_cmp(&b.area_mm2)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            });
+
+        let mut base_id_drawn: Option<usize> = None;
+        let mut adj_id_drawn: Option<usize> = None;
+
+        if let Some(base) = base_face {
+            base_id_drawn = Some(base.id);
+            if let Some((bf_min, bf_max)) = face_poly_bounds(&base.polygon) {
+                let bw = bf_max.x - bf_min.x;
+                let bh = bf_max.y - bf_min.y;
+                if bw > 2.0 {
+                    let y_h = bf_min.y + bh * 0.26;
+                    out.push(VisibleAutoDim {
+                        p1: Vec2::new(bf_min.x, y_h),
+                        p2: Vec2::new(bf_max.x, y_h),
+                        ext1: None,
+                        ext2: None,
+                        label: format!("{bw:.1} mm"),
+                        is_vertical: false,
+                        is_overall: false,
+                    });
+                }
+                if bh > 2.0 {
+                    let x_v = bf_min.x + bw * 0.22;
+                    out.push(VisibleAutoDim {
+                        p1: Vec2::new(x_v, bf_min.y),
+                        p2: Vec2::new(x_v, bf_max.y),
+                        ext1: None,
+                        ext2: None,
+                        label: format!("{bh:.1} mm"),
+                        is_vertical: true,
+                        is_overall: false,
+                    });
+                }
+
+                // Adjacent principal panel (prefer immediately to the RIGHT of BASE)
+                let mut best_right: Option<(f64, usize, Vec2, Vec2)> = None;
+                let mut best_any: Option<(f64, usize, Vec2, Vec2)> = None;
+                for f in &planar.faces {
+                    if f.id == base.id {
+                        continue;
+                    }
+                    let Some((fmin, fmax)) = face_poly_bounds(&f.polygon) else {
+                        continue;
+                    };
+                    let fw = fmax.x - fmin.x;
+                    let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
+                        && (fmax.y - bf_max.y).abs() < bh * 0.25
+                        && (fw - bw).abs() > 1.5
+                        && fw > bw * 0.18;
+                    if same_band {
+                        if fmin.x >= bf_max.x - 2.0 {
+                            let gap = (fmin.x - bf_max.x).abs();
+                            if best_right.map_or(true, |(bg, _, _, _)| gap < bg) {
+                                best_right = Some((gap, f.id, fmin, fmax));
+                            }
+                        }
+                        if best_any.map_or(true, |(ba, _, _, _)| f.area_mm2 > ba) {
+                            best_any = Some((f.area_mm2, f.id, fmin, fmax));
+                        }
+                    }
+                }
+                if let Some((_, aid, amin, amax)) = best_right.or(best_any) {
+                    adj_id_drawn = Some(aid);
+                    let aw = amax.x - amin.x;
+                    let y_h = bf_min.y + bh * 0.26;
+                    out.push(VisibleAutoDim {
+                        p1: Vec2::new(amin.x, y_h),
+                        p2: Vec2::new(amax.x, y_h),
+                        ext1: None,
+                        ext2: None,
+                        label: format!("{aw:.1} mm"),
+                        is_vertical: false,
+                        is_overall: false,
+                    });
+                }
+            }
+        }
+
+        // In `Todas` mode, also include internal width/height for all remaining faces
+        if dims_mode == DimsMode::Todas {
+            for f in &planar.faces {
+                if Some(f.id) == base_id_drawn {
+                    continue;
+                }
+                let Some((fmin, fmax)) = face_poly_bounds(&f.polygon) else {
+                    continue;
+                };
+                let fw = fmax.x - fmin.x;
+                let fh = fmax.y - fmin.y;
+                if fw > 2.0 && Some(f.id) != adj_id_drawn {
+                    let y_h = fmin.y + fh * 0.26;
+                    out.push(VisibleAutoDim {
+                        p1: Vec2::new(fmin.x, y_h),
+                        p2: Vec2::new(fmax.x, y_h),
+                        ext1: None,
+                        ext2: None,
+                        label: format!("{fw:.1} mm"),
+                        is_vertical: false,
+                        is_overall: false,
+                    });
+                }
+                if fh > 2.0 {
+                    let x_v = fmin.x + fw * 0.22;
+                    out.push(VisibleAutoDim {
+                        p1: Vec2::new(x_v, fmin.y),
+                        p2: Vec2::new(x_v, fmax.y),
+                        ext1: None,
+                        ext2: None,
+                        label: format!("{fh:.1} mm"),
+                        is_vertical: true,
+                        is_overall: false,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
 pub struct ArtworkOverlay {
     pub texture: egui::TextureHandle,
     pub center: Vec2,
@@ -1417,213 +1627,31 @@ pub fn draw_planar_overlay(
             );
         };
 
-        // 3a. External overall Pliego (sheet) dimensions: Bottom width + Right height
-        if let Some((bmin, bmax)) = planar.bbox {
-            let total_w = bmax.x - bmin.x;
-            let total_h = bmax.y - bmin.y;
-            let ext_px = 34.0_f32;
-
-            // Bottom horizontal overall dimension
-            if total_w > 1.0 {
-                let a_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmin.x, bmin.y));
-                let b_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
-                let y_dim = a_ref.y.max(b_ref.y) + ext_px;
-                let sa = Pos2::new(a_ref.x, y_dim);
-                let sb = Pos2::new(b_ref.x, y_dim);
-                draw_green_dim(
-                    sa,
-                    sb,
-                    Some(a_ref),
-                    Some(b_ref),
-                    format!("{total_w:.1} mm"),
-                    Pos2::new((sa.x + sb.x) * 0.5, y_dim - 3.0),
-                    Align2::CENTER_BOTTOM,
-                );
+        // 3a & 3b. Render visible automatic dimensions via shared helper
+        // (Principales = ancho, largo y alto ONLY; Todas = overall cut+fold bbox + all faces).
+        let ext_mm = 34.0_f64 / cam.zoom.max(0.05);
+        let auto_dims = collect_visible_auto_dims(planar, dims_mode, ext_mm);
+        for ad in auto_dims {
+            let sa = cam.world_to_screen(canvas_rect, ad.p1);
+            let sb = cam.world_to_screen(canvas_rect, ad.p2);
+            let min_px = if ad.is_overall {
+                1.0
+            } else if dims_mode == DimsMode::Todas {
+                32.0
+            } else {
+                24.0
+            };
+            if sa.distance(sb) < min_px {
+                continue;
             }
-
-            // Right vertical overall dimension
-            if total_h > 1.0 {
-                let top_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmax.y));
-                let bot_ref = cam.world_to_screen(canvas_rect, Vec2::new(bmax.x, bmin.y));
-                let x_dim = top_ref.x.max(bot_ref.x) + ext_px;
-                let sa = Pos2::new(x_dim, top_ref.y);
-                let sb = Pos2::new(x_dim, bot_ref.y);
-                draw_green_dim(
-                    sa,
-                    sb,
-                    Some(top_ref),
-                    Some(bot_ref),
-                    format!("{total_h:.1} mm"),
-                    Pos2::new(x_dim, (sa.y + sb.y) * 0.5),
-                    Align2::CENTER_CENTER,
-                );
-            }
-        }
-
-        // Helper: compute axis-aligned bounding box of a face polygon
-        let face_bounds = |poly: &[Vec2]| -> Option<(Vec2, Vec2)> {
-            if poly.len() < 3 {
-                return None;
-            }
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for pt in poly {
-                min_x = min_x.min(pt.x);
-                min_y = min_y.min(pt.y);
-                max_x = max_x.max(pt.x);
-                max_y = max_y.max(pt.y);
-            }
-            Some((Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)))
-        };
-
-        // 3b. Internal AREA dimensions (measuring faces/areas slightly off-center like CAD standard)
-        if !planar.faces.is_empty() {
-            // Find BASE face (or largest face if no explicit base)
-            let base_face = planar
-                .faces
-                .iter()
-                .find(|f| Some(f.id) == planar.base_face_id)
-                .or_else(|| {
-                    planar
-                        .faces
-                        .iter()
-                        .max_by(|a, b| a.area_mm2.partial_cmp(&b.area_mm2).unwrap_or(std::cmp::Ordering::Equal))
-                });
-
-            if let Some(base) = base_face {
-                if let Some((bf_min, bf_max)) = face_bounds(&base.polygon) {
-                    let bw = bf_max.x - bf_min.x;
-                    let bh = bf_max.y - bf_min.y;
-                    // Horizontal width of BASE at ~26% height from bottom (slightly off-center)
-                    if bw > 2.0 {
-                        let y_h = bf_min.y + bh * 0.26;
-                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(bf_min.x, y_h));
-                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(bf_max.x, y_h));
-                        if sa.distance(sb) >= 24.0 {
-                            draw_green_dim(
-                                sa,
-                                sb,
-                                None,
-                                None,
-                                format!("{bw:.1} mm"),
-                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
-                                Align2::CENTER_BOTTOM,
-                            );
-                        }
-                    }
-                    // Vertical height of BASE at ~22% width from left (slightly off-center)
-                    if bh > 2.0 {
-                        let x_v = bf_min.x + bw * 0.22;
-                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(x_v, bf_min.y));
-                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(x_v, bf_max.y));
-                        if sa.distance(sb) >= 24.0 {
-                            draw_green_dim(
-                                sa,
-                                sb,
-                                None,
-                                None,
-                                format!("{bh:.1} mm"),
-                                Pos2::new(sa.x, (sa.y + sb.y) * 0.5),
-                                Align2::CENTER_CENTER,
-                            );
-                        }
-                    }
-
-                    // Adjacent principal panel (e.g. side panel next to BASE with distinct width & similar height).
-                    // Prefer the panel immediately to the RIGHT of BASE (e.g. 3rd panel in B1 boxes).
-                    let mut best_right: Option<(f64, Vec2, Vec2)> = None;
-                    let mut best_any: Option<(f64, Vec2, Vec2)> = None;
-                    for f in &planar.faces {
-                        if f.id == base.id {
-                            continue;
-                        }
-                        let Some((fmin, fmax)) = face_bounds(&f.polygon) else {
-                            continue;
-                        };
-                        let fw = fmax.x - fmin.x;
-                        let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
-                            && (fmax.y - bf_max.y).abs() < bh * 0.25
-                            && (fw - bw).abs() > 1.5
-                            && fw > bw * 0.18;
-                        if same_band {
-                            if fmin.x >= bf_max.x - 2.0 {
-                                let gap = (fmin.x - bf_max.x).abs();
-                                if best_right.map_or(true, |(bg, _, _)| gap < bg) {
-                                    best_right = Some((gap, fmin, fmax));
-                                }
-                            }
-                            if best_any.map_or(true, |(ba, _, _)| f.area_mm2 > ba) {
-                                best_any = Some((f.area_mm2, fmin, fmax));
-                            }
-                        }
-                    }
-                    if let Some((_, amin, amax)) = best_right.or(best_any) {
-                        let aw = amax.x - amin.x;
-                        let y_h = bf_min.y + bh * 0.26;
-                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(amin.x, y_h));
-                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(amax.x, y_h));
-                        if sa.distance(sb) >= 24.0 {
-                            draw_green_dim(
-                                sa,
-                                sb,
-                                None,
-                                None,
-                                format!("{aw:.1} mm"),
-                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
-                                Align2::CENTER_BOTTOM,
-                            );
-                        }
-                    }
-                }
-            }
-
-            // In `Todas` mode, also show internal width/height for all remaining faces
-            if dims_mode == DimsMode::Todas {
-                for f in &planar.faces {
-                    if Some(f.id) == planar.base_face_id {
-                        continue;
-                    }
-                    let Some((fmin, fmax)) = face_bounds(&f.polygon) else {
-                        continue;
-                    };
-                    let fw = fmax.x - fmin.x;
-                    let fh = fmax.y - fmin.y;
-                    if fw > 2.0 {
-                        let y_h = fmin.y + fh * 0.26;
-                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(fmin.x, y_h));
-                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(fmax.x, y_h));
-                        if sa.distance(sb) >= 32.0 {
-                            draw_green_dim(
-                                sa,
-                                sb,
-                                None,
-                                None,
-                                format!("{fw:.1} mm"),
-                                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
-                                Align2::CENTER_BOTTOM,
-                            );
-                        }
-                    }
-                    if fh > 2.0 {
-                        let x_v = fmin.x + fw * 0.22;
-                        let sa = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmin.y));
-                        let sb = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmax.y));
-                        if sa.distance(sb) >= 32.0 {
-                            draw_green_dim(
-                                sa,
-                                sb,
-                                None,
-                                None,
-                                format!("{fh:.1} mm"),
-                                Pos2::new(sa.x, (sa.y + sb.y) * 0.5),
-                                Align2::CENTER_CENTER,
-                            );
-                        }
-                    }
-                }
-            }
+            let ext_a = ad.ext1.map(|e| cam.world_to_screen(canvas_rect, e));
+            let ext_b = ad.ext2.map(|e| cam.world_to_screen(canvas_rect, e));
+            let (label_pos, align) = if ad.is_vertical {
+                (Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5), Align2::CENTER_CENTER)
+            } else {
+                (Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0), Align2::CENTER_BOTTOM)
+            };
+            draw_green_dim(sa, sb, ext_a, ext_b, ad.label, label_pos, align);
         }
     }
 }

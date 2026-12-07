@@ -1204,11 +1204,65 @@ fn darken_rgb_for_pdf(rgb: [u8; 3]) -> (f64, f64, f64) {
     )
 }
 
+/// Escapes a Rust string into a PDF literal string using WinAnsiEncoding (Windows-1252).
+fn pdf_escape_winansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            ' '..='~' => out.push(c),
+            // Latin-1 supplement (U+00A0..=U+00FF) maps 1:1 to WinAnsiEncoding
+            '\u{00A0}'..='\u{00FF}' => {
+                let b = c as u32;
+                out.push_str(&format!("\\{:03o}", b));
+            }
+            // Common Unicode symbols mapped to WinAnsi / ASCII equivalents
+            '€' => out.push_str("\\200"),
+            '–' | '—' => out.push('-'),
+            '•' => out.push_str("\\225"),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Appends a solid filled triangle arrowhead pointing to `(tip_x, tip_y)` from unit direction `(ux, uy)`
+/// (where `u` points FROM tip BACKWARDS along the shaft).
+fn pdf_push_arrowhead(
+    stream: &mut String,
+    tip_x: f64,
+    tip_y: f64,
+    ux: f64,
+    uy: f64,
+    arrow_len_pt: f64,
+    arrow_half_w_pt: f64,
+) {
+    let bx = tip_x + ux * arrow_len_pt;
+    let by = tip_y + uy * arrow_len_pt;
+    let px = -uy * arrow_half_w_pt;
+    let py = ux * arrow_half_w_pt;
+    let x1 = bx + px;
+    let y1 = by + py;
+    let x2 = bx - px;
+    let y2 = by - py;
+    stream.push_str(&format!(
+        "{tip_x:.3} {tip_y:.3} m {x1:.3} {y1:.3} l {x2:.3} {y2:.3} l h f\n"
+    ));
+}
+
 /// Generates a clean native PDF 1.4 vector file from `doc`:
 /// - `PdfPageMode::Scale1to1`: exact millimeter dimensions (1:1 scale) + 10 mm margin.
-/// - `PdfPageMode::FitA4`: fits proportionally centered on an A4 folio (210 × 297 mm, auto landscape/portrait).
-/// - All lines use darkened high-contrast colors on white paper; fold lines are dashed.
-pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, String> {
+/// - `PdfPageMode::FitA4`: fits proportionally centered on a vertical A4 folio (210 × 297 mm).
+/// - All lines (Cut and Fold) are continuous solid lines matching the 2D canvas.
+/// - Includes user dimensions (`doc.dimensions`) and visible automatic dimensions (`dims_mode`).
+pub fn export_pdf_bytes(
+    doc: &Document,
+    mode: PdfPageMode,
+    planar: Option<&crate::planar::PlanarGraph>,
+    dims_mode: crate::renderer_2d::DimsMode,
+) -> Result<Vec<u8>, String> {
     if doc.segments.is_empty() && doc.texts.is_empty() {
         return Err("El lienzo está vacío. No hay trazos para exportar a PDF.".into());
     }
@@ -1229,6 +1283,76 @@ pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, St
         min_y = min_y.min(t.pos.y);
         max_y = max_y.max(t.pos.y);
     }
+
+    let base_w = if min_x.is_finite() { (max_x - min_x).max(1.0) } else { 100.0 };
+    let base_h = if min_y.is_finite() { (max_y - min_y).max(1.0) } else { 100.0 };
+    let ext_mm = (base_w.max(base_h) * 0.045).clamp(8.0, 22.0);
+
+    // Collect visible automatic dimensions (exact same rules as the 2D canvas)
+    let auto_dims = if let Some(pg) = planar {
+        crate::renderer_2d::collect_visible_auto_dims(pg, dims_mode, ext_mm)
+    } else {
+        Vec::new()
+    };
+
+    // Expand bounding box to include all visible manual & automatic dimensions
+    let mut include_pt = |p: Vec2| {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    };
+    for d in &doc.dimensions {
+        match d.kind {
+            crate::model::DimensionKind::Angle {
+                vertex,
+                start_angle,
+                sweep_angle,
+                arc_radius,
+            } => {
+                include_pt(vertex);
+                for k in 0..=8 {
+                    let a = start_angle + sweep_angle * (k as f64) / 8.0;
+                    include_pt(Vec2::new(
+                        vertex.x + a.cos() * arc_radius,
+                        vertex.y + a.sin() * arc_radius,
+                    ));
+                }
+                if let Some(tp) = d.text_pos {
+                    include_pt(tp);
+                }
+            }
+            _ => {
+                include_pt(d.p1);
+                include_pt(d.p2);
+                let (e1, e2) = d.line_endpoints();
+                include_pt(e1);
+                include_pt(e2);
+                if let Some(tp) = d.text_pos {
+                    include_pt(tp);
+                }
+            }
+        }
+    }
+    for ad in &auto_dims {
+        include_pt(ad.p1);
+        include_pt(ad.p2);
+        if let Some(e1) = ad.ext1 {
+            include_pt(e1);
+        }
+        if let Some(e2) = ad.ext2 {
+            include_pt(e2);
+        }
+        if ad.is_overall {
+            // Reserve a little room for the overall label text next to the dimension line
+            if ad.is_vertical {
+                include_pt(Vec2::new(ad.p1.x + ext_mm * 0.65, ad.p1.y));
+            } else {
+                include_pt(Vec2::new(ad.p1.x, ad.p1.y - ext_mm * 0.35));
+            }
+        }
+    }
+
     if !min_x.is_finite() {
         min_x = 0.0;
         max_x = 100.0;
@@ -1264,46 +1388,192 @@ pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, St
 
     let page_w_pt = page_w_mm * pt_per_mm;
     let page_h_pt = page_h_mm * pt_per_mm;
+    let to_pt = |p: Vec2| -> (f64, f64) {
+        (
+            (p.x * scale + off_x_mm) * pt_per_mm,
+            (p.y * scale + off_y_mm) * pt_per_mm,
+        )
+    };
 
     // Build PDF content stream (PDF coordinate system is already +X right, +Y up — exact match to CAD!)
-    let mut stream = String::with_capacity(doc.segments.len() * 64 + 256);
-    stream.push_str("1 J 1 j 0.90 w\n"); // round caps/joins, crisp 0.90 pt stroke
+    let mut stream = String::with_capacity(doc.segments.len() * 64 + 1024);
+    stream.push_str("1 J 1 j [] 0 d\n"); // round caps/joins, ALWAYS continuous solid lines
 
+    // 1. Visible Dimensions (drawn underneath cut/fold lines, matching the 2D canvas)
+    let dim_font_pt = match mode {
+        PdfPageMode::Scale1to1 => 8.5_f64,
+        PdfPageMode::FitA4 => 7.0_f64,
+    };
+    let dim_arrow_len = dim_font_pt * 0.72;
+    let dim_arrow_hw = dim_font_pt * 0.24;
+
+    if !doc.dimensions.is_empty() || !auto_dims.is_empty() {
+        stream.push_str("0.55 w\n");
+
+        // 1a. Manual / user dimensions (`doc.dimensions`)
+        for d in &doc.dimensions {
+            let (r, g, b) = darken_rgb_for_pdf(d.color);
+            let f_pt = (dim_font_pt * (d.text_scale as f64).clamp(0.4, 3.0)).clamp(4.5, 36.0);
+            let a_len = dim_arrow_len * (d.arrow_scale as f64).clamp(0.4, 3.0);
+            let a_hw = dim_arrow_hw * (d.arrow_scale as f64).clamp(0.4, 3.0);
+            stream.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {r:.3} {g:.3} {b:.3} rg\n"));
+
+            match d.kind {
+                crate::model::DimensionKind::Angle {
+                    vertex,
+                    start_angle,
+                    sweep_angle,
+                    arc_radius,
+                } => {
+                    let steps = 28usize;
+                    let mut first = true;
+                    for k in 0..=steps {
+                        let a = start_angle + sweep_angle * (k as f64) / (steps as f64);
+                        let (ax, ay) = to_pt(Vec2::new(
+                            vertex.x + a.cos() * arc_radius,
+                            vertex.y + a.sin() * arc_radius,
+                        ));
+                        if first {
+                            stream.push_str(&format!("{ax:.3} {ay:.3} m "));
+                            first = false;
+                        } else {
+                            stream.push_str(&format!("{ax:.3} {ay:.3} l "));
+                        }
+                    }
+                    stream.push_str("S\n");
+                    let tp = d.text_pos.unwrap_or_else(|| d.line_midpoint());
+                    let (tx, ty) = to_pt(tp);
+                    let esc = pdf_escape_winansi(&d.label);
+                    let est_w = d.label.chars().count() as f64 * f_pt * 0.52;
+                    stream.push_str(&format!(
+                        "BT /F1 {f_pt:.2} Tf {:.3} {:.3} Td ({esc}) Tj ET\n",
+                        tx - est_w * 0.5,
+                        ty - f_pt * 0.32
+                    ));
+                }
+                crate::model::DimensionKind::Radius | crate::model::DimensionKind::Diameter => {
+                    let (p1, p2) = d.line_endpoints();
+                    let (x1, y1) = to_pt(p1);
+                    let (x2, y2) = to_pt(p2);
+                    stream.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"));
+                    let dx = x2 - x1;
+                    let dy = y2 - y1;
+                    let len = dx.hypot(dy);
+                    if len > a_len * 1.5 {
+                        let ux = dx / len;
+                        let uy = dy / len;
+                        pdf_push_arrowhead(&mut stream, x2, y2, -ux, -uy, a_len, a_hw);
+                        if matches!(d.kind, crate::model::DimensionKind::Diameter) && len > a_len * 2.4 {
+                            pdf_push_arrowhead(&mut stream, x1, y1, ux, uy, a_len, a_hw);
+                        }
+                    }
+                    let tp = d.text_pos.unwrap_or_else(|| p1.mid(p2));
+                    let (tx, ty) = to_pt(tp);
+                    let esc = pdf_escape_winansi(&d.label);
+                    let est_w = d.label.chars().count() as f64 * f_pt * 0.52;
+                    stream.push_str(&format!(
+                        "BT /F1 {f_pt:.2} Tf {:.3} {:.3} Td ({esc}) Tj ET\n",
+                        tx - est_w * 0.5,
+                        ty + f_pt * 0.35
+                    ));
+                }
+                crate::model::DimensionKind::Linear => {
+                    let (p1, p2) = d.line_endpoints();
+                    let (x1, y1) = to_pt(p1);
+                    let (x2, y2) = to_pt(p2);
+                    if d.offset.len() > 0.15 {
+                        let (ax1, ay1) = to_pt(d.p1);
+                        let (ax2, ay2) = to_pt(d.p2);
+                        stream.push_str(&format!(
+                            "{ax1:.3} {ay1:.3} m {x1:.3} {y1:.3} l S {ax2:.3} {ay2:.3} m {x2:.3} {y2:.3} l S\n"
+                        ));
+                    }
+                    stream.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"));
+                    let dx = x2 - x1;
+                    let dy = y2 - y1;
+                    let len = dx.hypot(dy);
+                    if len > a_len * 2.2 {
+                        let ux = dx / len;
+                        let uy = dy / len;
+                        pdf_push_arrowhead(&mut stream, x1, y1, ux, uy, a_len, a_hw);
+                        pdf_push_arrowhead(&mut stream, x2, y2, -ux, -uy, a_len, a_hw);
+                    }
+                    let tp = d.text_pos.unwrap_or_else(|| p1.mid(p2));
+                    let (tx, ty) = to_pt(tp);
+                    let esc = pdf_escape_winansi(&d.label);
+                    let est_w = d.label.chars().count() as f64 * f_pt * 0.52;
+                    let is_vert = dy.abs() > dx.abs();
+                    let (lx, ly) = if is_vert {
+                        (tx + 2.5, ty - f_pt * 0.32)
+                    } else {
+                        (tx - est_w * 0.5, ty + 2.5)
+                    };
+                    stream.push_str(&format!(
+                        "BT /F1 {f_pt:.2} Tf {lx:.3} {ly:.3} Td ({esc}) Tj ET\n"
+                    ));
+                }
+            }
+        }
+
+        // 1b. Automatic dimensions (`Principales` / `Todas`)
+        if !auto_dims.is_empty() {
+            let (r, g, b) = darken_rgb_for_pdf([0x22, 0xc5, 0x5e]);
+            stream.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {r:.3} {g:.3} {b:.3} rg\n"));
+            for ad in &auto_dims {
+                let (x1, y1) = to_pt(ad.p1);
+                let (x2, y2) = to_pt(ad.p2);
+                if let Some(e1) = ad.ext1 {
+                    let (ex1, ey1) = to_pt(e1);
+                    stream.push_str(&format!("{ex1:.3} {ey1:.3} m {x1:.3} {y1:.3} l S\n"));
+                }
+                if let Some(e2) = ad.ext2 {
+                    let (ex2, ey2) = to_pt(e2);
+                    stream.push_str(&format!("{ex2:.3} {ey2:.3} m {x2:.3} {y2:.3} l S\n"));
+                }
+                stream.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"));
+                let dx = x2 - x1;
+                let dy = y2 - y1;
+                let len = dx.hypot(dy);
+                if len > dim_arrow_len * 2.2 {
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    pdf_push_arrowhead(&mut stream, x1, y1, ux, uy, dim_arrow_len, dim_arrow_hw);
+                    pdf_push_arrowhead(&mut stream, x2, y2, -ux, -uy, dim_arrow_len, dim_arrow_hw);
+                }
+                let mx = (x1 + x2) * 0.5;
+                let my = (y1 + y2) * 0.5;
+                let esc = pdf_escape_winansi(&ad.label);
+                let est_w = ad.label.chars().count() as f64 * dim_font_pt * 0.52;
+                let (lx, ly) = if ad.is_vertical {
+                    (mx + 2.5, my - dim_font_pt * 0.32)
+                } else {
+                    (mx - est_w * 0.5, my + 2.5)
+                };
+                stream.push_str(&format!(
+                    "BT /F1 {dim_font_pt:.2} Tf {lx:.3} {ly:.3} Td ({esc}) Tj ET\n"
+                ));
+            }
+        }
+    }
+
+    // 2. Cut & Fold Segments — ALWAYS continuous solid lines (no dots or dashes!)
+    stream.push_str("0.90 w\n");
     for s in &doc.segments {
         let (r, g, b) = darken_rgb_for_pdf(s.effective_rgb());
-        let x1 = (s.p1.x * scale + off_x_mm) * pt_per_mm;
-        let y1 = (s.p1.y * scale + off_y_mm) * pt_per_mm;
-        let x2 = (s.p2.x * scale + off_x_mm) * pt_per_mm;
-        let y2 = (s.p2.y * scale + off_y_mm) * pt_per_mm;
-        if s.kind == StrokeKind::Fold {
-            stream.push_str("[5 3] 0 d ");
-        } else {
-            stream.push_str("[] 0 d ");
-        }
+        let (x1, y1) = to_pt(s.p1);
+        let (x2, y2) = to_pt(s.p2);
         stream.push_str(&format!(
             "{r:.3} {g:.3} {b:.3} RG {x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"
         ));
     }
 
-    // Also include text items using built-in Helvetica font
+    // 3. Text items using built-in Helvetica font with WinAnsiEncoding
     if !doc.texts.is_empty() {
-        stream.push_str("[] 0 d\n");
         for t in &doc.texts {
             let (r, g, b) = darken_rgb_for_pdf(t.color);
-            let tx = (t.pos.x * scale + off_x_mm) * pt_per_mm;
-            let ty = (t.pos.y * scale + off_y_mm) * pt_per_mm;
+            let (tx, ty) = to_pt(t.pos);
             let font_pt = ((t.size_mm as f64) * scale * pt_per_mm).clamp(5.0, 200.0);
-            let escaped: String = t
-                .content
-                .chars()
-                .map(|c| match c {
-                    '\\' => "\\\\".to_string(),
-                    '(' => "\\(".to_string(),
-                    ')' => "\\)".to_string(),
-                    c if c.is_ascii() => c.to_string(),
-                    _ => "?".to_string(),
-                })
-                .collect();
+            let escaped = pdf_escape_winansi(&t.content);
             stream.push_str(&format!(
                 "BT {r:.3} {g:.3} {b:.3} rg /F1 {font_pt:.2} Tf {tx:.3} {ty:.3} Td ({escaped}) Tj ET\n"
             ));
@@ -1341,10 +1611,10 @@ pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, St
     pdf.extend_from_slice(stream_bytes);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
-    // 5: Standard Helvetica Font
+    // 5: Standard Helvetica Font with WinAnsiEncoding (supports °, Ø, accents, etc.)
     offsets.push(pdf.len());
     pdf.extend_from_slice(
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
     );
 
     // XRef table
@@ -1400,18 +1670,75 @@ mod tests {
         doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(300.0, 0.0), StrokeKind::Cut, None, None);
         doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 150.0), StrokeKind::Fold, None, None);
 
-        let pdf_scale = export_pdf_bytes(&doc, PdfPageMode::Scale1to1).expect("PDF 1:1 should succeed");
+        let pdf_scale = export_pdf_bytes(&doc, PdfPageMode::Scale1to1, None, crate::renderer_2d::DimsMode::Hidden)
+            .expect("PDF 1:1 should succeed");
         let s1 = String::from_utf8_lossy(&pdf_scale);
         assert!(s1.starts_with("%PDF-1.4"));
         assert!(s1.contains("%%EOF"));
+        // Fold lines must be continuous solid lines (never dashed!)
+        assert!(!s1.contains("[5 3]"), "PDF must not contain dashed fold lines");
         // 300 + 20 = 320 mm = 907.087 pt
         assert!(s1.contains("907.087"));
 
-        let pdf_a4 = export_pdf_bytes(&doc, PdfPageMode::FitA4).expect("PDF A4 should succeed");
+        let pdf_a4 = export_pdf_bytes(&doc, PdfPageMode::FitA4, None, crate::renderer_2d::DimsMode::Hidden)
+            .expect("PDF A4 should succeed");
         let s2 = String::from_utf8_lossy(&pdf_a4);
         assert!(s2.starts_with("%PDF-1.4"));
         // Portrait A4 folio: 210 x 297 mm = 595.276 x 841.890 pt
         assert!(s2.contains("595.276 841.890"));
+
+        // Verify visible dimensions are printed in PDF
+        let planar = crate::planar::build_planar_graph(&doc, None);
+        let pdf_with_dims = export_pdf_bytes(
+            &doc,
+            PdfPageMode::FitA4,
+            Some(&planar),
+            crate::renderer_2d::DimsMode::Todas,
+        )
+        .expect("PDF with dims should succeed");
+        let s3 = String::from_utf8_lossy(&pdf_with_dims);
+        assert!(s3.contains("(300.0 mm)"), "PDF should include overall width dimension when visible");
+        assert!(s3.contains("(150.0 mm)"), "PDF should include overall height dimension when visible");
+    }
+
+    #[test]
+    fn test_dieboard_ignored_in_overall_dims_and_principales_hides_global() {
+        let mut doc = Document::new();
+        // Two adjacent closed panels: BASE (150 x 120) and side (100 x 120) -> total cut+fold = 250 x 120
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(150.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(150.0, 0.0), Vec2::new(250.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(250.0, 0.0), Vec2::new(250.0, 120.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(250.0, 120.0), Vec2::new(150.0, 120.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(150.0, 120.0), Vec2::new(0.0, 120.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 120.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(150.0, 0.0), Vec2::new(150.0, 120.0), StrokeKind::Fold, None, None);
+
+        // Add wooden dieboard around it (adds 40/40/60/15 mm margins)
+        crate::geometry::add_dieboard_template(&mut doc, &crate::geometry::DieboardParams::default(), None)
+            .expect("Dieboard should be added");
+
+        let planar = crate::planar::build_planar_graph(&doc, None);
+        let (bmin, bmax) = planar.bbox.expect("Planar bbox should exist");
+        assert!((bmax.x - bmin.x - 250.0).abs() < 0.2, "Global width must ignore wooden dieboard");
+        assert!((bmax.y - bmin.y - 120.0).abs() < 0.2, "Global height must ignore wooden dieboard");
+
+        // Principales must NOT contain any overall/global dimensions
+        let princ = crate::renderer_2d::collect_visible_auto_dims(
+            &planar,
+            crate::renderer_2d::DimsMode::Principales,
+            12.0,
+        );
+        assert!(princ.iter().all(|d| !d.is_overall), "Principales must not show global dimensions");
+        assert_eq!(princ.len(), 3, "Principales should show width, height, and adjacent panel width");
+
+        // Todas MUST contain overall/global dimensions matching cut+fold only (250.0 mm & 120.0 mm)
+        let todas = crate::renderer_2d::collect_visible_auto_dims(
+            &planar,
+            crate::renderer_2d::DimsMode::Todas,
+            12.0,
+        );
+        assert!(todas.iter().any(|d| d.is_overall && d.label == "250.0 mm"));
+        assert!(todas.iter().any(|d| d.is_overall && d.label == "120.0 mm"));
     }
 
     #[test]
