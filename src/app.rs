@@ -64,6 +64,7 @@ pub enum Tool {
     Transform,
     Area,
     Text,
+    Stamp,
 }
 
 impl Tool {
@@ -101,6 +102,7 @@ impl Tool {
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
             Tool::Text => "Texto",
+            Tool::Stamp => "Estampas",
         }
     }
 
@@ -137,6 +139,7 @@ impl Tool {
                 | Tool::Scale
                 | Tool::Zoom
                 | Tool::Text
+                | Tool::Stamp
         )
     }
 
@@ -197,6 +200,7 @@ impl Tool {
             Tool::Transform => Color32::from_rgb(0x06, 0xb6, 0xd4),
             Tool::Area => Color32::from_rgb(0x10, 0xb9, 0x81),
             Tool::Text => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            Tool::Stamp => Color32::from_rgb(0x14, 0xb8, 0xa6),
         }
     }
 
@@ -234,6 +238,7 @@ impl Tool {
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
             Tool::Text => "Texto (A)",
+            Tool::Stamp => "Estampas (colocar o añadir diseños multi-vector)",
         }
     }
 }
@@ -643,6 +648,11 @@ pub struct CadApp {
     pub live_corner_mode: LiveCornerMode,
     pub live_corner_angle_deg: f64,
     pub live_corner_input: String,
+    pub dieboard_group_id: Option<u64>,
+    pub saved_stamps: Vec<(String, PathBuf)>,
+    pub stamp_name_input: String,
+    pub active_stamp: Option<(String, PathBuf, Document)>,
+    pub stamp_angle_deg: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +810,11 @@ impl Default for CadApp {
             live_corner_mode: LiveCornerMode::Fillet,
             live_corner_angle_deg: 45.0,
             live_corner_input: String::new(),
+            dieboard_group_id: None,
+            saved_stamps: templates::list_stamps(),
+            stamp_name_input: String::new(),
+            active_stamp: None,
+            stamp_angle_deg: 0.0,
         }
     }
 }
@@ -5052,6 +5067,9 @@ impl CadApp {
                 });
                 self.status = "Texto: escribe y pulsa Enter para colocar el texto (Esc para cancelar).".into();
             }
+            Tool::Stamp => {
+                self.place_active_stamp_at(world_snap);
+            }
             Tool::Parallel => {
                 match self.draft.clone() {
                     Some(Draft::ParallelContour {
@@ -5959,6 +5977,73 @@ impl CadApp {
                     FontId::proportional(font_px),
                     Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150),
                 );
+                return;
+            }
+            Tool::Stamp => {
+                let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
+                let teal = Color32::from_rgb(0x2d, 0xd4, 0xbf);
+                if let Some((ref stamp_name, _, ref stamp_doc)) = self.active_stamp {
+                    let rad = self.stamp_angle_deg.to_radians();
+                    let xform = |pt: Vec2| -> Vec2 {
+                        let r = if rad.abs() > 1e-9 {
+                            pt.rotate_around(Vec2::ZERO, rad)
+                        } else {
+                            pt
+                        };
+                        r.add(world_cur)
+                    };
+                    for seg in &stamp_doc.segments {
+                        let a = self.cam.world_to_screen(canvas_rect, xform(seg.p1));
+                        let b = self.cam.world_to_screen(canvas_rect, xform(seg.p2));
+                        let rgb = seg.effective_rgb();
+                        let col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 215);
+                        if seg.kind == StrokeKind::Fold {
+                            draw_dashed_line(&p, a, b, Stroke::new(1.7_f32, col), 6.0, 4.0);
+                        } else {
+                            p.line_segment([a, b], Stroke::new(1.8_f32, col));
+                        }
+                    }
+                    for d in &stamp_doc.dimensions {
+                        let a = self.cam.world_to_screen(canvas_rect, xform(d.p1));
+                        let b = self.cam.world_to_screen(canvas_rect, xform(d.p2));
+                        draw_dashed_line(
+                            &p,
+                            a,
+                            b,
+                            Stroke::new(1.3_f32, Color32::from_rgb(0x22, 0xc5, 0x5e)),
+                            5.0,
+                            4.0,
+                        );
+                    }
+                    for t in &stamp_doc.texts {
+                        let ts = self.cam.world_to_screen(canvas_rect, xform(t.pos));
+                        let tc = Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], 215);
+                        p.text(ts, Align2::LEFT_BOTTOM, &t.content, FontId::proportional(12.0), tc);
+                    }
+                    // Crosshair at insertion center
+                    let ch = 10.0_f32;
+                    p.circle_stroke(s0, 6.0, Stroke::new(1.5_f32, teal));
+                    p.line_segment([Pos2::new(s0.x - ch, s0.y), Pos2::new(s0.x + ch, s0.y)], Stroke::new(1.2_f32, teal));
+                    p.line_segment([Pos2::new(s0.x, s0.y - ch), Pos2::new(s0.x, s0.y + ch)], Stroke::new(1.2_f32, teal));
+                    p.text(
+                        s0 + EguiVec2::new(12.0, -12.0),
+                        Align2::LEFT_BOTTOM,
+                        format!(
+                            "Estampa '{}' ({:.0}°) · Clic: colocar",
+                            stamp_name, self.stamp_angle_deg
+                        ),
+                        FontId::proportional(12.0),
+                        teal,
+                    );
+                } else {
+                    p.text(
+                        s0 + EguiVec2::new(12.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        "Sin estampa activa · Pulsa 'Añadir' abajo o elige una estampa",
+                        FontId::proportional(12.0),
+                        teal,
+                    );
+                }
                 return;
             }
             Tool::Perpendicular if self.draft.is_none() => {
@@ -7990,6 +8075,7 @@ impl CadApp {
     fn load_template_doc(&mut self, new_doc: Document, label: &str) {
         let n = new_doc.segments.len();
         self.doc = new_doc;
+        self.dieboard_group_id = None;
         self.selected.clear();
         self.draft = None;
         self.preferred_base_pt = None;
@@ -8106,6 +8192,190 @@ impl CadApp {
             }
             Err(e) => self.status = e,
         }
+    }
+
+    fn apply_dieboard_template(&mut self) {
+        let has_dieline = self
+            .doc
+            .segments
+            .iter()
+            .any(|s| self.dieboard_group_id.map_or(true, |gid| s.group_id != Some(gid)));
+        if !has_dieline {
+            self.status = "Primero carga o dibuja un estuche o caja en el lienzo antes de aplicar el troquel.".into();
+            return;
+        }
+        self.doc.push_undo();
+        match geometry::add_dieboard_template(
+            &mut self.doc,
+            &geometry::DieboardParams::default(),
+            self.dieboard_group_id,
+        ) {
+            Ok(res) => {
+                self.dieboard_group_id = Some(res.group_id);
+                self.selected.clear();
+                self.draft = None;
+                self.spatial.ensure_fresh(&self.doc);
+                self.pending_fit = true;
+                self.status = format!(
+                    "Troquel aplicado: madera {:.0} × {:.0} mm · esquinas R10 mm · márgenes 40/40/60/20 mm · asa {:.0} × {:.0} mm (R15) · pinza {:.0} mm.",
+                    res.board_width_mm,
+                    res.board_height_mm,
+                    res.handle_width_mm,
+                    res.handle_height_mm,
+                    res.gripper_size_mm,
+                );
+            }
+            Err(msg) => {
+                self.status = msg;
+            }
+        }
+    }
+
+    fn activate_stamp_tool(&mut self) {
+        self.set_tool(Tool::Stamp);
+        self.saved_stamps = templates::list_stamps();
+        if let Some((ref name, ref path, _)) = self.active_stamp.clone() {
+            if path.exists() {
+                self.status = format!(
+                    "Estampa '{}' lista en el puntero: haz clic en el lienzo para colocarla.",
+                    name
+                );
+                return;
+            } else {
+                self.active_stamp = None;
+            }
+        }
+        if let Some((name, path)) = self.saved_stamps.first().cloned() {
+            self.select_stamp_by_path(&name, &path);
+        } else {
+            self.status = "Estampas: no hay estampas guardadas aún. Dibuja un diseño y pulsa 'Añadir' abajo en Opciones de herramienta.".into();
+        }
+    }
+
+    fn select_stamp_by_path(&mut self, name: &str, path: &PathBuf) {
+        match templates::load_stamp_doc(path) {
+            Ok(doc) => {
+                let count = doc.segments.len() + doc.bezier_paths.len() + doc.texts.len() + doc.dimensions.len();
+                self.active_stamp = Some((name.to_string(), path.clone(), doc));
+                self.status = format!(
+                    "Estampa '{}' cargada en el puntero ({count} elementos) · Haz clic en el lienzo para colocarla.",
+                    name
+                );
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    fn add_current_canvas_as_stamp(&mut self) {
+        self.saved_stamps = templates::list_stamps();
+        let name = if self.stamp_name_input.trim().is_empty() {
+            let mut idx = self.saved_stamps.len() + 1;
+            loop {
+                let cand = format!("Estampa_{idx}");
+                if !self.saved_stamps.iter().any(|(n, _)| n.eq_ignore_ascii_case(&cand)) {
+                    break cand;
+                }
+                idx += 1;
+            }
+        } else {
+            self.stamp_name_input.trim().to_string()
+        };
+
+        match templates::save_stamp_doc(&name, &self.doc) {
+            Ok((clean_name, path)) => {
+                self.saved_stamps = templates::list_stamps();
+                self.stamp_name_input.clear();
+                self.select_stamp_by_path(&clean_name, &path);
+                self.status = format!(
+                    "Estampa '{}' añadida a la base de datos y cargada en el puntero.",
+                    clean_name
+                );
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    fn place_active_stamp_at(&mut self, target_pt: Vec2) {
+        let Some((stamp_name, _, stamp_doc)) = self.active_stamp.clone() else {
+            self.status = "No hay ninguna estampa cargada. Elige una abajo o pulsa 'Añadir'.".into();
+            return;
+        };
+        let rad = self.stamp_angle_deg.to_radians();
+        let xform = |pt: Vec2| -> Vec2 {
+            let r = if rad.abs() > 1e-9 {
+                pt.rotate_around(Vec2::ZERO, rad)
+            } else {
+                pt
+            };
+            r.add(target_pt)
+        };
+
+        self.doc.push_undo();
+        let stamp_group = Some(self.doc.alloc_id());
+        let mut new_selected = HashSet::new();
+
+        for mut s in stamp_doc.segments {
+            s.id = self.doc.alloc_id();
+            s.p1 = xform(s.p1);
+            s.p2 = xform(s.p2);
+            s.group_id = stamp_group;
+            new_selected.insert(s.id);
+            self.doc.segments.push(s);
+        }
+        for mut bp in stamp_doc.bezier_paths {
+            bp.id = self.doc.alloc_id();
+            for n in &mut bp.nodes {
+                n.anchor = xform(n.anchor);
+                if let Some(hi) = &mut n.handle_in {
+                    *hi = xform(*hi);
+                }
+                if let Some(ho) = &mut n.handle_out {
+                    *ho = xform(*ho);
+                }
+            }
+            new_selected.insert(bp.id);
+            self.doc.bezier_paths.push(bp);
+        }
+        for mut d in stamp_doc.dimensions {
+            d.id = self.doc.alloc_id();
+            d.p1 = xform(d.p1);
+            d.p2 = xform(d.p2);
+            if rad.abs() > 1e-9 {
+                d.offset = d.offset.rotate_around(Vec2::ZERO, rad);
+            }
+            if let Some(tp) = &mut d.text_pos {
+                *tp = xform(*tp);
+            }
+            if let DimensionKind::Angle {
+                vertex,
+                start_angle,
+                ..
+            } = &mut d.kind
+            {
+                *vertex = xform(*vertex);
+                *start_angle += rad;
+            }
+            new_selected.insert(d.id);
+            self.doc.dimensions.push(d);
+        }
+        for mut t in stamp_doc.texts {
+            t.id = self.doc.alloc_id();
+            t.pos = xform(t.pos);
+            new_selected.insert(t.id);
+            self.doc.texts.push(t);
+        }
+
+        self.doc.mark_changed();
+        self.selected = new_selected;
+        self.spatial.ensure_fresh(&self.doc);
+        self.status = format!(
+            "Estampa '{}' colocada en ({:.1}, {:.1}) mm · Clic para colocar otra o Esc para salir.",
+            stamp_name, target_pt.x, target_pt.y
+        );
     }
 
     fn open_quick_b1(&mut self) {
@@ -8897,6 +9167,7 @@ impl eframe::App for CadApp {
                     let reset_col = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x4a, 0xde, 0x80) };
                     if ui.button(RichText::new("Reset").color(reset_col)).clicked() {
                         self.doc = Document::new();
+                        self.dieboard_group_id = None;
                         self.selected.clear();
                         self.draft = None;
                         self.last_paste = None;
@@ -9537,6 +9808,122 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Troquel button (wooden die-board frame around current carton/box)
+                    {
+                        let has_board = self.dieboard_group_id.map_or(false, |gid| {
+                            self.doc.segments.iter().any(|s| s.group_id == Some(gid))
+                        });
+                        let accent = Color32::from_rgb(0xd9, 0x77, 0x06);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(68.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_text(
+                            "Aplicar plantilla de troquel (madera): esquinas R10 mm · 40 mm lados · 60 mm arriba con asa 90×30 R15 · 20 mm abajo con taco de pinza de 15 mm",
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if has_board {
+                            if light {
+                                Color32::from_rgb(0xb4, 0x53, 0x09)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if has_board || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(44.0, 30.0),
+                        );
+                        icons::draw_troquel_icon(p, icon_rect, light, has_board);
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "Troquel",
+                            FontId::proportional(12.5),
+                            if has_board && light { Color32::WHITE } else { text_primary },
+                        );
+                        if resp.clicked() {
+                            self.apply_dieboard_template();
+                        }
+                    }
+
+                    // Estampas button (multi-vector reusable stamps attached to cursor)
+                    {
+                        let is_active = self.tool == Tool::Stamp;
+                        let accent = Color32::from_rgb(0x14, 0xb8, 0xa6);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(72.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_text(
+                            "Estampas: carga un diseño multi-vector pegado al puntero para colocarlo en el lienzo, o añade el diseño actual con 'Añadir' abajo",
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x0f, 0x76, 0x6e)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_active || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(38.0, 30.0),
+                        );
+                        icons::draw_estampas_icon(p, icon_rect, light, is_active);
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "Estampas",
+                            FontId::proportional(12.5),
+                            if is_active && light { Color32::WHITE } else { text_primary },
+                        );
+                        if resp.clicked() {
+                            self.activate_stamp_tool();
+                        }
+                    }
+
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -9636,6 +10023,7 @@ impl eframe::App for CadApp {
                         Tool::Select => "Clic: trazo · Ctrl+A: todo · Ctrl+C/X: copiar/cortar con punto ref. · Ctrl+V: pegar · Tab: Azul/Rojo · D: borrar · Z: zoom · Q: encuadrar.",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
+                        Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -10672,6 +11060,72 @@ impl eframe::App for CadApp {
                                     self.text_size_mm,
                                     self.doc.texts.len()
                                 );
+                            }
+                        }
+                        Tool::Stamp => {
+                            let resp_txt = ui.add(
+                                egui::TextEdit::singleline(&mut self.stamp_name_input)
+                                    .desired_width(135.0)
+                                    .hint_text("Nombre estampa..."),
+                            );
+                            let enter_add = resp_txt.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if opt_action_btn(ui, "Añadir", Color32::from_rgb(0x16, 0xa3, 0x4a))
+                                || enter_add
+                            {
+                                self.add_current_canvas_as_stamp();
+                            }
+                            if opt_action_btn(
+                                ui,
+                                &format!("↻ {:.0}°", self.stamp_angle_deg),
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
+                                self.stamp_angle_deg = (self.stamp_angle_deg + 90.0) % 360.0;
+                            }
+                            ui.separator();
+                            if self.saved_stamps.is_empty() {
+                                ui.label(
+                                    RichText::new("Sin estampas aún · Dibuja un diseño y pulsa 'Añadir'")
+                                        .size(12.5)
+                                        .color(text_muted),
+                                );
+                            } else {
+                                let active_path = self.active_stamp.as_ref().map(|(_, p, _)| p.clone());
+                                let stamps_snapshot = self.saved_stamps.clone();
+                                let mut pick_stamp: Option<(String, PathBuf)> = None;
+                                let mut delete_path: Option<(String, PathBuf)> = None;
+                                for (sname, spath) in &stamps_snapshot {
+                                    let is_cur = active_path.as_ref() == Some(spath);
+                                    if opt_mode_btn(ui, sname, is_cur, Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                        pick_stamp = Some((sname.clone(), spath.clone()));
+                                    }
+                                    if is_cur
+                                        && ui
+                                            .small_button(
+                                                RichText::new("✕").color(Color32::from_rgb(0xf8, 0x71, 0x71)),
+                                            )
+                                            .on_hover_text(format!("Eliminar estampa '{sname}'"))
+                                            .clicked()
+                                    {
+                                        delete_path = Some((sname.clone(), spath.clone()));
+                                    }
+                                }
+                                if let Some((n, p)) = pick_stamp {
+                                    self.select_stamp_by_path(&n, &p);
+                                }
+                                if let Some((n, p)) = delete_path {
+                                    match templates::delete_stamp(&p) {
+                                        Ok(_) => {
+                                            self.saved_stamps = templates::list_stamps();
+                                            self.active_stamp = None;
+                                            if let Some((next_n, next_p)) = self.saved_stamps.first().cloned() {
+                                                self.select_stamp_by_path(&next_n, &next_p);
+                                            }
+                                            self.status = format!("Estampa '{n}' eliminada.");
+                                        }
+                                        Err(e) => self.status = e,
+                                    }
+                                }
                             }
                         }
                         Tool::Guide => {

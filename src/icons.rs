@@ -439,6 +439,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
             painter.line_segment([Pos2::new(c.x, y_top), Pos2::new(c.x, y_bot)], bold);
             painter.line_segment([Pos2::new(c.x - r * 0.34, y_bot), Pos2::new(c.x + r * 0.34, y_bot)], serif);
         }
+        Tool::Stamp => {
+            draw_estampas_icon(painter, rect, false, false);
+        }
     }
 }
 
@@ -842,4 +845,156 @@ pub fn draw_calc_folds_icon(painter: &Painter, rect: Rect) {
     let sp = Pos2::new(r.max.x - 1.5, r.min.y + 1.5);
     painter.line_segment([Pos2::new(sp.x - 2.6, sp.y), Pos2::new(sp.x + 2.6, sp.y)], spark);
     painter.line_segment([Pos2::new(sp.x, sp.y - 2.6), Pos2::new(sp.x, sp.y + 2.6)], spark);
+}
+
+/// Draws a miniature wooden flatbed die-board ("troquel con su madera"):
+/// warm birch-plywood rounded board, wood-grain lines, top-center carrying handle cutout,
+/// inlaid cyan/magenta steel-rule box dieline, and bottom-center gripper block ("pinza").
+pub fn draw_troquel_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
+    let wood_fill = if active && light {
+        Color32::from_rgb(0xe8, 0xb8, 0x7d)
+    } else if light {
+        Color32::from_rgb(0xd4, 0x9b, 0x5c)
+    } else {
+        Color32::from_rgb(0xb8, 0x7d, 0x42)
+    };
+    let wood_border = if active && light {
+        Color32::WHITE
+    } else if light {
+        Color32::from_rgb(0x78, 0x3f, 0x0e)
+    } else {
+        Color32::from_rgb(0xf5, 0x9e, 0x0b)
+    };
+    let grain_col = Color32::from_rgba_unmultiplied(0x5c, 0x2d, 0x09, 60);
+    let slot_fill = if light {
+        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+    } else {
+        Color32::from_rgb(0x0f, 0x17, 0x24)
+    };
+    let cut_col = if light {
+        Color32::from_rgb(0x03, 0x69, 0xa1)
+    } else {
+        Color32::from_rgb(0x38, 0xbd, 0xf8)
+    };
+    let fold_col = if light {
+        Color32::from_rgb(0xbe, 0x18, 0x5d)
+    } else {
+        Color32::from_rgb(0xf4, 0x72, 0xb6)
+    };
+    let gripper_col = Color32::from_rgb(0xea, 0x58, 0x0c);
+
+    // 1. Wooden board body with rounded corners (represents R10 mm corners)
+    let board = rect.shrink(1.0);
+    let corner_r = (board.width().min(board.height()) * 0.14).clamp(2.5, 4.5);
+    painter.rect_filled(board, corner_r, wood_fill);
+
+    // Subtle horizontal wood grain streaks
+    for frac in [0.28_f32, 0.56, 0.80] {
+        let y = board.min.y + board.height() * frac;
+        painter.line_segment(
+            [Pos2::new(board.min.x + 2.5, y), Pos2::new(board.max.x - 2.5, y)],
+            Stroke::new(0.8_f32, grain_col),
+        );
+    }
+
+    painter.rect_stroke(
+        board,
+        corner_r,
+        Stroke::new(1.3_f32, wood_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 2. Top-center carrying handle cutout ("asa")
+    let handle_w = (board.width() * 0.34).max(10.0);
+    let handle_h = (board.height() * 0.16).clamp(3.2, 5.0);
+    let handle_cy = board.min.y + board.height() * 0.16;
+    let handle_rect = Rect::from_center_size(
+        Pos2::new(board.center().x, handle_cy),
+        EguiVec2::new(handle_w, handle_h),
+    );
+    painter.rect_filled(handle_rect, handle_h * 0.5, slot_fill);
+    painter.rect_stroke(
+        handle_rect,
+        handle_h * 0.5,
+        Stroke::new(0.95_f32, wood_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 3. Inlaid mini dieline (steel rules inside the wood)
+    let die_rect = Rect::from_min_max(
+        Pos2::new(board.min.x + board.width() * 0.17, board.min.y + board.height() * 0.32),
+        Pos2::new(board.max.x - board.width() * 0.17, board.max.y - board.height() * 0.22),
+    );
+    let cut_s = Stroke::new(1.15_f32, cut_col);
+    let fold_s = Stroke::new(1.0_f32, fold_col);
+    painter.rect_stroke(die_rect, 0.0, cut_s, egui::StrokeKind::Middle);
+    // Inner crease lines (3-panel mini carton)
+    let x1 = die_rect.min.x + die_rect.width() * 0.33;
+    let x2 = die_rect.min.x + die_rect.width() * 0.67;
+    painter.line_segment([Pos2::new(x1, die_rect.min.y), Pos2::new(x1, die_rect.max.y)], fold_s);
+    painter.line_segment([Pos2::new(x2, die_rect.min.y), Pos2::new(x2, die_rect.max.y)], fold_s);
+    let ym = die_rect.center().y;
+    painter.line_segment([Pos2::new(die_rect.min.x, ym), Pos2::new(die_rect.max.x, ym)], fold_s);
+
+    // 4. Bottom-center 15 mm gripper block ("taco / pinza de la troqueladora")
+    let grip_s = (board.height() * 0.17).clamp(3.2, 5.2);
+    let grip_rect = Rect::from_min_max(
+        Pos2::new(board.center().x - grip_s * 0.55, board.max.y - grip_s),
+        Pos2::new(board.center().x + grip_s * 0.55, board.max.y - 0.5),
+    );
+    painter.rect_filled(grip_rect, 0.5, gripper_col);
+    painter.rect_stroke(
+        grip_rect,
+        0.5,
+        Stroke::new(0.8_f32, wood_border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws a crisp rubber-stamp / multi-vector "Estampas" icon.
+pub fn draw_estampas_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
+    let c = rect.center();
+    let w = rect.width() * 0.44;
+    let h = rect.height() * 0.44;
+    let main_col = if active && light {
+        Color32::WHITE
+    } else if light {
+        Color32::from_rgb(0x0f, 0x76, 0x6e)
+    } else {
+        Color32::from_rgb(0x2d, 0xd4, 0xbf)
+    };
+    let fill = Color32::from_rgba_unmultiplied(main_col.r(), main_col.g(), main_col.b(), 52);
+    let s = Stroke::new(1.4_f32, main_col);
+    let thin = Stroke::new(1.1_f32, main_col);
+
+    // 1. Stamp handle knob (top rounded circle + neck)
+    let knob_c = Pos2::new(c.x, c.y - h * 0.56);
+    let knob_r = (h * 0.34).clamp(3.0, 5.5);
+    painter.circle_filled(knob_c, knob_r, fill);
+    painter.circle_stroke(knob_c, knob_r, s);
+
+    // Tapered neck connecting knob to base
+    let neck = vec![
+        Pos2::new(c.x - knob_r * 0.55, knob_c.y + knob_r * 0.72),
+        Pos2::new(c.x + knob_r * 0.55, knob_c.y + knob_r * 0.72),
+        Pos2::new(c.x + w * 0.36, c.y + h * 0.14),
+        Pos2::new(c.x - w * 0.36, c.y + h * 0.14),
+    ];
+    painter.add(egui::Shape::convex_polygon(neck.clone(), fill, Stroke::NONE));
+    painter.add(egui::Shape::closed_line(neck, thin));
+
+    // 2. Wide stamp base block
+    let base = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.88, c.y + h * 0.14),
+        Pos2::new(c.x + w * 0.88, c.y + h * 0.62),
+    );
+    painter.rect_filled(base, 2.2, fill);
+    painter.rect_stroke(base, 2.2, s, egui::StrokeKind::Inside);
+
+    // 3. Stamped impression baseline below
+    let y_ink = c.y + h * 0.88;
+    painter.line_segment(
+        [Pos2::new(c.x - w * 0.92, y_ink), Pos2::new(c.x + w * 0.92, y_ink)],
+        Stroke::new(1.7_f32, main_col),
+    );
 }

@@ -544,6 +544,161 @@ pub fn load_piece_segments(path: &Path) -> Result<Vec<Segment>, String> {
 }
 
 // ============================================================================
+// ESTAMPAS LIBRARY (Reusable multi-vector / multi-element stamps in ./estampas/)
+// ============================================================================
+
+pub fn estampas_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("estampas");
+        }
+    }
+    PathBuf::from("estampas")
+}
+
+/// Normalizes a full `Document` (segments, bezier paths, texts, dimensions) around (0, 0)
+/// and saves it to the Estampas database (`./estampas/<name>.estampa.json`).
+pub fn save_stamp_doc(name: &str, source: &Document) -> Result<(String, PathBuf), String> {
+    if source.segments.is_empty()
+        && source.bezier_paths.is_empty()
+        && source.texts.is_empty()
+        && source.dimensions.is_empty()
+    {
+        return Err("El lienzo está vacío. Dibuja primero un diseño para añadirlo como estampa.".into());
+    }
+
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean.is_empty() {
+        return Err("Escribe un nombre válido para la estampa.".into());
+    }
+
+    let dir = estampas_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Error creando carpeta estampas: {e}"))?;
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    let mut include_pt = |pt: Vec2| {
+        if pt.x.is_finite() && pt.y.is_finite() {
+            min_x = min_x.min(pt.x);
+            max_x = max_x.max(pt.x);
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+        }
+    };
+
+    for s in &source.segments {
+        include_pt(s.p1);
+        include_pt(s.p2);
+    }
+    for bp in &source.bezier_paths {
+        for n in &bp.nodes {
+            include_pt(n.anchor);
+        }
+    }
+    for t in &source.texts {
+        include_pt(t.pos);
+    }
+    for d in &source.dimensions {
+        include_pt(d.p1);
+        include_pt(d.p2);
+    }
+
+    let center = if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+        Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+    } else {
+        Vec2::ZERO
+    };
+
+    let mut out = Document::new();
+    for s in &source.segments {
+        out.add_segment(s.p1 - center, s.p2 - center, s.kind, s.stroke_color, s.group_id);
+    }
+    for bp in &source.bezier_paths {
+        let mut cloned = bp.clone();
+        cloned.id = out.alloc_id();
+        for n in &mut cloned.nodes {
+            n.anchor = n.anchor - center;
+            if let Some(hi) = &mut n.handle_in {
+                *hi = *hi - center;
+            }
+            if let Some(ho) = &mut n.handle_out {
+                *ho = *ho - center;
+            }
+        }
+        out.bezier_paths.push(cloned);
+    }
+    for t in &source.texts {
+        out.add_text(t.pos - center, t.content.clone(), t.size_mm, t.color);
+    }
+    for d in &source.dimensions {
+        let mut cloned = d.clone();
+        cloned.id = out.alloc_id();
+        cloned.p1 = cloned.p1 - center;
+        cloned.p2 = cloned.p2 - center;
+        if let Some(tp) = &mut cloned.text_pos {
+            *tp = *tp - center;
+        }
+        if let crate::model::DimensionKind::Angle { vertex, .. } = &mut cloned.kind {
+            *vertex = *vertex - center;
+        }
+        out.dimensions.push(cloned);
+    }
+
+    let path = dir.join(format!("{clean}.estampa.json"));
+    let json = serde_json::to_string_pretty(&out).map_err(|e| format!("Error JSON: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Error guardando estampa: {e}"))?;
+    Ok((clean, path))
+}
+
+pub fn list_stamps() -> Vec<(String, PathBuf)> {
+    let dir = estampas_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            let label = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("estampa")
+                .trim_end_matches(".estampa.json")
+                .trim_end_matches(".tv2.json")
+                .trim_end_matches(".json")
+                .to_string();
+            out.push((label, p));
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
+}
+
+pub fn load_stamp_doc(path: &Path) -> Result<Document, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("Error leyendo estampa: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("Estampa inválida: {e}"))
+}
+
+pub fn delete_stamp(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|e| format!("Error borrando estampa: {e}"))
+}
+
+// ============================================================================
 // DATABASE OF DIELINES (5 CATEGORIES: ESTUCHES, BANDEJAS, CAJAS, PACK MASTER, OTROS)
 // ============================================================================
 

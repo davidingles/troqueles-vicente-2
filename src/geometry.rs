@@ -3192,6 +3192,251 @@ pub fn polyline_to_smooth_bezier_nodes(raw_pts: &[Vec2], closed: bool, smooth_ep
     nodes
 }
 
+/// Parameters for generating a wooden flatbed die-board frame ("plantilla de troquel")
+/// around an existing box/carton dieline on the canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct DieboardParams {
+    pub margin_left_mm: f64,
+    pub margin_right_mm: f64,
+    pub margin_bottom_mm: f64,
+    pub margin_top_mm: f64,
+    pub corner_radius_mm: f64,
+    pub handle_width_mm: f64,
+    pub handle_height_mm: f64,
+    pub gripper_size_mm: f64,
+}
+
+impl Default for DieboardParams {
+    fn default() -> Self {
+        Self {
+            margin_left_mm: 40.0,
+            margin_right_mm: 40.0,
+            margin_bottom_mm: 20.0,
+            margin_top_mm: 60.0,
+            corner_radius_mm: 10.0,
+            handle_width_mm: 90.0,
+            handle_height_mm: 30.0,
+            gripper_size_mm: 15.0,
+        }
+    }
+}
+
+/// Summary returned after applying a wooden die-board template.
+#[derive(Debug, Clone)]
+pub struct DieboardResult {
+    pub group_id: u64,
+    pub board_min: Vec2,
+    pub board_max: Vec2,
+    pub board_width_mm: f64,
+    pub board_height_mm: f64,
+    pub handle_width_mm: f64,
+    pub handle_height_mm: f64,
+    pub gripper_size_mm: f64,
+    pub segment_ids: Vec<u64>,
+}
+
+/// Warm wood-amber color for the die-board outer frame and carrying handle.
+pub const DIEBOARD_WOOD_RGB: [u8; 3] = [0xd9, 0x77, 0x06];
+/// Distinct warm orange-red accent for the bottom-center gripper block ("pinza de la troqueladora").
+pub const DIEBOARD_GRIPPER_RGB: [u8; 3] = [0xea, 0x58, 0x0c];
+
+/// Helper: pushes a closed rounded-rectangle polyline (`arc_steps` per 90° corner) into `doc`.
+fn push_rounded_rect_segments(
+    doc: &mut Document,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    radius: f64,
+    arc_steps: usize,
+    kind: StrokeKind,
+    stroke_color: Option<[u8; 3]>,
+    group_id: Option<u64>,
+    out_ids: &mut Vec<u64>,
+) {
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    let steps = arc_steps.max(4);
+    let mut poly: Vec<Vec2> = Vec::with_capacity(4 * (steps + 1));
+
+    if r < 0.05 {
+        poly.push(Vec2::new(min_x, min_y));
+        poly.push(Vec2::new(max_x, min_y));
+        poly.push(Vec2::new(max_x, max_y));
+        poly.push(Vec2::new(min_x, max_y));
+    } else {
+        let corners = [
+            (Vec2::new(max_x - r, max_y - r), 0.0, std::f64::consts::FRAC_PI_2),
+            (
+                Vec2::new(min_x + r, max_y - r),
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            ),
+            (
+                Vec2::new(min_x + r, min_y + r),
+                std::f64::consts::PI,
+                std::f64::consts::PI * 1.5,
+            ),
+            (
+                Vec2::new(max_x - r, min_y + r),
+                std::f64::consts::PI * 1.5,
+                std::f64::consts::TAU,
+            ),
+        ];
+        for (c, a0, a1) in corners {
+            for s in 0..=steps {
+                let a = a0 + (a1 - a0) * (s as f64 / steps as f64);
+                let pt = Vec2::new(c.x + r * a.cos(), c.y + r * a.sin());
+                if poly.last().map_or(true, |last| last.dist(pt) > 0.02) {
+                    poly.push(pt);
+                }
+            }
+        }
+        if poly.len() > 2 && poly.first().unwrap().dist(*poly.last().unwrap()) <= 0.02 {
+            poly.pop();
+        }
+    }
+
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        if let Some(id) = doc.add_segment(a, b, kind, stroke_color, group_id) {
+            out_ids.push(id);
+        }
+    }
+}
+
+/// Applies a wooden flatbed die-board template around the current dieline in `doc`:
+/// - Outer wooden frame with `margin_left_mm` (40 mm), `margin_right_mm` (40 mm),
+///   `margin_bottom_mm` (15 mm), `margin_top_mm` (60 mm), and `corner_radius_mm` (10 mm) corners.
+/// - Centered ergonomic carrying handle cutout ("asa") inside the 60 mm top margin.
+/// - Centered `gripper_size_mm` (15 mm) gripper block ("taco / pinza de la troqueladora") at bottom center.
+///
+/// If `replace_group_id` is `Some(old_gid)`, any previous die-board segments belonging to `old_gid`
+/// are removed first so re-applying cleanly updates the board around the current box/carton.
+pub fn add_dieboard_template(
+    doc: &mut Document,
+    params: &DieboardParams,
+    replace_group_id: Option<u64>,
+) -> Result<DieboardResult, String> {
+    if let Some(old_gid) = replace_group_id {
+        doc.segments.retain(|s| s.group_id != Some(old_gid));
+    }
+
+    if doc.segments.is_empty() {
+        return Err(
+            "Primero carga o dibuja un estuche o caja en el lienzo antes de aplicar el troquel."
+                .into(),
+        );
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in &doc.segments {
+        min_x = min_x.min(s.p1.x).min(s.p2.x);
+        max_x = max_x.max(s.p1.x).max(s.p2.x);
+        min_y = min_y.min(s.p1.y).min(s.p2.y);
+        max_y = max_y.max(s.p1.y).max(s.p2.y);
+    }
+
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return Err("No se pudo calcular el contorno del estuche o caja.".into());
+    }
+
+    let board_min_x = min_x - params.margin_left_mm.max(0.0);
+    let board_max_x = max_x + params.margin_right_mm.max(0.0);
+    let board_min_y = min_y - params.margin_bottom_mm.max(0.0);
+    let board_max_y = max_y + params.margin_top_mm.max(0.0);
+    let board_w = board_max_x - board_min_x;
+    let board_h = board_max_y - board_min_y;
+    let cx = 0.5 * (board_min_x + board_max_x);
+
+    let group_id = doc.alloc_id();
+    let mut ids = Vec::new();
+
+    // 1. Outer wooden die-board frame with R10 mm rounded corners
+    push_rounded_rect_segments(
+        doc,
+        board_min_x,
+        board_min_y,
+        board_max_x,
+        board_max_y,
+        params.corner_radius_mm,
+        12,
+        StrokeKind::Cut,
+        Some(DIEBOARD_WOOD_RGB),
+        Some(group_id),
+        &mut ids,
+    );
+
+    // 2. Top-center carrying handle cutout ("asa") centered inside the 60 mm top margin
+    //    Default: 90 mm (X) x 30 mm (Y) with R15 mm rounded ends.
+    let top_band = params.margin_top_mm.max(10.0);
+    let handle_h = params.handle_height_mm.clamp(12.0, (top_band - 12.0).max(12.0));
+    let max_handle_w = (board_w - 40.0).max(36.0);
+    let handle_w = params.handle_width_mm.min(max_handle_w).max(handle_h + 8.0);
+    let handle_cy = max_y + top_band * 0.5;
+    let hx0 = cx - handle_w * 0.5;
+    let hx1 = cx + handle_w * 0.5;
+    let hy0 = handle_cy - handle_h * 0.5;
+    let hy1 = handle_cy + handle_h * 0.5;
+
+    push_rounded_rect_segments(
+        doc,
+        hx0,
+        hy0,
+        hx1,
+        hy1,
+        handle_h * 0.5, // R15 mm when handle_h = 30 mm (full stadium/pill ends)
+        12,
+        StrokeKind::Cut,
+        Some(DIEBOARD_WOOD_RGB),
+        Some(group_id),
+        &mut ids,
+    );
+
+    // 3. Bottom-center 15 mm gripper block ("taco de pinza de la troqueladora")
+    let grip = params.gripper_size_mm.max(2.0);
+    let gx0 = cx - grip * 0.5;
+    let gx1 = cx + grip * 0.5;
+    let gy0 = board_min_y;
+    let gy1 = board_min_y + grip;
+    let grip_pts = [
+        Vec2::new(gx0, gy0),
+        Vec2::new(gx1, gy0),
+        Vec2::new(gx1, gy1),
+        Vec2::new(gx0, gy1),
+    ];
+    for i in 0..4 {
+        if let Some(id) = doc.add_segment(
+            grip_pts[i],
+            grip_pts[(i + 1) % 4],
+            StrokeKind::Cut,
+            Some(DIEBOARD_GRIPPER_RGB),
+            Some(group_id),
+        ) {
+            ids.push(id);
+        }
+    }
+
+    doc.mark_changed();
+
+    Ok(DieboardResult {
+        group_id,
+        board_min: Vec2::new(board_min_x, board_min_y),
+        board_max: Vec2::new(board_max_x, board_max_y),
+        board_width_mm: board_w,
+        board_height_mm: board_h,
+        handle_width_mm: handle_w,
+        handle_height_mm: handle_h,
+        gripper_size_mm: grip,
+        segment_ids: ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3662,5 +3907,77 @@ mod tests {
             GuideOrientation::Vertical(x) => assert!((x - 100.0).abs() < 1e-4, "Expected x=100, got {x}"),
             other => panic!("Expected Vertical guide at x=100, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn dieboard_template_creates_margins_r10_handle_and_15mm_gripper() {
+        let mut empty_doc = Document::new();
+        assert!(add_dieboard_template(&mut empty_doc, &DieboardParams::default(), None).is_err());
+
+        // Create a 300 x 200 mm box centered at origin: x in [-150, 150], y in [-100, 100]
+        let mut doc = Document::new();
+        add_rectangle(
+            &mut doc,
+            Vec2::new(-150.0, -100.0),
+            Vec2::new(150.0, 100.0),
+            StrokeKind::Cut,
+            None,
+        )
+        .unwrap();
+
+        let params = DieboardParams::default();
+        let res = add_dieboard_template(&mut doc, &params, None).unwrap();
+
+        // Check outer margins: 40 left, 40 right, 20 bottom, 60 top
+        assert!((res.board_min.x - (-190.0)).abs() < 1e-6);
+        assert!((res.board_max.x - 190.0).abs() < 1e-6);
+        assert!((res.board_min.y - (-120.0)).abs() < 1e-6);
+        assert!((res.board_max.y - 160.0).abs() < 1e-6);
+        assert!((res.board_width_mm - 380.0).abs() < 1e-6);
+        assert!((res.board_height_mm - 280.0).abs() < 1e-6);
+        assert!((res.handle_width_mm - 90.0).abs() < 1e-6);
+        assert!((res.handle_height_mm - 30.0).abs() < 1e-6);
+
+        // Verify corner radius 10 mm: no point should be at sharp corner (190, 160)
+        let sharp_tr = Vec2::new(190.0, 160.0);
+        let board_segs: Vec<&Segment> = doc
+            .segments
+            .iter()
+            .filter(|s| s.group_id == Some(res.group_id))
+            .collect();
+        assert!(!board_segs.is_empty());
+        for s in &board_segs {
+            assert!(s.p1.dist(sharp_tr) > 2.5, "Top-right corner must be rounded with R10");
+            assert!(s.p2.dist(sharp_tr) > 2.5, "Top-right corner must be rounded with R10");
+        }
+
+        // Verify gripper block: 15 x 15 mm centered at x = 0, y in [-120, -105]
+        let gripper_segs: Vec<&Segment> = board_segs
+            .iter()
+            .copied()
+            .filter(|s| s.stroke_color == Some(DIEBOARD_GRIPPER_RGB))
+            .collect();
+        assert_eq!(gripper_segs.len(), 4);
+        let mut gx_min = f64::INFINITY;
+        let mut gx_max = f64::NEG_INFINITY;
+        let mut gy_min = f64::INFINITY;
+        let mut gy_max = f64::NEG_INFINITY;
+        for s in &gripper_segs {
+            gx_min = gx_min.min(s.p1.x).min(s.p2.x);
+            gx_max = gx_max.max(s.p1.x).max(s.p2.x);
+            gy_min = gy_min.min(s.p1.y).min(s.p2.y);
+            gy_max = gy_max.max(s.p1.y).max(s.p2.y);
+        }
+        assert!((gx_min - (-7.5)).abs() < 1e-6);
+        assert!((gx_max - 7.5).abs() < 1e-6);
+        assert!((gy_min - (-120.0)).abs() < 1e-6);
+        assert!((gy_max - (-105.0)).abs() < 1e-6);
+
+        // Re-applying with replace_group_id should replace cleanly without expanding the board
+        let count_before = doc.segments.len();
+        let res2 = add_dieboard_template(&mut doc, &params, Some(res.group_id)).unwrap();
+        assert_eq!(doc.segments.len(), count_before);
+        assert!((res2.board_width_mm - 380.0).abs() < 1e-6);
+        assert!((res2.board_height_mm - 280.0).abs() < 1e-6);
     }
 }
