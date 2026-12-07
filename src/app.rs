@@ -166,7 +166,6 @@ impl Tool {
             Tool::Intersect => Some("I"),
             Tool::Extend => Some("F"),
             Tool::ErasePartial => Some("E"),
-            Tool::Zoom => Some("Z"),
             _ => None,
         }
     }
@@ -240,7 +239,7 @@ impl Tool {
             Tool::Scale => "Escalar",
             Tool::Erase => "Delete (borrar con un clic)",
             Tool::ErasePartial => "Borrado parcial (E)",
-            Tool::Zoom => "Zoom (Z)",
+            Tool::Zoom => "Zoom",
             Tool::Tangent => "Tangente",
             Tool::Transform => "Transformar",
             Tool::Area => "Calc. área",
@@ -694,6 +693,8 @@ pub struct CadApp {
     pub smart_guides_enabled: bool,
     pub last_smart_guides: SmartGuidesResult,
     pub recent_files: Vec<PathBuf>,
+    pub show_pdf_modal: bool,
+    pub pdf_page_mode: io_cad::PdfPageMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,6 +861,8 @@ impl Default for CadApp {
             smart_guides_enabled: true,
             last_smart_guides: SmartGuidesResult::default(),
             recent_files: templates::load_recent_files(),
+            show_pdf_modal: false,
+            pdf_page_mode: io_cad::PdfPageMode::Scale1to1,
         }
     }
 }
@@ -8056,6 +8059,142 @@ impl CadApp {
         );
     }
 
+    fn action_open_any(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Abrir diseño (SVG / DXF / JSON)")
+            .add_filter("Todos los diseños (SVG, DXF, JSON)", &["svg", "dxf", "json"])
+            .add_filter("SVG", &["svg"])
+            .add_filter("DXF", &["dxf"])
+            .add_filter("Proyecto JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_recent_file(path);
+    }
+
+    fn action_export_pdf_file(&mut self) {
+        let pdf_bytes = match io_cad::export_pdf_bytes(&self.doc, self.pdf_page_mode) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let default_name = match self.pdf_page_mode {
+            io_cad::PdfPageMode::Scale1to1 => "troquel_1a1.pdf",
+            io_cad::PdfPageMode::FitA4 => "troquel_folio_A4.pdf",
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Guardar PDF")
+            .set_file_name(default_name)
+            .add_filter("PDF vectorial", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, pdf_bytes) {
+            Ok(_) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(default_name)
+                    .to_string();
+                self.record_recent_saved(&path);
+                let mode_txt = match self.pdf_page_mode {
+                    io_cad::PdfPageMode::Scale1to1 => "escala 1:1 mm",
+                    io_cad::PdfPageMode::FitA4 => "tamaño folio A4",
+                };
+                self.status = format!("PDF ({mode_txt}) guardado: '{name}'.");
+            }
+            Err(e) => self.status = format!("Error guardando PDF: {e}"),
+        }
+    }
+
+    fn action_email_pdf(&mut self) {
+        let pdf_bytes = match io_cad::export_pdf_bytes(&self.doc, self.pdf_page_mode) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let fname = match self.pdf_page_mode {
+            io_cad::PdfPageMode::Scale1to1 => "troquel_1a1.pdf",
+            io_cad::PdfPageMode::FitA4 => "troquel_folio_A4.pdf",
+        };
+        let tmp_path = std::env::temp_dir().join(fname);
+        if let Err(e) = std::fs::write(&tmp_path, pdf_bytes) {
+            self.status = format!("Error preparando PDF temporal para correo: {e}");
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let path_escaped = tmp_path.to_string_lossy().replace('\'', "''");
+            // Try Outlook COM first (attaches PDF directly into a new compose window);
+            // fallback to Windows Simple MAPI (Thunderbird / default MAPI client);
+            // last fallback opens mailto: + shows the temp PDF.
+            let ps_script = format!(
+                "$p = '{path_escaped}'; \
+                 try {{ \
+                   $ol = New-Object -ComObject Outlook.Application; \
+                   $mail = $ol.CreateItem(0); \
+                   $mail.Subject = 'Troquel PDF'; \
+                   $mail.Attachments.Add($p) | Out-Null; \
+                   $mail.Display(); \
+                   exit 0; \
+                 }} catch {{ }} \
+                 try {{ \
+                   $code = @' \n\
+using System;\n\
+using System.Runtime.InteropServices;\n\
+public class MapiHelper {{\n\
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]\n\
+  public struct MapiFileDesc {{\n\
+    public int reserved; public int flags; public int position;\n\
+    public string path; public string name; public IntPtr type;\n\
+  }}\n\
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]\n\
+  public struct MapiMessage {{\n\
+    public int reserved; public string subject; public string noteText;\n\
+    public string messageType; public string dateReceived; public string conversationID;\n\
+    public int flags; public IntPtr originator; public int recipCount; public IntPtr recips;\n\
+    public int fileCount; public IntPtr files;\n\
+  }}\n\
+  [DllImport(\"MAPI32.DLL\", CharSet = CharSet.Ansi)]\n\
+  public static extern int MAPISendMail(IntPtr sess, IntPtr hwnd, ref MapiMessage msg, int flg, int rsv);\n\
+  public static int Send(string filePath, string fileName) {{\n\
+    var f = new MapiFileDesc {{ position = -1, path = filePath, name = fileName }};\n\
+    IntPtr fp = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MapiFileDesc)));\n\
+    Marshal.StructureToPtr(f, fp, false);\n\
+    var m = new MapiMessage {{ subject = \"Troquel PDF\", fileCount = 1, files = fp }};\n\
+    int rc = MAPISendMail(IntPtr.Zero, IntPtr.Zero, ref m, 0x00000008, 0);\n\
+    Marshal.FreeHGlobal(fp);\n\
+    return rc;\n\
+  }}\n\
+}}\n\
+'@; \
+                   Add-Type -TypeDefinition $code; \
+                   $rc = [MapiHelper]::Send($p, [System.IO.Path]::GetFileName($p)); \
+                   if ($rc -eq 0) {{ exit 0; }} \
+                 }} catch {{ }} \
+                 Start-Process 'mailto:?subject=Troquel%20PDF'; \
+                 Start-Process $p;"
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                .spawn();
+            self.status = "Cliente de correo abierto con el PDF adjunto (sin guardar en el explorador).".into();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(format!("mailto:?subject=Troquel%20PDF&attach={}", tmp_path.display()))
+                .spawn();
+            self.status = "Cliente de correo abierto con el PDF temporal.".into();
+        }
+    }
+
     fn action_export_svg(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Exportar SVG 1:1 en milímetros")
@@ -8962,6 +9101,73 @@ impl CadApp {
             self.show_b1_modal = open;
         }
 
+        // --- MODAL: EXPORTAR / ENVIAR PDF ---
+        if self.show_pdf_modal {
+            let mut open = self.show_pdf_modal;
+            let mut do_save_file = false;
+            let mut do_send_email = false;
+            egui::Window::new("Exportar a PDF")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .fixed_size(EguiVec2::new(360.0, 215.0))
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Formato de página (trazos oscurecidos para impresión):")
+                            .strong()
+                            .size(13.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.radio_value(
+                        &mut self.pdf_page_mode,
+                        io_cad::PdfPageMode::Scale1to1,
+                        "Escala real 1:1 (medidas exactas en mm)",
+                    );
+                    ui.radio_value(
+                        &mut self.pdf_page_mode,
+                        io_cad::PdfPageMode::FitA4,
+                        "Tamaño folio A4 (ajustado automáticamente)",
+                    );
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("¿Dónde quieres enviar el PDF?").strong().size(12.5));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("Guardar en archivo...").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                        .min_size(EguiVec2::new(155.0, 32.0));
+                        if ui.add(save_btn).clicked() {
+                            do_save_file = true;
+                        }
+                        let mail_btn = egui::Button::new(
+                            RichText::new("Enviar por correo").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x16, 0xa3, 0x4a))
+                        .min_size(EguiVec2::new(155.0, 32.0));
+                        if ui
+                            .add(mail_btn)
+                            .on_hover_text("Abre tu cliente de correo con el PDF adjunto sin guardar nada en el explorador")
+                            .clicked()
+                        {
+                            do_send_email = true;
+                        }
+                    });
+                });
+            if do_save_file {
+                self.action_export_pdf_file();
+                open = false;
+            } else if do_send_email {
+                self.action_email_pdf();
+                open = false;
+            }
+            self.show_pdf_modal = open;
+        }
+
         // --- MODAL: BASE DE DATOS DE TROQUELES (5 CATEGORÍAS) ---
         if self.show_catalog_modal {
             let mut open = self.show_catalog_modal;
@@ -9413,12 +9619,12 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    // File icons: Abrir (yellow folder), Importar (green folder), Guardar (yellow floppy), Exportar (green floppy), Ploter (red floppy)
+                    // File icons: Abrir (unified SVG/DXF/JSON), Guardar/Exportar (SVG/DXF/PDF/Imagen), Ploter de corte
                     let yellow_ico = if light { Color32::from_rgb(0xb4, 0x7b, 0x04) } else { Color32::from_rgb(0xfb, 0xbf, 0x24) };
                     let green_ico = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x22, 0xc5, 0x5e) };
                     let red_ico = if light { Color32::from_rgb(0xb9, 0x1c, 0x1c) } else { Color32::from_rgb(0xef, 0x44, 0x44) };
 
-                    // Abrir (carpeta amarilla)
+                    // Abrir / Importar unificado (SVG / DXF / JSON)
                     {
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
                         let hovered = resp.hovered();
@@ -9426,64 +9632,42 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_folder_icon(p, rect.shrink(3.0), yellow_ico);
-                        if resp.on_hover_text("Abrir").clicked() {
-                            self.action_open_project();
+                        if resp.on_hover_text("Abrir / Importar (SVG, DXF, JSON)").clicked() {
+                            self.action_open_any();
                         }
                     }
 
-                    // Importar (carpeta verde)
+                    // Guardar / Exportar unificado (SVG / DXF / PDF / Imagen)
                     {
-                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
-                        let hovered = resp.hovered();
-                        let p = ui.painter();
-                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
-                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
-                        icons::draw_folder_icon(p, rect.shrink(3.0), green_ico);
-                        if resp.on_hover_text("Importar SVG / DXF").clicked() {
-                            self.action_import_cad();
-                        }
-                    }
-
-                    // Guardar (disquete amarillo)
-                    {
-                        let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
-                        let hovered = resp.hovered();
-                        let p = ui.painter();
-                        p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
-                        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
-                        icons::draw_floppy_icon(p, rect.shrink(3.0), yellow_ico);
-                        if resp.on_hover_text("Guardar").clicked() {
-                            self.action_save_project();
-                        }
-                    }
-
-                    // Exportar (disquete verde -> popup SVG / DXF / Imagen)
-                    {
-                        let export_popup_id = ui.make_persistent_id("top_export_popup");
+                        let save_popup_id = ui.make_persistent_id("top_save_export_popup");
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
                         let hovered = resp.hovered();
                         let p = ui.painter();
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
-                        let resp = resp.on_hover_text("Exportar");
+                        let resp = resp.on_hover_text("Guardar / Exportar (SVG, DXF, PDF)");
                         if resp.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(export_popup_id));
+                            ui.memory_mut(|m| m.toggle_popup(save_popup_id));
                         }
                         egui::popup_below_widget(
                             ui,
-                            export_popup_id,
+                            save_popup_id,
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                ui.set_min_width(155.0);
-                                if ui.button("Exportar SVG (1:1 mm)").clicked() {
+                                ui.set_min_width(185.0);
+                                if ui.button("Guardar SVG (1:1 mm)").clicked() {
                                     ui.memory_mut(|m| m.close_popup());
                                     self.action_export_svg();
                                 }
-                                if ui.button("Exportar DXF (1:1 mm)").clicked() {
+                                if ui.button("Guardar DXF (1:1 mm)").clicked() {
                                     ui.memory_mut(|m| m.close_popup());
                                     self.action_export_dxf();
+                                }
+                                if ui.button("Guardar / Enviar PDF...").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.show_pdf_modal = true;
                                 }
                                 ui.separator();
                                 if ui.button("Colocar imagen (PNG/JPG)").clicked() {
@@ -9494,15 +9678,15 @@ impl eframe::App for CadApp {
                         );
                     }
 
-                    // Ploter (disquete rojo)
+                    // Ploter de corte (icono de ploter)
                     {
                         let (rect, resp) = ui.allocate_exact_size(EguiVec2::new(28.0, 24.0), egui::Sense::click());
                         let hovered = resp.hovered();
                         let p = ui.painter();
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { red_ico } else { btn_border }), egui::StrokeKind::Inside);
-                        icons::draw_floppy_icon(p, rect.shrink(3.0), red_ico);
-                        let _ = resp.on_hover_text("ploter");
+                        icons::draw_plotter_icon(p, rect.shrink(2.5), red_ico);
+                        let _ = resp.on_hover_text("Ploter de corte");
                     }
                     ui.separator();
 
@@ -9713,7 +9897,7 @@ impl eframe::App for CadApp {
                     Tool::Pen, Tool::Pencil, Tool::Rect, Tool::StrokeColor, Tool::Parallel,
                     Tool::Mediatriz, Tool::Mirror, Tool::Array, Tool::Tangent, Tool::Group, Tool::SmartTrim, Tool::Intersect,
                     Tool::Extend, Tool::Scale, Tool::Erase,
-                    Tool::ErasePartial, Tool::Zoom,
+                    Tool::ErasePartial, Tool::Align, Tool::Zoom,
                 ];
 
                 ui.allocate_ui(EguiVec2::new(ui.available_width(), 62.0), |ui| {
@@ -9948,67 +10132,6 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    // Centrado button (Adobe Illustrator-style Align & Distribute)
-                    {
-                        let is_active = self.tool == Tool::Align;
-                        let accent = Color32::from_rgb(0xc0, 0x84, 0xfc);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(72.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_text(
-                            "Centrado: alinear (izquierda, centro H/V, derecha, arriba, abajo) y repartir equidistante los elementos seleccionados",
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x6d, 0x28, 0xd9)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
-                                } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(38.0, 30.0),
-                        );
-                        icons::draw_align_icon(p, icon_rect, light, is_active);
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Centrado",
-                            FontId::proportional(12.5),
-                            if is_active && light { Color32::WHITE } else { text_primary },
-                        );
-                        if resp.clicked() {
-                            self.set_tool(Tool::Align);
-                            let n_obj = geometry::count_selected_align_objects(&self.doc, &self.selected);
-                            self.status = format!(
-                                "Centrado: {n_obj} objeto(s) seleccionado(s) · Elige una opción abajo o selecciona elementos en el lienzo."
-                            );
-                        }
-                    }
-
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -10175,7 +10298,7 @@ impl eframe::App for CadApp {
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
                         Tool::Triangle => "Formas · Triángulo (C×3): 1º clic esquina base, escribe X Y + Enter o 2º clic (Shift: equilátero) · C: Estrella.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
-                        Tool::Zoom => "Z: zoom hacia el cursor (Shift+Z: alejar) · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
+                        Tool::Zoom => "Zoom: usa el slider abajo para alejar/acercar · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
                         Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L→P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
                         Tool::Perpendicular => "Perpendicular (L→P): selecciona la línea base (o usa L→P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
                         Tool::Pen => "Pluma Bézier (estilo Illustrator): clic = esquina · clic + arrastrar = curva con manejadores · Alt + arrastrar = romper simetría · Clic en 1º nodo = cerrar · Enter o clic der = finalizar.",
@@ -11740,13 +11863,33 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Zoom => {
-                            if opt_action_btn(ui, "Acercar (+)", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
-                                self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 300.0);
-                            }
-                            if opt_action_btn(ui, "Alejar (-)", Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                            if opt_action_btn(ui, "−", Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.cam.zoom = (self.cam.zoom / 1.35).clamp(0.05, 300.0);
                             }
-                            if opt_action_btn(ui, "Encuadrar todo (Q)", Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                            ui.scope(|ui| {
+                                ui.spacing_mut().slider_width = 185.0;
+                                ui.add(
+                                    egui::Slider::new(&mut self.cam.zoom, 0.10..=40.0)
+                                        .logarithmic(true)
+                                        .show_value(false),
+                                )
+                                .on_hover_text("Desliza para alejar o acercar el lienzo");
+                            });
+                            if opt_action_btn(ui, "+", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                self.cam.zoom = (self.cam.zoom * 1.35).clamp(0.05, 300.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.0}%", (self.cam.zoom / 2.2) * 100.0))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if light {
+                                        Color32::from_rgb(0x03, 0x69, 0xa1)
+                                    } else {
+                                        Color32::from_rgb(0x93, 0xc5, 0xfd)
+                                    }),
+                            );
+                            ui.separator();
+                            if opt_action_btn(ui, "Encuadrar todo", Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.pending_fit = true;
                                 if self.view_mode != ViewMode::Mode2D {
                                     self.cam_3d.auto_fitted = false;
@@ -11755,12 +11898,6 @@ impl eframe::App for CadApp {
                             if opt_action_btn(ui, "100%", Color32::from_rgb(0x4f, 0x46, 0xe5)) {
                                 self.cam.zoom = 2.2;
                             }
-                            ui.label(
-                                RichText::new(format!("Escala: {:.0}%", (self.cam.zoom / 2.2) * 100.0))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(0x93, 0xc5, 0xfd)),
-                            );
                         }
                         Tool::Chamfer | Tool::Fillet => {
                             wheel_f64(

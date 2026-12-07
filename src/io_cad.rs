@@ -1014,6 +1014,196 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
     Ok(doc)
 }
 
+// ============================================================================
+// EXPORT VECTOR PDF 1.4 (1:1 SCALE OR FIT A4 FOLIO, DARKENED PRINT LINES)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfPageMode {
+    Scale1to1,
+    FitA4,
+}
+
+/// Darkens a stroke RGB color for crisp high-contrast printing/viewing on white PDF paper.
+fn darken_rgb_for_pdf(rgb: [u8; 3]) -> (f64, f64, f64) {
+    // Near-white strokes become dark slate on white PDF paper
+    if rgb[0] > 230 && rgb[1] > 230 && rgb[2] > 230 {
+        return (0.08, 0.11, 0.16);
+    }
+    // Deepen standard Cut blue (#009ee3) and Fold magenta (#e5007d) and all other strokes (~55% brightness)
+    let f = 0.55_f64;
+    (
+        (rgb[0] as f64 / 255.0) * f,
+        (rgb[1] as f64 / 255.0) * f,
+        (rgb[2] as f64 / 255.0) * f,
+    )
+}
+
+/// Generates a clean native PDF 1.4 vector file from `doc`:
+/// - `PdfPageMode::Scale1to1`: exact millimeter dimensions (1:1 scale) + 10 mm margin.
+/// - `PdfPageMode::FitA4`: fits proportionally centered on an A4 folio (210 × 297 mm, auto landscape/portrait).
+/// - All lines use darkened high-contrast colors on white paper; fold lines are dashed.
+pub fn export_pdf_bytes(doc: &Document, mode: PdfPageMode) -> Result<Vec<u8>, String> {
+    if doc.segments.is_empty() && doc.texts.is_empty() {
+        return Err("El lienzo está vacío. No hay trazos para exportar a PDF.".into());
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in &doc.segments {
+        min_x = min_x.min(s.p1.x).min(s.p2.x);
+        max_x = max_x.max(s.p1.x).max(s.p2.x);
+        min_y = min_y.min(s.p1.y).min(s.p2.y);
+        max_y = max_y.max(s.p1.y).max(s.p2.y);
+    }
+    for t in &doc.texts {
+        min_x = min_x.min(t.pos.x);
+        max_x = max_x.max(t.pos.x);
+        min_y = min_y.min(t.pos.y);
+        max_y = max_y.max(t.pos.y);
+    }
+    if !min_x.is_finite() {
+        min_x = 0.0;
+        max_x = 100.0;
+        min_y = 0.0;
+        max_y = 100.0;
+    }
+
+    let design_w = (max_x - min_x).max(1.0);
+    let design_h = (max_y - min_y).max(1.0);
+    let pt_per_mm = 72.0 / 25.4;
+
+    let (page_w_mm, page_h_mm, scale, off_x_mm, off_y_mm) = match mode {
+        PdfPageMode::Scale1to1 => {
+            let margin = 10.0;
+            let pw = design_w + 2.0 * margin;
+            let ph = design_h + 2.0 * margin;
+            (pw, ph, 1.0, margin - min_x, margin - min_y)
+        }
+        PdfPageMode::FitA4 => {
+            // Standard A4 folio: 210 x 297 mm; auto-rotate landscape if design is wider than tall
+            let (pw, ph): (f64, f64) = if design_w > design_h {
+                (297.0, 210.0)
+            } else {
+                (210.0, 297.0)
+            };
+            let margin = 12.0;
+            let avail_w = (pw - 2.0 * margin).max(10.0);
+            let avail_h = (ph - 2.0 * margin).max(10.0);
+            let s = (avail_w / design_w).min(avail_h / design_h);
+            let drawn_w = design_w * s;
+            let drawn_h = design_h * s;
+            let ox = (pw - drawn_w) * 0.5 - min_x * s;
+            let oy = (ph - drawn_h) * 0.5 - min_y * s;
+            (pw, ph, s, ox, oy)
+        }
+    };
+
+    let page_w_pt = page_w_mm * pt_per_mm;
+    let page_h_pt = page_h_mm * pt_per_mm;
+
+    // Build PDF content stream (PDF coordinate system is already +X right, +Y up — exact match to CAD!)
+    let mut stream = String::with_capacity(doc.segments.len() * 64 + 256);
+    stream.push_str("1 J 1 j 0.90 w\n"); // round caps/joins, crisp 0.90 pt stroke
+
+    for s in &doc.segments {
+        let (r, g, b) = darken_rgb_for_pdf(s.effective_rgb());
+        let x1 = (s.p1.x * scale + off_x_mm) * pt_per_mm;
+        let y1 = (s.p1.y * scale + off_y_mm) * pt_per_mm;
+        let x2 = (s.p2.x * scale + off_x_mm) * pt_per_mm;
+        let y2 = (s.p2.y * scale + off_y_mm) * pt_per_mm;
+        if s.kind == StrokeKind::Fold {
+            stream.push_str("[5 3] 0 d ");
+        } else {
+            stream.push_str("[] 0 d ");
+        }
+        stream.push_str(&format!(
+            "{r:.3} {g:.3} {b:.3} RG {x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"
+        ));
+    }
+
+    // Also include text items using built-in Helvetica font
+    if !doc.texts.is_empty() {
+        stream.push_str("[] 0 d\n");
+        for t in &doc.texts {
+            let (r, g, b) = darken_rgb_for_pdf(t.color);
+            let tx = (t.pos.x * scale + off_x_mm) * pt_per_mm;
+            let ty = (t.pos.y * scale + off_y_mm) * pt_per_mm;
+            let font_pt = ((t.size_mm as f64) * scale * pt_per_mm).clamp(5.0, 200.0);
+            let escaped: String = t
+                .content
+                .chars()
+                .map(|c| match c {
+                    '\\' => "\\\\".to_string(),
+                    '(' => "\\(".to_string(),
+                    ')' => "\\)".to_string(),
+                    c if c.is_ascii() => c.to_string(),
+                    _ => "?".to_string(),
+                })
+                .collect();
+            stream.push_str(&format!(
+                "BT {r:.3} {g:.3} {b:.3} rg /F1 {font_pt:.2} Tf {tx:.3} {ty:.3} Td ({escaped}) Tj ET\n"
+            ));
+        }
+    }
+
+    let stream_bytes = stream.as_bytes();
+
+    // Assemble PDF 1.4 objects with exact xref byte offsets
+    let mut pdf: Vec<u8> = Vec::with_capacity(stream_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets: Vec<usize> = Vec::with_capacity(6);
+    offsets.push(0); // obj 0 free entry
+
+    // 1: Catalog
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    // 2: Pages
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    // 3: Page
+    offsets.push(pdf.len());
+    let page_obj = format!(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w_pt:.3} {page_h_pt:.3}] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n"
+    );
+    pdf.extend_from_slice(page_obj.as_bytes());
+
+    // 4: Content Stream
+    offsets.push(pdf.len());
+    let stream_hdr = format!("4 0 obj\n<< /Length {} >>\nstream\n", stream_bytes.len());
+    pdf.extend_from_slice(stream_hdr.as_bytes());
+    pdf.extend_from_slice(stream_bytes);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    // 5: Standard Helvetica Font
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+
+    // XRef table
+    let xref_offset = pdf.len();
+    let xref_hdr = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len());
+    pdf.extend_from_slice(xref_hdr.as_bytes());
+    for &off in &offsets[1..] {
+        let entry = format!("{off:010} 00000 n \n");
+        pdf.extend_from_slice(entry.as_bytes());
+    }
+
+    let trailer = format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        offsets.len()
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+
+    Ok(pdf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,5 +1231,25 @@ mod tests {
         assert_eq!(imported.segments.len(), 2);
         assert!((imported.total_cut_length_mm() - 100.0).abs() < 0.05);
         assert!((imported.total_fold_length_mm() - 50.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_pdf_export_scale_1to1_and_fit_a4() {
+        let mut doc = Document::new();
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(300.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 150.0), StrokeKind::Fold, None, None);
+
+        let pdf_scale = export_pdf_bytes(&doc, PdfPageMode::Scale1to1).expect("PDF 1:1 should succeed");
+        let s1 = String::from_utf8_lossy(&pdf_scale);
+        assert!(s1.starts_with("%PDF-1.4"));
+        assert!(s1.contains("%%EOF"));
+        // 300 + 20 = 320 mm = 907.087 pt
+        assert!(s1.contains("907.087"));
+
+        let pdf_a4 = export_pdf_bytes(&doc, PdfPageMode::FitA4).expect("PDF A4 should succeed");
+        let s2 = String::from_utf8_lossy(&pdf_a4);
+        assert!(s2.starts_with("%PDF-1.4"));
+        // Landscape A4: 297 x 210 mm = 841.890 x 595.276 pt
+        assert!(s2.contains("841.890 595.276"));
     }
 }

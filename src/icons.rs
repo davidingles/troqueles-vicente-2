@@ -1232,3 +1232,45 @@ pub fn draw_dibujante_icon(painter: &Painter, rect: Rect) {
     painter.line_segment([tip, top], Stroke::new(2.2_f32, nib_col));
     painter.circle_filled(tip, 1.8, Color32::WHITE);
 }
+
+/// Draws a crisp Cutting Plotter ("ploter de corte") icon:
+/// horizontal gantry beam, sliding blade carriage with cutter tip, and cardboard sheet feeding out.
+pub fn draw_plotter_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.46;
+    let h = rect.height() * 0.46;
+    let s = Stroke::new(1.3_f32, col);
+    let thin = Stroke::new(1.0_f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
+
+    // 1. Cardboard sheet feeding down out of the plotter
+    let sheet = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.68, c.y - h * 0.10),
+        Pos2::new(c.x + w * 0.68, c.y + h * 0.92),
+    );
+    painter.rect_filled(sheet, 0.5, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 22));
+    painter.rect_stroke(sheet, 0.5, thin, egui::StrokeKind::Middle);
+
+    // 2. Plotter gantry beam & side end-caps
+    let beam = Rect::from_min_max(
+        Pos2::new(c.x - w, c.y - h * 0.78),
+        Pos2::new(c.x + w, c.y - h * 0.16),
+    );
+    painter.rect_filled(beam, 1.5, fill);
+    painter.rect_stroke(beam, 1.5, s, egui::StrokeKind::Middle);
+
+    // 3. Sliding cutting head carriage + sharp blade tip pointing down onto the sheet
+    let head = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.10, c.y - h * 0.92),
+        Pos2::new(c.x + w * 0.40, c.y - h * 0.02),
+    );
+    painter.rect_filled(head, 1.0, col);
+    // Blade tip
+    let tip = Pos2::new(head.center().x, c.y + h * 0.36);
+    painter.line_segment([Pos2::new(head.center().x, head.max.y), tip], s);
+    // Cut line being traced across the sheet
+    painter.line_segment(
+        [Pos2::new(sheet.min.x + 2.0, tip.y), tip],
+        Stroke::new(1.1_f32, col),
+    );
+}
