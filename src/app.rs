@@ -1157,6 +1157,59 @@ impl CadApp {
     }
 
     /// Converts the segment nearest to `pt` into a persistent 2-node editable Bezier spline with handles.
+    fn convert_selected_to_bezier_spline(&mut self) {
+        let Some(seed_id) = self
+            .selected
+            .iter()
+            .copied()
+            .find(|id| self.doc.find_segment_index(*id).is_some())
+        else {
+            self.status = "Selecciona primero una figura o cadena de líneas para convertirla a Spline con manejadores.".into();
+            return;
+        };
+        let Some(seed_idx) = self.doc.find_segment_index(seed_id) else {
+            return;
+        };
+        let seed_seg = self.doc.segments[seed_idx].clone();
+        if let Some(gid) = seed_seg.group_id {
+            if self.doc.bezier_paths.iter().any(|b| b.id == gid) {
+                self.set_tool(Tool::Pen);
+                self.status = "Esta figura ya es una spline nativa con manejadores de Pluma.".into();
+                return;
+            }
+        }
+        let (chain_ids, pts, closed) = geometry::extract_ordered_chain_at(&self.doc, seed_id, 0.35);
+        if pts.len() < 2 {
+            self.status = "No se pudo reconstruir una cadena continua de trazos.".into();
+            return;
+        }
+        let nodes = geometry::polyline_to_smooth_bezier_nodes(&pts, closed, 1.5);
+        let n_nodes = nodes.len();
+        self.doc.push_undo();
+        let chain_set: HashSet<u64> = chain_ids.into_iter().collect();
+        self.doc.segments.retain(|s| !chain_set.contains(&s.id));
+        let bp_id = self.doc.alloc_id();
+        self.doc.bezier_paths.push(crate::model::BezierPath {
+            id: bp_id,
+            kind: seed_seg.kind,
+            stroke_color: seed_seg.stroke_color,
+            nodes,
+            closed,
+        });
+        geometry::rebuild_bezier_segments(&mut self.doc, bp_id);
+        self.selected.clear();
+        for s in &self.doc.segments {
+            if s.group_id == Some(bp_id) {
+                self.selected.insert(s.id);
+            }
+        }
+        self.spatial.ensure_fresh(&self.doc);
+        self.set_tool(Tool::Pen);
+        self.status = format!(
+            "Convertido a spline nativa de Pluma con {n_nodes} nodos y manejadores editables."
+        );
+    }
+
     fn convert_nearest_line_to_bezier(&mut self, pt: Vec2) -> bool {
         geometry::prune_orphaned_bezier_paths(&mut self.doc);
         if let Some(id) = self.spatial.nearest_segment(&self.doc, pt, f64::INFINITY) {
@@ -10988,6 +11041,11 @@ impl eframe::App for CadApp {
                                         self.draft = None;
                                     }
                                 }
+                            }
+                            if node_count == 0
+                                && opt_action_btn(ui, "Convertir selección a Spline", Color32::from_rgb(0x93, 0x33, 0xea))
+                            {
+                                self.convert_selected_to_bezier_spline();
                             }
                         }
                         Tool::Perpendicular => {

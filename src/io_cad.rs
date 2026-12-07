@@ -2,8 +2,7 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 
-use crate::geometry::sample_cubic_bezier;
-use crate::model::{Document, StrokeKind, Vec2};
+use crate::model::{BezierNode, BezierPath, Document, StrokeKind, Vec2};
 
 // ============================================================================
 // PROJECT SAVE / LOAD (.tv2.json)
@@ -399,8 +398,14 @@ fn parse_nums(s: &str) -> Vec<f64> {
     out
 }
 
-fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
-    let mut segs = Vec::new();
+struct ParsedSvgSubpath {
+    nodes: Vec<BezierNode>,
+    closed: bool,
+    has_curves: bool,
+}
+
+fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
+    let mut subpaths: Vec<ParsedSvgSubpath> = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in d.chars() {
@@ -426,8 +431,36 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
 
     let mut i = 0usize;
     let mut cmd = ' ';
+    let mut prev_cmd = ' ';
     let mut pos = Vec2::ZERO;
     let mut start = Vec2::ZERO;
+    let mut last_cubic_c2 = Vec2::ZERO;
+    let mut last_quad_c = Vec2::ZERO;
+    let mut cur_nodes: Vec<BezierNode> = Vec::new();
+    let mut cur_has_curves = false;
+
+    let flush_subpath = |subpaths: &mut Vec<ParsedSvgSubpath>,
+                         nodes: &mut Vec<BezierNode>,
+                         has_curves: &mut bool,
+                         closed: bool| {
+        if nodes.len() >= 2 {
+            // If closed and last node duplicates the first anchor, merge its handle_in into node 0
+            if closed && nodes.len() >= 3 && nodes.last().unwrap().anchor.dist(nodes[0].anchor) < 0.05 {
+                let last_in = nodes.pop().unwrap().handle_in;
+                if last_in.is_some() {
+                    nodes[0].handle_in = last_in;
+                }
+            }
+            subpaths.push(ParsedSvgSubpath {
+                nodes: std::mem::take(nodes),
+                closed,
+                has_curves: *has_curves,
+            });
+        } else {
+            nodes.clear();
+        }
+        *has_curves = false;
+    };
 
     let next_f = |tokens: &[String], idx: &mut usize| -> Option<f64> {
         if *idx < tokens.len() {
@@ -444,10 +477,9 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
             cmd = tokens[i].chars().next().unwrap();
             i += 1;
             if cmd == 'Z' || cmd == 'z' {
-                if pos.dist(start) > 1e-4 {
-                    segs.push((pos, start));
-                }
+                flush_subpath(&mut subpaths, &mut cur_nodes, &mut cur_has_curves, true);
                 pos = start;
+                prev_cmd = cmd;
                 continue;
             }
         }
@@ -456,8 +488,15 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
                 let (Some(x), Some(y)) = (next_f(&tokens, &mut i), next_f(&tokens, &mut i)) else {
                     break;
                 };
+                flush_subpath(&mut subpaths, &mut cur_nodes, &mut cur_has_curves, false);
                 pos = if cmd == 'm' { pos + Vec2::new(x, y) } else { Vec2::new(x, y) };
                 start = pos;
+                cur_nodes.push(BezierNode {
+                    anchor: pos,
+                    handle_in: None,
+                    handle_out: None,
+                });
+                prev_cmd = cmd;
                 cmd = if cmd == 'm' { 'l' } else { 'L' };
             }
             'L' | 'l' => {
@@ -466,25 +505,40 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
                 };
                 let nxt = if cmd == 'l' { pos + Vec2::new(x, y) } else { Vec2::new(x, y) };
                 if pos.dist(nxt) > 1e-4 {
-                    segs.push((pos, nxt));
+                    cur_nodes.push(BezierNode {
+                        anchor: nxt,
+                        handle_in: None,
+                        handle_out: None,
+                    });
                 }
                 pos = nxt;
+                prev_cmd = cmd;
             }
             'H' | 'h' => {
                 let Some(x) = next_f(&tokens, &mut i) else { break };
                 let nxt = if cmd == 'h' { Vec2::new(pos.x + x, pos.y) } else { Vec2::new(x, pos.y) };
                 if pos.dist(nxt) > 1e-4 {
-                    segs.push((pos, nxt));
+                    cur_nodes.push(BezierNode {
+                        anchor: nxt,
+                        handle_in: None,
+                        handle_out: None,
+                    });
                 }
                 pos = nxt;
+                prev_cmd = cmd;
             }
             'V' | 'v' => {
                 let Some(y) = next_f(&tokens, &mut i) else { break };
                 let nxt = if cmd == 'v' { Vec2::new(pos.x, pos.y + y) } else { Vec2::new(pos.x, y) };
                 if pos.dist(nxt) > 1e-4 {
-                    segs.push((pos, nxt));
+                    cur_nodes.push(BezierNode {
+                        anchor: nxt,
+                        handle_in: None,
+                        handle_out: None,
+                    });
                 }
                 pos = nxt;
+                prev_cmd = cmd;
             }
             'C' | 'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
@@ -498,21 +552,54 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
                     break;
                 };
                 let (c1, c2, p3) = if cmd == 'c' {
-                    (
-                        pos + Vec2::new(x1, y1),
-                        pos + Vec2::new(x2, y2),
-                        pos + Vec2::new(x3, y3),
-                    )
+                    (pos + Vec2::new(x1, y1), pos + Vec2::new(x2, y2), pos + Vec2::new(x3, y3))
                 } else {
                     (Vec2::new(x1, y1), Vec2::new(x2, y2), Vec2::new(x3, y3))
                 };
-                let pts = sample_cubic_bezier(pos, c1, c2, p3, 12);
-                for w in pts.windows(2) {
-                    if w[0].dist(w[1]) > 1e-4 {
-                        segs.push((w[0], w[1]));
-                    }
+                if let Some(prev) = cur_nodes.last_mut() {
+                    prev.handle_out = Some(c1);
                 }
+                cur_nodes.push(BezierNode {
+                    anchor: p3,
+                    handle_in: Some(c2),
+                    handle_out: None,
+                });
+                cur_has_curves = true;
+                last_cubic_c2 = c2;
                 pos = p3;
+                prev_cmd = cmd;
+            }
+            'S' | 's' => {
+                let (Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                ) else {
+                    break;
+                };
+                let c1 = if matches!(prev_cmd, 'C' | 'c' | 'S' | 's') {
+                    pos * 2.0 - last_cubic_c2
+                } else {
+                    pos
+                };
+                let (c2, p3) = if cmd == 's' {
+                    (pos + Vec2::new(x2, y2), pos + Vec2::new(x3, y3))
+                } else {
+                    (Vec2::new(x2, y2), Vec2::new(x3, y3))
+                };
+                if let Some(prev) = cur_nodes.last_mut() {
+                    prev.handle_out = Some(c1);
+                }
+                cur_nodes.push(BezierNode {
+                    anchor: p3,
+                    handle_in: Some(c2),
+                    handle_out: None,
+                });
+                cur_has_curves = true;
+                last_cubic_c2 = c2;
+                pos = p3;
+                prev_cmd = cmd;
             }
             'Q' | 'q' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
@@ -530,20 +617,51 @@ fn parse_svg_path_d(d: &str) -> Vec<(Vec2, Vec2)> {
                 };
                 let c1 = pos + (q1 - pos) * (2.0 / 3.0);
                 let c2 = p2 + (q1 - p2) * (2.0 / 3.0);
-                let pts = sample_cubic_bezier(pos, c1, c2, p2, 10);
-                for w in pts.windows(2) {
-                    if w[0].dist(w[1]) > 1e-4 {
-                        segs.push((w[0], w[1]));
-                    }
+                if let Some(prev) = cur_nodes.last_mut() {
+                    prev.handle_out = Some(c1);
                 }
+                cur_nodes.push(BezierNode {
+                    anchor: p2,
+                    handle_in: Some(c2),
+                    handle_out: None,
+                });
+                cur_has_curves = true;
+                last_quad_c = q1;
                 pos = p2;
+                prev_cmd = cmd;
+            }
+            'T' | 't' => {
+                let (Some(x2), Some(y2)) = (next_f(&tokens, &mut i), next_f(&tokens, &mut i)) else {
+                    break;
+                };
+                let q1 = if matches!(prev_cmd, 'Q' | 'q' | 'T' | 't') {
+                    pos * 2.0 - last_quad_c
+                } else {
+                    pos
+                };
+                let p2 = if cmd == 't' { pos + Vec2::new(x2, y2) } else { Vec2::new(x2, y2) };
+                let c1 = pos + (q1 - pos) * (2.0 / 3.0);
+                let c2 = p2 + (q1 - p2) * (2.0 / 3.0);
+                if let Some(prev) = cur_nodes.last_mut() {
+                    prev.handle_out = Some(c1);
+                }
+                cur_nodes.push(BezierNode {
+                    anchor: p2,
+                    handle_in: Some(c2),
+                    handle_out: None,
+                });
+                cur_has_curves = true;
+                last_quad_c = q1;
+                pos = p2;
+                prev_cmd = cmd;
             }
             _ => {
                 i += 1;
             }
         }
     }
-    segs
+    flush_subpath(&mut subpaths, &mut cur_nodes, &mut cur_has_curves, false);
+    subpaths
 }
 
 pub fn import_svg(svg_text: &str) -> Result<Document, String> {
@@ -565,6 +683,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
     }
 
     let mut raw_segs: Vec<(Vec2, Vec2, StrokeKind, Option<[u8; 3]>)> = Vec::new();
+    let mut raw_beziers: Vec<(Vec<BezierNode>, bool, StrokeKind, Option<[u8; 3]>)> = Vec::new();
     let mut group_fold_stack: Vec<bool> = vec![false];
     let mut group_color_stack: Vec<Option<[u8; 3]>> = vec![None];
 
@@ -664,18 +783,35 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
             }
         } else if trimmed.starts_with("<path") {
             if let Some(d) = extract_attr(trimmed, "d") {
-                for (a, b) in parse_svg_path_d(d) {
-                    let p1 = a * mm_per_unit;
-                    let p2 = b * mm_per_unit;
-                    if p1.dist(p2) > 0.05 {
-                        raw_segs.push((p1, p2, kind, stroke_col));
+                for sp in parse_svg_path_subpaths(d) {
+                    if sp.has_curves {
+                        let scaled_nodes: Vec<BezierNode> = sp
+                            .nodes
+                            .into_iter()
+                            .map(|n| BezierNode {
+                                anchor: n.anchor * mm_per_unit,
+                                handle_in: n.handle_in.map(|h| h * mm_per_unit),
+                                handle_out: n.handle_out.map(|h| h * mm_per_unit),
+                            })
+                            .collect();
+                        raw_beziers.push((scaled_nodes, sp.closed, kind, stroke_col));
+                    } else {
+                        let n = sp.nodes.len();
+                        let spans = if sp.closed { n } else { n.saturating_sub(1) };
+                        for k in 0..spans {
+                            let p1 = sp.nodes[k].anchor * mm_per_unit;
+                            let p2 = sp.nodes[(k + 1) % n].anchor * mm_per_unit;
+                            if p1.dist(p2) > 0.05 {
+                                raw_segs.push((p1, p2, kind, stroke_col));
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    if raw_segs.is_empty() {
+    if raw_segs.is_empty() && raw_beziers.is_empty() {
         return Err("No se encontraron trazos vectoriales en el archivo SVG.".into());
     }
 
@@ -690,6 +826,14 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         min_y = min_y.min(a.y).min(b.y);
         max_y = max_y.max(a.y).max(b.y);
     }
+    for (nodes, _, _, _) in &raw_beziers {
+        for n in nodes {
+            min_x = min_x.min(n.anchor.x);
+            max_x = max_x.max(n.anchor.x);
+            min_y = min_y.min(n.anchor.y);
+            max_y = max_y.max(n.anchor.y);
+        }
+    }
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
 
@@ -697,6 +841,27 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         let p1 = Vec2::new(a.x - cx, -(a.y - cy));
         let p2 = Vec2::new(b.x - cx, -(b.y - cy));
         doc.add_segment(p1, p2, kind, stroke_col, None);
+    }
+
+    for (nodes, closed, kind, stroke_col) in raw_beziers {
+        let flip = |p: Vec2| Vec2::new(p.x - cx, -(p.y - cy));
+        let cad_nodes: Vec<BezierNode> = nodes
+            .into_iter()
+            .map(|n| BezierNode {
+                anchor: flip(n.anchor),
+                handle_in: n.handle_in.map(flip),
+                handle_out: n.handle_out.map(flip),
+            })
+            .collect();
+        let bp_id = doc.alloc_id();
+        doc.bezier_paths.push(BezierPath {
+            id: bp_id,
+            kind,
+            stroke_color: stroke_col,
+            nodes: cad_nodes,
+            closed,
+        });
+        crate::geometry::rebuild_bezier_segments(&mut doc, bp_id);
     }
 
     Ok(doc)
@@ -1251,5 +1416,23 @@ mod tests {
         assert!(s2.starts_with("%PDF-1.4"));
         // Landscape A4: 297 x 210 mm = 841.890 x 595.276 pt
         assert!(s2.contains("841.890 595.276"));
+    }
+
+    #[test]
+    fn test_svg_import_preserves_native_bezier_handles() {
+        let svg = r##"<svg width="100mm" height="100mm" viewBox="0 0 100 100">
+            <path d="M 50 90 C 10 60 20 10 50 10 C 80 10 90 60 50 90 Z" stroke="#009ee3" fill="none"/>
+        </svg>"##;
+        let doc = import_svg(svg).expect("SVG with cubic curves should import");
+        assert_eq!(doc.bezier_paths.len(), 1, "Should preserve 1 native BezierPath");
+        let bp = &doc.bezier_paths[0];
+        assert!(bp.closed);
+        assert_eq!(bp.nodes.len(), 2);
+        assert!(bp.nodes[0].handle_out.is_some());
+        assert!(bp.nodes[0].handle_in.is_some());
+        assert!(bp.nodes[1].handle_in.is_some());
+        assert!(bp.nodes[1].handle_out.is_some());
+        assert!(!doc.segments.is_empty());
+        assert!(doc.segments.iter().all(|s| s.group_id == Some(bp.id)));
     }
 }
