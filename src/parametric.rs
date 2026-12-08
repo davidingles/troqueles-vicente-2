@@ -44,6 +44,10 @@ impl BoxTopology {
 pub struct ParametricAnalysis {
     pub topology: BoxTopology,
     pub base_face_id: Option<usize>,
+    /// Exact face ID whose span defines the 3rd principal dimension (shared with green auto-cotas!).
+    pub third_dim_face_id: Option<usize>,
+    /// True if `third_dim_face_id` is measured vertically (Y span); false if measured horizontally (X span).
+    pub third_dim_is_vertical: bool,
     /// Ancho (W) in mm
     pub width_mm: f64,
     /// Largo (L) in mm
@@ -439,6 +443,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
             return ParametricAnalysis {
                 topology: BoxTopology::FlatBase,
                 base_face_id: None,
+                third_dim_face_id: None,
+                third_dim_is_vertical: false,
                 width_mm: bw.min(bh),
                 length_mm: bw.max(bh),
                 height_mm: 0.0,
@@ -457,6 +463,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::Empty,
             base_face_id: None,
+            third_dim_face_id: None,
+            third_dim_is_vertical: false,
             width_mm: 0.0,
             length_mm: 0.0,
             height_mm: 0.0,
@@ -496,10 +504,12 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     let raw_v_strip = collect_strip_along_axis(planar, base, false);
     let (v_walls, v_glue) = split_glue_flaps_from_strip(planar, &raw_v_strip, base_id, false);
 
-    // Helper: pick best adjacent wall on a sleeve strip to obtain the second horizontal/vertical dimension
-    let pick_sleeve_adj = |walls: &[usize], horizontal: bool| -> Option<f64> {
+    // Helper: pick best adjacent wall on a sleeve strip (returning `(face_id, span)`),
+    // preferring a distinct span from BASE and breaking ties in favor of the panel to the RIGHT/ABOVE BASE.
+    let pick_sleeve_adj = |walls: &[usize], horizontal: bool| -> Option<(usize, f64)> {
         let base_span = if horizontal { bw } else { bh };
-        let mut adj_spans: Vec<f64> = Vec::new();
+        let base_c = if horizontal { base.centroid.x } else { base.centroid.y };
+        let mut adj_cands: Vec<(usize, f64, bool)> = Vec::new();
         for h in &planar.hinges {
             let axis_ok = if horizontal {
                 is_hinge_vertical(h.p1, h.p2)
@@ -518,26 +528,30 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
             };
             if walls.contains(&other) {
                 if let Some(of) = face_by_id(planar, other) {
-                    adj_spans.push(if horizontal { face_w(of) } else { face_h(of) });
+                    let span = if horizontal { face_w(of) } else { face_h(of) };
+                    let is_pos_side = (if horizontal { of.centroid.x } else { of.centroid.y }) >= base_c;
+                    adj_cands.push((other, span, is_pos_side));
                 }
             }
         }
-        // Prefer an adjacent wall with a distinct span (L vs W pair)
-        adj_spans
-            .iter()
-            .copied()
+        adj_cands
+            .into_iter()
             .max_by(|a, b| {
-                (a - base_span)
-                    .abs()
-                    .partial_cmp(&(b - base_span).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                let da = (a.1 - base_span).abs();
+                let db = (b.1 - base_span).abs();
+                if (da - db).abs() > 0.5 {
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    a.2.cmp(&b.2)
+                }
             })
+            .map(|(id, span, _)| (id, span))
             .or_else(|| {
                 walls
                     .iter()
                     .filter(|&&id| id != base_id)
                     .filter_map(|&id| face_by_id(planar, id))
-                    .map(|f| if horizontal { face_w(f) } else { face_h(f) })
+                    .map(|f| (f.id, if horizontal { face_w(f) } else { face_h(f) }))
                     .next()
             })
     };
@@ -548,8 +562,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     //    even if the middle strip has 5 panels (H | W | H | W | H)!
     let mut h_wall_seen: HashSet<usize> = HashSet::new();
     let mut v_wall_seen: HashSet<usize> = HashSet::new();
-    let mut h_wall_depths: Vec<f64> = Vec::new();
-    let mut v_wall_depths: Vec<f64> = Vec::new();
+    let mut h_walls_info: Vec<(usize, f64, bool)> = Vec::new(); // (face_id, depth_y, is_above)
+    let mut v_walls_info: Vec<(usize, f64, bool)> = Vec::new(); // (face_id, depth_x, is_right)
     for h in &planar.hinges {
         let other_id = if h.face_a == base_id {
             h.face_b
@@ -564,19 +578,58 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         if is_hinge_horizontal(h.p1, h.p2) && h_wall_seen.insert(other_id) {
             let d = face_h(of);
             if d > 2.0 {
-                h_wall_depths.push(d);
+                h_walls_info.push((other_id, d, of.centroid.y >= base.centroid.y));
             }
         } else if is_hinge_vertical(h.p1, h.p2) && v_wall_seen.insert(other_id) {
             let d = face_w(of);
             if d > 2.0 {
-                v_wall_depths.push(d);
+                v_walls_info.push((other_id, d, of.centroid.x >= base.centroid.x));
             }
         }
     }
 
-    let is_four_sided_floor_base = if h_wall_depths.len() >= 2 && v_wall_depths.len() >= 2 {
-        let mut hs = h_wall_depths.clone();
-        let mut vs = v_wall_depths.clone();
+    // Helper: pick the SINGLE authoritative wall face for Tray height so that the green auto-cota
+    // and the `Alto` HUD input ALWAYS read the exact same face (0.0 mm discrepancy!).
+    let pick_tray_height_face = |v_info: &[(usize, f64, bool)], h_info: &[(usize, f64, bool)]| -> (Option<usize>, bool, f64) {
+        let mut all_depths: Vec<f64> = h_info
+            .iter()
+            .chain(v_info.iter())
+            .map(|x| x.1)
+            .collect();
+        all_depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let target_med = all_depths[all_depths.len() / 2];
+
+        // Prefer a left/right wall directly adjacent to BASE (drawn horizontally next to BASE,
+        // matching the standard CAD cota layout); pick the one closest to the median wall depth
+        // (e.g. A3 = 61.9 mm instead of reduced front wall A7 = 60.4 mm), breaking ties to the right.
+        if let Some(&(fid, depth, _)) = v_info.iter().min_by(|a, b| {
+            let ea = (a.1 - target_med).abs();
+            let eb = (b.1 - target_med).abs();
+            if (ea - eb).abs() > 0.15 {
+                ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                b.2.cmp(&a.2) // prefer right wall on tie
+            }
+        }) {
+            (Some(fid), false, depth)
+        } else if let Some(&(fid, depth, _)) = h_info.iter().min_by(|a, b| {
+            let ea = (a.1 - target_med).abs();
+            let eb = (b.1 - target_med).abs();
+            if (ea - eb).abs() > 0.15 {
+                ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                b.2.cmp(&a.2)
+            }
+        }) {
+            (Some(fid), true, depth)
+        } else {
+            (None, false, target_med)
+        }
+    };
+
+    let is_four_sided_floor_base = if h_walls_info.len() >= 2 && v_walls_info.len() >= 2 {
+        let mut hs: Vec<f64> = h_walls_info.iter().map(|x| x.1).collect();
+        let mut vs: Vec<f64> = v_walls_info.iter().map(|x| x.1).collect();
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_h = hs[hs.len() / 2];
@@ -587,13 +640,7 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     };
 
     if is_four_sided_floor_base {
-        let mut all_depths: Vec<f64> = h_wall_depths
-            .iter()
-            .chain(v_wall_depths.iter())
-            .copied()
-            .collect();
-        all_depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let height_mm = all_depths[all_depths.len() / 2];
+        let (third_id, third_vert, height_mm) = pick_tray_height_face(&v_walls_info, &h_walls_info);
         let (width_mm, length_mm, dir_to_dim) = if bw >= bh {
             (bh, bw, [DimAxis::Length, DimAxis::Width, DimAxis::Height])
         } else {
@@ -602,6 +649,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::Tray,
             base_face_id: Some(base_id),
+            third_dim_face_id: third_id,
+            third_dim_is_vertical: third_vert,
             width_mm,
             length_mm,
             height_mm,
@@ -616,7 +665,10 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
 
     // 1. Check 4-wall (or more) horizontal tubular sleeve (B1, RSC, Estuche, Fondo automático)
     if h_walls.len() >= 4 {
-        let adj_w = pick_sleeve_adj(&h_walls, true).unwrap_or(bw);
+        let (adj_id, adj_w) = match pick_sleeve_adj(&h_walls, true) {
+            Some((id, w)) => (Some(id), w),
+            None => (None, bw),
+        };
         let (width_mm, length_mm, dir_to_dim) = if bw >= adj_w {
             (adj_w, bw, [DimAxis::Length, DimAxis::Height, DimAxis::Width])
         } else {
@@ -625,6 +677,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::SleeveHorizontal,
             base_face_id: Some(base_id),
+            third_dim_face_id: adj_id,
+            third_dim_is_vertical: false,
             width_mm,
             length_mm,
             height_mm: bh,
@@ -639,7 +693,10 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
 
     // 2. Check 4-wall (or more) vertical tubular sleeve (rotated 90°)
     if v_walls.len() >= 4 {
-        let adj_h = pick_sleeve_adj(&v_walls, false).unwrap_or(bh);
+        let (adj_id, adj_h) = match pick_sleeve_adj(&v_walls, false) {
+            Some((id, h)) => (Some(id), h),
+            None => (None, bh),
+        };
         let (width_mm, length_mm, dir_to_dim) = if bh >= adj_h {
             (adj_h, bh, [DimAxis::Height, DimAxis::Length, DimAxis::Width])
         } else {
@@ -648,6 +705,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::SleeveVertical,
             base_face_id: Some(base_id),
+            third_dim_face_id: adj_id,
+            third_dim_is_vertical: true,
             width_mm,
             length_mm,
             height_mm: bw,
@@ -661,17 +720,11 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     }
 
     // 3. Check Tray / Automontable / Display (BASE is floor, walls hinged orthogonally to BASE)
-    let is_tray_both_axes = !h_wall_depths.is_empty() && !v_wall_depths.is_empty();
-    let has_any_hinged_walls = !h_wall_depths.is_empty() || !v_wall_depths.is_empty();
+    let is_tray_both_axes = !h_walls_info.is_empty() && !v_walls_info.is_empty();
+    let has_any_hinged_walls = !h_walls_info.is_empty() || !v_walls_info.is_empty();
 
     if is_tray_both_axes || (has_any_hinged_walls && h_walls.len() < 3 && v_walls.len() < 3) {
-        let mut all_depths: Vec<f64> = h_wall_depths
-            .iter()
-            .chain(v_wall_depths.iter())
-            .copied()
-            .collect();
-        all_depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let height_mm = all_depths[all_depths.len() / 2];
+        let (third_id, third_vert, height_mm) = pick_tray_height_face(&v_walls_info, &h_walls_info);
         let (width_mm, length_mm, dir_to_dim) = if bw >= bh {
             (bh, bw, [DimAxis::Length, DimAxis::Width, DimAxis::Height])
         } else {
@@ -680,6 +733,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::Tray,
             base_face_id: Some(base_id),
+            third_dim_face_id: third_id,
+            third_dim_is_vertical: third_vert,
             width_mm,
             length_mm,
             height_mm,
@@ -694,7 +749,10 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
 
     // 4. 3-wall partial sleeve (only if NOT a tray)
     if h_walls.len() == 3 {
-        let adj_w = pick_sleeve_adj(&h_walls, true).unwrap_or(bw);
+        let (adj_id, adj_w) = match pick_sleeve_adj(&h_walls, true) {
+            Some((id, w)) => (Some(id), w),
+            None => (None, bw),
+        };
         let (width_mm, length_mm, dir_to_dim) = if bw >= adj_w {
             (adj_w, bw, [DimAxis::Length, DimAxis::Height, DimAxis::Width])
         } else {
@@ -703,6 +761,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::SleeveHorizontal,
             base_face_id: Some(base_id),
+            third_dim_face_id: adj_id,
+            third_dim_is_vertical: false,
             width_mm,
             length_mm,
             height_mm: bh,
@@ -715,7 +775,10 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         };
     }
     if v_walls.len() == 3 {
-        let adj_h = pick_sleeve_adj(&v_walls, false).unwrap_or(bh);
+        let (adj_id, adj_h) = match pick_sleeve_adj(&v_walls, false) {
+            Some((id, h)) => (Some(id), h),
+            None => (None, bh),
+        };
         let (width_mm, length_mm, dir_to_dim) = if bh >= adj_h {
             (adj_h, bh, [DimAxis::Height, DimAxis::Length, DimAxis::Width])
         } else {
@@ -724,6 +787,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
         return ParametricAnalysis {
             topology: BoxTopology::SleeveVertical,
             base_face_id: Some(base_id),
+            third_dim_face_id: adj_id,
+            third_dim_is_vertical: true,
             width_mm,
             length_mm,
             height_mm: bw,
@@ -745,6 +810,8 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     ParametricAnalysis {
         topology: BoxTopology::FlatBase,
         base_face_id: Some(base_id),
+        third_dim_face_id: None,
+        third_dim_is_vertical: false,
         width_mm,
         length_mm,
         height_mm: 0.0,
@@ -2075,5 +2142,52 @@ mod tests {
             }
         }
         assert_eq!(checked_flaps, 4, "Should have verified all 4 corner dust flaps");
+    }
+
+    #[test]
+    fn test_inputs_always_match_principal_cotas_exact_on_asymmetric_mailer() {
+        // Reproduces exact real-world #150010 asymmetric wall depths:
+        // BASE = 202.1 x 315.0, A3 (left) = 61.9, A7 (right) = 60.4, top/bottom walls = 62.2
+        let mut doc = Document::new();
+        let w = 202.1;
+        let l = 315.0;
+        let h_left = 61.9;
+        let h_right = 60.4;
+        let h_tb = 62.2;
+        let xs = [0.0, h_left, h_left + w, 2.0 * h_left + w, 2.0 * h_left + 2.0 * w, 2.0 * h_left + 2.0 * w + h_right];
+
+        for i in 0..5 {
+            let x0 = xs[i];
+            let x1 = xs[i + 1];
+            let k = if i == 3 { StrokeKind::Fold } else { StrokeKind::Cut };
+            doc.add_segment(Vec2::new(x0, 0.0), Vec2::new(x1, 0.0), k, None, None);
+            doc.add_segment(Vec2::new(x0, l), Vec2::new(x1, l), k, None, None);
+        }
+        doc.add_segment(Vec2::new(xs[0], 0.0), Vec2::new(xs[0], l), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(xs[5], 0.0), Vec2::new(xs[5], l), StrokeKind::Cut, None, None);
+        for i in 1..5 {
+            doc.add_segment(Vec2::new(xs[i], 0.0), Vec2::new(xs[i], l), StrokeKind::Fold, None, None);
+        }
+        let bx0 = xs[3];
+        let bx1 = xs[4];
+        for (y0, y1) in [(l, l + h_tb), (0.0, -h_tb)] {
+            doc.add_segment(Vec2::new(bx0, y0), Vec2::new(bx0, y1), StrokeKind::Cut, None, None);
+            doc.add_segment(Vec2::new(bx0, y1), Vec2::new(bx1, y1), StrokeKind::Cut, None, None);
+            doc.add_segment(Vec2::new(bx1, y1), Vec2::new(bx1, y0), StrokeKind::Cut, None, None);
+        }
+
+        let base_pt = Vec2::new(0.5 * (bx0 + bx1), 0.5 * l);
+        let planar = build_planar_graph(&doc, Some(base_pt));
+        let analysis = analyze_dieline(&planar);
+        let cotas = crate::renderer_2d::collect_visible_auto_dims(
+            &planar,
+            crate::renderer_2d::DimsMode::Principales,
+            12.0,
+        );
+        let labels: Vec<String> = cotas.iter().map(|c| c.label.clone()).collect();
+        assert!(labels.contains(&format!("{:.1} mm", analysis.width_mm)), "Ancho {} not in {:?}", analysis.width_mm, labels);
+        assert!(labels.contains(&format!("{:.1} mm", analysis.length_mm)), "Largo {} not in {:?}", analysis.length_mm, labels);
+        assert!(labels.contains(&format!("{:.1} mm", analysis.height_mm)), "Alto {} not in {:?}", analysis.height_mm, labels);
+        assert!((analysis.height_mm - 61.9).abs() < 0.05, "Alto must match A3 cota 61.9, got {}", analysis.height_mm);
     }
 }

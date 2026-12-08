@@ -8882,16 +8882,18 @@ public class MapiHelper {{\n\
                     }
                 }
 
-                // Update baseline tracking so consecutive resizes keep working from the clean source
+                // Update baseline tracking so consecutive resizes keep working from the clean source,
+                // and ALWAYS populate the HUD inputs from the ACTUAL post-resize measured cotas!
                 if let Some(ref mut ps) = self.param_source {
                     ps.last_applied_revision = self.doc.revision;
                 }
-                self.param_topology = src.analysis.topology;
-                self.param_has_height = src.analysis.has_height;
-                self.param_w_buf = Self::format_param_mm(target_w);
-                self.param_l_buf = Self::format_param_mm(target_l);
-                self.param_h_buf = if src.analysis.has_height {
-                    Self::format_param_mm(target_h)
+                let post = parametric::analyze_dieline(&self.planar);
+                self.param_topology = post.topology;
+                self.param_has_height = post.has_height;
+                self.param_w_buf = Self::format_param_mm(post.width_mm);
+                self.param_l_buf = Self::format_param_mm(post.length_mm);
+                self.param_h_buf = if post.has_height {
+                    Self::format_param_mm(post.height_mm)
                 } else {
                     String::new()
                 };

@@ -138,78 +138,45 @@ pub fn collect_visible_auto_dims(
                     });
                 }
 
-                // Adjacent principal panel: pick the touching panel in the same band whose width
-                // matches the nominal 3rd dimension from `parametric::analyze_dieline` (so the
-                // green auto-cota ALWAYS matches the top-left Ancho/Largo/Alto input to 0.0 mm!),
-                // breaking ties in favor of the panel immediately to the RIGHT of BASE.
+                // 3rd principal dimension: ALWAYS use the exact face selected by
+                // `parametric::analyze_dieline` (Single Source of Truth) so the green auto-cota
+                // and the top-left `Ancho / Largo / Alto` inputs ALWAYS match to 0.0 mm!
                 let analysis = crate::parametric::analyze_dieline(planar);
-                let nominal_third = analysis.value_for(analysis.dir_to_dim[2]);
-                let mut best_adj: Option<(f64, bool, f64, usize, Vec2, Vec2)> = None; // (err_to_nominal, is_right, gap, id, min, max)
-                let mut best_any: Option<(f64, usize, Vec2, Vec2)> = None;
-                for f in &planar.faces {
-                    if f.id == base.id {
-                        continue;
-                    }
-                    let Some((fmin, fmax)) = face_poly_bounds(&f.polygon) else {
-                        continue;
-                    };
-                    let fw = fmax.x - fmin.x;
-                    let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
-                        && (fmax.y - bf_max.y).abs() < bh * 0.25
-                        && fw > bw * 0.14;
-                    if same_band {
-                        let is_right = fmin.x >= bf_max.x - 2.0;
-                        let is_left = fmax.x <= bf_min.x + 2.0;
-                        if is_right || is_left {
-                            let gap = if is_right {
-                                (fmin.x - bf_max.x).abs()
+                if let Some(tid) = analysis.third_dim_face_id {
+                    if let Some(tf) = planar.faces.iter().find(|f| f.id == tid) {
+                        if let Some((amin, amax)) = face_poly_bounds(&tf.polygon) {
+                            adj_id_drawn = Some(tid);
+                            if analysis.third_dim_is_vertical {
+                                let ah = amax.y - amin.y;
+                                if ah > 2.0 {
+                                    let x_v = amin.x + (amax.x - amin.x) * 0.22;
+                                    out.push(VisibleAutoDim {
+                                        p1: Vec2::new(x_v, amin.y),
+                                        p2: Vec2::new(x_v, amax.y),
+                                        ext1: None,
+                                        ext2: None,
+                                        label: format!("{ah:.1} mm"),
+                                        is_vertical: true,
+                                        is_overall: false,
+                                    });
+                                }
                             } else {
-                                (bf_min.x - fmax.x).abs()
-                            };
-                            if gap <= 4.0 {
-                                let err = if nominal_third > 1.0 {
-                                    (fw - nominal_third).abs()
-                                } else {
-                                    0.0
-                                };
-                                let better = match best_adj {
-                                    None => true,
-                                    Some((b_err, b_right, b_gap, _, _, _)) => {
-                                        if (err - b_err).abs() > 0.25 {
-                                            err < b_err
-                                        } else if is_right != b_right {
-                                            is_right
-                                        } else {
-                                            gap < b_gap
-                                        }
-                                    }
-                                };
-                                if better {
-                                    best_adj = Some((err, is_right, gap, f.id, fmin, fmax));
+                                let aw = amax.x - amin.x;
+                                if aw > 2.0 {
+                                    let y_h = bf_min.y + bh * 0.26;
+                                    out.push(VisibleAutoDim {
+                                        p1: Vec2::new(amin.x, y_h),
+                                        p2: Vec2::new(amax.x, y_h),
+                                        ext1: None,
+                                        ext2: None,
+                                        label: format!("{aw:.1} mm"),
+                                        is_vertical: false,
+                                        is_overall: false,
+                                    });
                                 }
                             }
                         }
-                        if (fw - bw).abs() > 1.5 && best_any.map_or(true, |(ba, _, _, _)| f.area_mm2 > ba) {
-                            best_any = Some((f.area_mm2, f.id, fmin, fmax));
-                        }
                     }
-                }
-                let chosen_adj = best_adj
-                    .map(|(_, _, _, id, amin, amax)| (id, amin, amax))
-                    .or_else(|| best_any.map(|(_, id, amin, amax)| (id, amin, amax)));
-                if let Some((aid, amin, amax)) = chosen_adj {
-                    adj_id_drawn = Some(aid);
-                    let aw = amax.x - amin.x;
-                    let y_h = bf_min.y + bh * 0.26;
-                    out.push(VisibleAutoDim {
-                        p1: Vec2::new(amin.x, y_h),
-                        p2: Vec2::new(amax.x, y_h),
-                        ext1: None,
-                        ext2: None,
-                        label: format!("{aw:.1} mm"),
-                        is_vertical: false,
-                        is_overall: false,
-                    });
                 }
             }
         }
