@@ -469,7 +469,7 @@ impl SpatialIndex {
         }
 
         // 2. Check X and Y axis alignment with other elements in the document
-        let align_tol = (tol * 0.72).max(0.15);
+        let align_tol = (tol * 0.85).max(0.20);
         let min_sep = (tol * 0.85).max(0.5);
         let mut best_dx = align_tol;
         let mut best_dy = align_tol;
@@ -499,8 +499,17 @@ impl SpatialIndex {
             }
         }
 
-        // Snap free cursor to triggered smart guide axes
+        // 3. Magnetic Illustrator-style snapping to triggered Smart Guides:
+        //    - Free cursor (`None`): snaps to virtual circle center, or to X/Y smart guide lines (and their intersection).
+        //    - Sliding along a segment (`OnSegment`): also snaps to an intersecting perpendicular smart guide!
         if snap.kind.is_none() {
+            if let Some((center, _)) = sg.circle_center {
+                if pt.dist(center) <= tol * 1.1 {
+                    snap.point = center;
+                    snap.kind = Some(SnapKind::Center);
+                    return (snap, sg);
+                }
+            }
             let mut snapped = false;
             if let Some((gx, _)) = sg.v_guide {
                 snap.point.x = gx;
@@ -512,6 +521,19 @@ impl SpatialIndex {
             }
             if snapped {
                 snap.kind = Some(SnapKind::SmartGuide);
+            }
+        } else if matches!(snap.kind, Some(SnapKind::Edge | SnapKind::Guide)) {
+            if let Some((gx, _)) = sg.v_guide {
+                if (snap.point.x - gx).abs() <= align_tol {
+                    snap.point.x = gx;
+                    snap.kind = Some(SnapKind::SmartGuide);
+                }
+            }
+            if let Some((gy, _)) = sg.h_guide {
+                if (snap.point.y - gy).abs() <= align_tol {
+                    snap.point.y = gy;
+                    snap.kind = Some(SnapKind::SmartGuide);
+                }
             }
         }
 

@@ -13918,7 +13918,15 @@ impl eframe::App for CadApp {
                         if let Some(sp) = ctx.input(|i| i.pointer.interact_pos()).or(self.last_screen_mouse) {
                             if draw_area_rect.contains(sp) {
                                 let raw = self.cam.screen_to_world(canvas_rect, sp);
-                                let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
+                                let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                                let snapped = if self.smart_guides_enabled {
+                                    self.spatial
+                                        .eval_smart_guides(&self.doc, base_snap, snap_tol_mm)
+                                        .0
+                                        .point
+                                } else {
+                                    base_snap.point
+                                };
                                 let mut handled = false;
                                 if let Some(Draft::PenBezier { nodes, drag, closed }) = &mut self.draft {
                                     // 1. Hit-test existing Bezier handles first
@@ -14442,7 +14450,15 @@ impl eframe::App for CadApp {
                             self.cam.zoom_at(canvas_rect, sp, factor);
                             self.status = format!("Zoom {:.0}%.", (self.cam.zoom / 2.2) * 100.0);
                         } else {
-                            let snapped = self.spatial.snap(&self.doc, raw, snap_tol_mm).point;
+                            let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
+                            let snapped = if self.smart_guides_enabled {
+                                self.spatial
+                                    .eval_smart_guides(&self.doc, base_snap, snap_tol_mm)
+                                    .0
+                                    .point
+                            } else {
+                                base_snap.point
+                            };
                             self.handle_canvas_click(raw, snapped, hit_tol_mm, ctrl, shift);
                             if self.pending_os_clipboard_sync {
                                 ctx.copy_text("TROQUELES_VICENTE_CLIPBOARD".to_owned());
