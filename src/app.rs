@@ -704,6 +704,7 @@ pub struct CadApp {
     pub recent_files: Vec<PathBuf>,
     pub show_pdf_modal: bool,
     pub pdf_page_mode: io_cad::PdfPageMode,
+    pub show_help_modal: bool,
     // Top-left Parametric Dimensions HUD (Ancho / Largo / Alto)
     pub param_w_buf: String,
     pub param_l_buf: String,
@@ -882,6 +883,7 @@ impl Default for CadApp {
             recent_files: templates::load_recent_files(),
             show_pdf_modal: false,
             pdf_page_mode: io_cad::PdfPageMode::Scale1to1,
+            show_help_modal: false,
             param_w_buf: String::new(),
             param_l_buf: String::new(),
             param_h_buf: String::new(),
@@ -9613,6 +9615,209 @@ public class MapiHelper {{\n\
             self.show_pdf_modal = open;
         }
 
+        if self.show_help_modal {
+            let mut open = self.show_help_modal;
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                open = false;
+            }
+            let light = self.light_mode;
+            let title_col = if light {
+                Color32::from_rgb(0x03, 0x69, 0xa1)
+            } else {
+                Color32::from_rgb(0x38, 0xbd, 0xf8)
+            };
+            let text_col = if light {
+                Color32::from_rgb(0x0f, 0x17, 0x2a)
+            } else {
+                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+            };
+            let muted_col = if light {
+                Color32::from_rgb(0x47, 0x55, 0x69)
+            } else {
+                Color32::from_rgb(0x94, 0xa3, 0xb8)
+            };
+            let key_bg = if light {
+                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+            } else {
+                Color32::from_rgb(0x1e, 0x29, 0x3b)
+            };
+            let card_bg = if light {
+                Color32::from_rgb(0xf8, 0xfa, 0xfc)
+            } else {
+                Color32::from_rgb(0x11, 0x18, 0x27)
+            };
+            let border_col = if light {
+                Color32::from_rgb(0xcb, 0xd5, 0xe1)
+            } else {
+                Color32::from_rgb(0x33, 0x41, 0x55)
+            };
+
+            egui::Window::new("Ayuda — Troqueles Vicente 2.0")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(720.0)
+                .default_height(560.0)
+                .anchor(Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        // About / Creator & Date banner
+                        egui::Frame::NONE
+                            .fill(card_bg)
+                            .stroke(Stroke::new(1.0_f32, border_col))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("Troqueles Vicente 2.0")
+                                                .strong()
+                                                .size(18.0)
+                                                .color(title_col),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Motor CAD 2D/3D nativo en Rust acelerado por GPU (eframe + egui + wgpu + rstar)",
+                                            )
+                                            .size(12.0)
+                                            .color(muted_col),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new("Creador: David Inglés")
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(text_col),
+                                            );
+                                            ui.label(
+                                                RichText::new("Fecha: Diciembre 2026 (v2.0)")
+                                                    .size(12.0)
+                                                    .color(muted_col),
+                                            );
+                                        });
+                                    });
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Atajos de teclado")
+                                .strong()
+                                .size(15.0)
+                                .color(title_col),
+                        );
+                        ui.separator();
+
+                        let shortcuts: [(&str, &str); 23] = [
+                            ("F1 / Tab / Enter", "Editar Ancho, Largo y Alto paramétricos arriba a la izq. (selecciona todo el texto)"),
+                            ("S", "Seleccionar · Tab alterna Azul (Corte) / Rojo (Hendido) · Ctrl+A selecciona todo"),
+                            ("G", "Mover · G×2 estirar extremo · G×3 prolongar · AltGr+G mover cota · Ctrl+Shift+S copias"),
+                            ("Shift + M", "Desplazar / Estirar por ventana (Stretch) manteniendo fijos los extremos externos"),
+                            ("M", "Acotar (cicla Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo)"),
+                            ("Shift + N", "Mover el número/etiqueta de la cota más cercana"),
+                            ("A", "Texto (clic para añadir o editar un texto existente)"),
+                            ("L", "Línea · L×2 curvar con manejadores · L→P perpendicular · Shift/rueda ortogonal"),
+                            ("P", "Pluma Bézier (Ctrl/Alt manejador individual) / Contorno paralelo"),
+                            ("N", "Lápiz a mano alzada · N×2 suavizar a spline · N×3 cerrar trazado"),
+                            ("C", "Formas: Rectángulo → C×2 Círculo → C×3 Triángulo → C×4 Estrella"),
+                            ("W", "Mediatriz: W guía → W×2 corte azul → W×3 hendido rojo"),
+                            ("O / Espacio", "Espejo (alterna Vertical / Horizontal o ángulo tecleado en grados)"),
+                            ("R", "Matriz / Array circular o lineal (rueda cambia copias, Ctrl 5°, Shift 1°)"),
+                            ("T", "Recorte inteligente (Trim) entre cruces"),
+                            ("I", "Intersección (prolonga y une dos trazos abiertos en su esquina)"),
+                            ("F", "Extender / recortar trazo hasta la primera colisión"),
+                            ("D / Supr", "Borrar selección o figura/cadena completa conectada (igual que clic con la goma)"),
+                            ("E", "Borrado parcial (arrastra un cuadro para borrar solo el tramo interior)"),
+                            ("Z / Shift+Z / Q", "Acercar al puntero / Alejar / Encuadrar todo el troquel"),
+                            ("Ctrl+Z / Ctrl+Y", "Deshacer / Rehacer"),
+                            ("Ctrl+C / X / V", "Copiar / Cortar con punto de referencia / Pegar (Ctrl+Espacio cambia cuadrante)"),
+                            ("Clic derecho", "Deseleccionar esquina viva / cancelar herramienta / arrastrar para mover lienzo"),
+                        ];
+
+                        egui::Grid::new("help_shortcuts_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 5.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (k, desc) in shortcuts {
+                                    egui::Frame::NONE
+                                        .fill(key_bg)
+                                        .stroke(Stroke::new(1.0_f32, border_col))
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::symmetric(7, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(k)
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(title_col),
+                                            );
+                                        });
+                                    ui.label(RichText::new(desc).size(12.0).color(text_col));
+                                    ui.end_row();
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Herramientas, funcionalidades y tips")
+                                .strong()
+                                .size(15.0)
+                                .color(title_col),
+                        );
+                        ui.separator();
+
+                        let tips: [(&str, &str); 7] = [
+                            (
+                                "Motor paramétrico (Ancho / Largo / Alto)",
+                                "Muestra las medidas reales de la BASE arriba a la izquierda. Pulsa F1, escribe la medida, salta con Tab y confirma con Enter (o usa la rueda del ratón). Conserva solapas de pegado rígidas, huecos/asas interiores, límites de solapas y pliegues a 45°.",
+                            ),
+                            (
+                                "Esquinas vivas (Radio, Chaflán 45° y Chaflán ángulo)",
+                                "Haz clic en el widget amarillo de cualquier esquina para seleccionarlo (puedes seleccionar varias esquinas). Usa las sub-herramientas en Opciones abajo o clic rueda para alternar Radio/Chaflán/Ángulo, teclea la medida + Enter o haz clic derecho para deseleccionar.",
+                            ),
+                            (
+                                "Acotar y cotas virtuales",
+                                "Con Acotar activo, pasa el puntero por cualquier área para ver sus cotas virtuales temporales en rosa pastel punteado. El botón 'Seleccionar cotas' también convierte las auto-cotas visibles en editables. En 'Principales' se muestran solo ancho, largo y alto.",
+                            ),
+                            (
+                                "Troquel de madera",
+                                "La tarjeta 'Troquel' añade el tablero de madera con esquinas R10, asa superior y taco de pinza. Las cotas generales lo ignoran para medir solo corte y hendido, y se reajusta automáticamente al parametrizar.",
+                            ),
+                            (
+                                "Cambiar piezas y Biblioteca 2D/3D",
+                                "El panel izquierdo añade muescas, pestañas, asas, ventanas, tiras de rasgado, solapas dobles o chaflanes sobre las áreas elegidas. La Biblioteca derecha incluye estuches, bandejas, B1 y modelos FEFCO plegables en 3D en tiempo real.",
+                            ),
+                            (
+                                "Técnico y limpieza",
+                                "El icono de cruz roja junto a Zoom elimina líneas solapadas/duplicadas. En 'Técnico' tienes El dibujante (recalcula cortes azules y hendidos rojos) y selección de BASE / Apoyo para el plegado 3D.",
+                            ),
+                            (
+                                "Exportación 1:1 mm, PDF y Recientes",
+                                "Exporta SVG y DXF a escala exacta 1:1 mm, o genera/envía PDF (1:1 o folio A4) con líneas continuas sólidas y cotas visibles. Los desplegables de Guardar y Recientes se navegan también con ↑↓, Tab y Enter.",
+                            ),
+                        ];
+
+                        for (title, body) in tips {
+                            egui::Frame::NONE
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0_f32, border_col))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(title).strong().size(13.0).color(text_col));
+                                    ui.label(RichText::new(body).size(12.0).color(muted_col));
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            self.show_help_modal = open;
+        }
+
         // --- MODAL: BASE DE DATOS DE TROQUELES (5 CATEGORÍAS) ---
         if self.show_catalog_modal {
             let mut open = self.show_catalog_modal;
@@ -11086,6 +11291,62 @@ impl eframe::App for CadApp {
                             self.status = "Técnico activo: elige una herramienta de análisis y limpieza abajo.".into();
                         }
                     }
+
+                    // Round '?' Ayuda button aligned at the far right of the toolbar row
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_open = self.show_help_modal;
+                        let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(56.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let p = ui.painter();
+                        let circle_center = Pos2::new(rect.center().x, rect.min.y + 22.0);
+                        let circle_r = 18.0_f32;
+                        let circle_bg = if is_open {
+                            Color32::from_rgb(0x02, 0x84, 0xc7)
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let circle_border = if is_open || hovered {
+                            Stroke::new(1.8_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.3_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
+                                },
+                            )
+                        };
+                        p.circle_filled(circle_center, circle_r, circle_bg);
+                        p.circle_stroke(circle_center, circle_r, circle_border);
+                        p.text(
+                            circle_center,
+                            Align2::CENTER_CENTER,
+                            "?",
+                            FontId::proportional(20.0),
+                            if is_open { Color32::WHITE } else { disp_accent },
+                        );
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 10.0),
+                            Align2::CENTER_CENTER,
+                            "Ayuda",
+                            FontId::proportional(12.0),
+                            if is_open || hovered { disp_accent } else { text_primary },
+                        );
+                        if resp
+                            .on_hover_text("Ayuda: atajos de teclado, herramientas, tips e información del creador")
+                            .clicked()
+                        {
+                            self.show_help_modal = !self.show_help_modal;
+                        }
+                    });
                     });
                 });
             });
@@ -11449,6 +11710,129 @@ impl eframe::App for CadApp {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing = EguiVec2::new(10.0, 5.0);
                         ui.horizontal_wrapped(|ui| {
+                            if self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty() {
+                                let n_corners = self
+                                    .live_corner_drag
+                                    .as_ref()
+                                    .map(|d| d.corners.len().max(1))
+                                    .unwrap_or_else(|| self.selected_live_corners.len());
+                                ui.label(
+                                    RichText::new(format!("Esquina viva ({n_corners})"))
+                                        .strong()
+                                        .size(15.0)
+                                        .color(Color32::from_rgb(0xf5, 0x9e, 0x0b)),
+                                );
+                                ui.separator();
+
+                                if opt_mode_btn(
+                                    ui,
+                                    "Radio",
+                                    self.live_corner_mode == LiveCornerMode::Fillet,
+                                    Color32::from_rgb(0x02, 0x84, 0xc7),
+                                ) {
+                                    self.live_corner_mode = LiveCornerMode::Fillet;
+                                    if let Some(drag) = &mut self.live_corner_drag {
+                                        drag.locked_length_mm = None;
+                                    }
+                                    self.status = "Esquina viva: RADIO activo. Arrastra el widget o escribe la medida + Enter.".into();
+                                }
+                                if opt_mode_btn(
+                                    ui,
+                                    "Chaflán 45°",
+                                    self.live_corner_mode == LiveCornerMode::Chamfer,
+                                    Color32::from_rgb(0xd9, 0x77, 0x06),
+                                ) {
+                                    self.live_corner_mode = LiveCornerMode::Chamfer;
+                                    if let Some(drag) = &mut self.live_corner_drag {
+                                        drag.locked_length_mm = None;
+                                    }
+                                    self.status = "Esquina viva: CHAFLÁN 45° activo. Arrastra el widget o escribe la medida + Enter.".into();
+                                }
+                                if opt_mode_btn(
+                                    ui,
+                                    "Chaflán ángulo",
+                                    self.live_corner_mode == LiveCornerMode::ChamferAngle,
+                                    Color32::from_rgb(0x93, 0x33, 0xea),
+                                ) {
+                                    self.live_corner_mode = LiveCornerMode::ChamferAngle;
+                                    if let Some(drag) = &mut self.live_corner_drag {
+                                        if drag.radius_mm >= 0.1 {
+                                            drag.locked_length_mm = Some(drag.radius_mm);
+                                        }
+                                    }
+                                    self.status = "Esquina viva: CHAFLÁN ÁNGULO activo. Ajusta el ángulo o gira el ratón.".into();
+                                }
+
+                                ui.separator();
+                                ui.label(RichText::new("Medida (mm):").size(12.5).strong().color(text_primary));
+                                let med_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.live_corner_input)
+                                        .desired_width(60.0)
+                                        .font(FontId::proportional(13.0))
+                                        .hint_text("ej: 10"),
+                                );
+                                let mut do_apply_corner = med_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter));
+
+                                if self.live_corner_mode == LiveCornerMode::ChamferAngle {
+                                    ui.label(RichText::new("Ángulo:").size(12.5).strong().color(text_primary));
+                                    for deg in [30.0_f64, 45.0, 60.0] {
+                                        let active_deg = (self.live_corner_angle_deg - deg).abs() < 1.0;
+                                        if opt_mode_btn(
+                                            ui,
+                                            &format!("{deg:.0}°"),
+                                            active_deg,
+                                            Color32::from_rgb(0x7c, 0x3a, 0xed),
+                                        ) {
+                                            self.live_corner_angle_deg = deg;
+                                        }
+                                    }
+                                }
+
+                                if opt_action_btn(ui, "Aplicar", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                    do_apply_corner = true;
+                                }
+                                if do_apply_corner {
+                                    let val_opt = self
+                                        .live_corner_input
+                                        .trim()
+                                        .replace(',', ".")
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v >= 0.1)
+                                        .or_else(|| {
+                                            self.live_corner_drag
+                                                .as_ref()
+                                                .map(|d| d.radius_mm)
+                                                .filter(|v| *v >= 0.1)
+                                        });
+                                    if let Some(val) = val_opt {
+                                        let corners = if let Some(drag) = self.live_corner_drag.take() {
+                                            if drag.corners.is_empty() {
+                                                vec![drag.anchor]
+                                            } else {
+                                                drag.corners
+                                            }
+                                        } else {
+                                            self.selected_live_corners.clone()
+                                        };
+                                        let mode = self.live_corner_mode;
+                                        let ang = self.live_corner_angle_deg;
+                                        self.apply_live_corners(&corners, val, mode, ang);
+                                        self.selected_live_corners.clear();
+                                        self.live_corner_input.clear();
+                                    } else {
+                                        self.status = "Introduce una medida en mm (ej: 10) o arrastra el widget.".into();
+                                    }
+                                }
+
+                                if opt_action_btn(ui, "Deseleccionar (Clic der.)", Color32::from_rgb(0xef, 0x44, 0x44)) {
+                                    self.live_corner_drag = None;
+                                    self.selected_live_corners.clear();
+                                    self.live_corner_input.clear();
+                                    self.status = "Esquina viva deseleccionada.".into();
+                                }
+                            } else {
                             let tool_title_col = if light { darken_for_light(self.tool.accent()) } else { self.tool.accent() };
                             ui.label(RichText::new(self.tool.label()).strong().size(15.0).color(tool_title_col));
                     ui.separator();
@@ -12791,6 +13175,7 @@ impl eframe::App for CadApp {
                         }
                         _ => {}
                     }
+                            }
                         });
                     });
             });
@@ -13184,9 +13569,14 @@ impl eframe::App for CadApp {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
                 }
 
-                // Quick Right-Click: keep placed dimensions in-place / release active draft / release tool to Select / re-pick last tool
+                // Quick Right-Click: deselect live corner / keep placed dimensions in-place / release active draft / release tool to Select / re-pick last tool
                 if response.clicked_by(egui::PointerButton::Secondary) {
-                    if self.picking_base {
+                    if self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty() {
+                        self.live_corner_drag = None;
+                        self.selected_live_corners.clear();
+                        self.live_corner_input.clear();
+                        self.status = "Esquina viva deseleccionada.".into();
+                    } else if self.picking_base {
                         self.picking_base = false;
                         self.status = "Selección de Base cancelada.".into();
                     } else if self.parts.picking_face {
