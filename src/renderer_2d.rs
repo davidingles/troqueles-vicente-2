@@ -138,8 +138,13 @@ pub fn collect_visible_auto_dims(
                     });
                 }
 
-                // Adjacent principal panel (prefer immediately to the RIGHT of BASE)
-                let mut best_right: Option<(f64, usize, Vec2, Vec2)> = None;
+                // Adjacent principal panel: pick the touching panel in the same band whose width
+                // matches the nominal 3rd dimension from `parametric::analyze_dieline` (so the
+                // green auto-cota ALWAYS matches the top-left Ancho/Largo/Alto input to 0.0 mm!),
+                // breaking ties in favor of the panel immediately to the RIGHT of BASE.
+                let analysis = crate::parametric::analyze_dieline(planar);
+                let nominal_third = analysis.value_for(analysis.dir_to_dim[2]);
+                let mut best_adj: Option<(f64, bool, f64, usize, Vec2, Vec2)> = None; // (err_to_nominal, is_right, gap, id, min, max)
                 let mut best_any: Option<(f64, usize, Vec2, Vec2)> = None;
                 for f in &planar.faces {
                     if f.id == base.id {
@@ -151,21 +156,48 @@ pub fn collect_visible_auto_dims(
                     let fw = fmax.x - fmin.x;
                     let same_band = (fmin.y - bf_min.y).abs() < bh * 0.25
                         && (fmax.y - bf_max.y).abs() < bh * 0.25
-                        && (fw - bw).abs() > 1.5
-                        && fw > bw * 0.18;
+                        && fw > bw * 0.14;
                     if same_band {
-                        if fmin.x >= bf_max.x - 2.0 {
-                            let gap = (fmin.x - bf_max.x).abs();
-                            if best_right.map_or(true, |(bg, _, _, _)| gap < bg) {
-                                best_right = Some((gap, f.id, fmin, fmax));
+                        let is_right = fmin.x >= bf_max.x - 2.0;
+                        let is_left = fmax.x <= bf_min.x + 2.0;
+                        if is_right || is_left {
+                            let gap = if is_right {
+                                (fmin.x - bf_max.x).abs()
+                            } else {
+                                (bf_min.x - fmax.x).abs()
+                            };
+                            if gap <= 4.0 {
+                                let err = if nominal_third > 1.0 {
+                                    (fw - nominal_third).abs()
+                                } else {
+                                    0.0
+                                };
+                                let better = match best_adj {
+                                    None => true,
+                                    Some((b_err, b_right, b_gap, _, _, _)) => {
+                                        if (err - b_err).abs() > 0.25 {
+                                            err < b_err
+                                        } else if is_right != b_right {
+                                            is_right
+                                        } else {
+                                            gap < b_gap
+                                        }
+                                    }
+                                };
+                                if better {
+                                    best_adj = Some((err, is_right, gap, f.id, fmin, fmax));
+                                }
                             }
                         }
-                        if best_any.map_or(true, |(ba, _, _, _)| f.area_mm2 > ba) {
+                        if (fw - bw).abs() > 1.5 && best_any.map_or(true, |(ba, _, _, _)| f.area_mm2 > ba) {
                             best_any = Some((f.area_mm2, f.id, fmin, fmax));
                         }
                     }
                 }
-                if let Some((_, aid, amin, amax)) = best_right.or(best_any) {
+                let chosen_adj = best_adj
+                    .map(|(_, _, _, id, amin, amax)| (id, amin, amax))
+                    .or_else(|| best_any.map(|(_, id, amin, amax)| (id, amin, amax)));
+                if let Some((aid, amin, amax)) = chosen_adj {
                     adj_id_drawn = Some(aid);
                     let aw = amax.x - amin.x;
                     let y_h = bf_min.y + bh * 0.26;
