@@ -14087,6 +14087,17 @@ impl eframe::App for CadApp {
                     self.dims_mode,
                     self.dims_font_size,
                 );
+                if self.tool == Tool::Dimension && self.mouse_over_canvas {
+                    renderer_2d::draw_dimension_hover_area_overlay(
+                        &painter,
+                        canvas_rect,
+                        &self.cam,
+                        &self.planar,
+                        self.last_world_mouse,
+                        self.light_canvas,
+                        self.dims_font_size,
+                    );
+                }
                 {
                     let mut hover_faces: Vec<usize> = if let Some(hk) = self.parts.hover_kind {
                         if !self.parts.selected_face_centroids.is_empty() {
@@ -14431,10 +14442,47 @@ impl eframe::App for CadApp {
                     let w_id = egui::Id::new("hud_param_ancho_input");
                     let l_id = egui::Id::new("hud_param_largo_input");
                     let h_id = egui::Id::new("hud_param_alto_input");
-                    let any_param_focused = ctx.memory(|m| {
-                        m.has_focus(w_id) || m.has_focus(l_id) || m.has_focus(h_id)
+                    let (w_focused, l_focused, h_focused) = ctx.memory(|m| {
+                        (m.has_focus(w_id), m.has_focus(l_id), m.has_focus(h_id))
                     });
+                    let any_param_focused = w_focused || l_focused || h_focused;
                     self.sync_parametric_hud_if_needed(any_param_focused);
+
+                    let has_dieline = self.param_topology != BoxTopology::Empty;
+                    let has_height = has_dieline && self.param_has_height;
+                    let mut target_focus: Option<egui::Id> = None;
+                    let mut release_focus = false;
+
+                    // F1: focus first input ("Ancho") and select all text for instant editing
+                    if has_dieline && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1)) {
+                        target_focus = Some(w_id);
+                    } else if any_param_focused {
+                        let (tab_fwd, tab_rev, esc) = ctx.input_mut(|i| {
+                            let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                            let rev = i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+                            let fwd = i.consume_key(egui::Modifiers::NONE, Key::Tab);
+                            (fwd, rev, esc)
+                        });
+                        if esc {
+                            release_focus = true;
+                        } else if tab_fwd {
+                            target_focus = Some(if w_focused {
+                                l_id
+                            } else if l_focused {
+                                if has_height { h_id } else { w_id }
+                            } else {
+                                w_id
+                            });
+                        } else if tab_rev {
+                            target_focus = Some(if w_focused {
+                                if has_height { h_id } else { l_id }
+                            } else if l_focused {
+                                w_id
+                            } else {
+                                l_id
+                            });
+                        }
+                    }
 
                     let hud_anchor = Pos2::new(
                         canvas_rect.min.x + RULER_SIZE + 10.0,
@@ -14455,7 +14503,6 @@ impl eframe::App for CadApp {
                     } else {
                         Color32::from_rgb(0x94, 0xa3, 0xb8)
                     };
-                    let has_dieline = self.param_topology != BoxTopology::Empty;
                     let mut trigger_param_apply = false;
 
                     egui::Area::new(egui::Id::new("canvas_2d_parametric_dims_hud"))
@@ -14484,15 +14531,34 @@ impl eframe::App for CadApp {
                                                     .strong()
                                                     .color(if enabled { col } else { h_muted }),
                                             );
-                                            let resp = ui.add_enabled(
-                                                enabled,
+                                            let out = ui.add_enabled_ui(enabled, |ui| {
                                                 egui::TextEdit::singleline(buf)
                                                     .id(id)
                                                     .desired_width(54.0)
                                                     .font(FontId::proportional(13.0))
-                                                    .hint_text("—"),
-                                            );
+                                                    .hint_text("—")
+                                                    .show(ui)
+                                            }).inner;
+                                            let resp = out.response;
                                             if enabled {
+                                                let wants_select_all = target_focus == Some(id) || resp.gained_focus();
+                                                if target_focus == Some(id) {
+                                                    resp.request_focus();
+                                                }
+                                                if wants_select_all {
+                                                    let mut state = out.state;
+                                                    let end = egui::text::CCursor::new(buf.chars().count());
+                                                    state.cursor.set_char_range(Some(
+                                                        egui::text::CCursorRange::two(
+                                                            egui::text::CCursor::new(0),
+                                                            end,
+                                                        ),
+                                                    ));
+                                                    state.store(ctx, id);
+                                                }
+                                                if release_focus && resp.has_focus() {
+                                                    resp.surrender_focus();
+                                                }
                                                 if resp.lost_focus()
                                                     && ui.input(|i| i.key_pressed(Key::Enter))
                                                 {
@@ -14557,10 +14623,10 @@ impl eframe::App for CadApp {
                                             h_col,
                                             h_id,
                                             &mut self.param_h_buf,
-                                            has_dieline && self.param_has_height,
+                                            has_height,
                                         );
                                         let tip = format!(
-                                            "{} · Escribe la medida (mm) y pulsa Enter o usa la rueda del ratón para transformar paramétricamente",
+                                            "{} · Pulsa F1 para editar · Tab para cambiar de campo · Enter o rueda del ratón para aplicar",
                                             self.param_topology.label_es()
                                         );
                                         r_w.on_hover_text(&tip);
@@ -14571,10 +14637,10 @@ impl eframe::App for CadApp {
 
                                         if has_dieline {
                                             let ok_btn = egui::Button::new(
-                                                RichText::new("✓").size(12.5).strong().color(Color32::WHITE),
+                                                RichText::new("OK").size(11.5).strong().color(Color32::WHITE),
                                             )
                                             .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
-                                            .min_size(EguiVec2::new(24.0, 22.0));
+                                            .min_size(EguiVec2::new(28.0, 22.0));
                                             if ui
                                                 .add(ok_btn)
                                                 .on_hover_text("Aplicar transformación paramétrica (Enter)")

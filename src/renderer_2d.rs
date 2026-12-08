@@ -1710,3 +1710,124 @@ pub fn draw_parts_highlight_overlay(
         }
     }
 }
+
+/// Renders discreet temporary pastel-pink dotted virtual dimensions (width & height)
+/// inside the planar area currently hovered by the mouse when `Tool::Dimension` ("Acotar") is active.
+pub fn draw_dimension_hover_area_overlay(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    planar: &PlanarGraph,
+    world_mouse: Vec2,
+    light_canvas: bool,
+    dims_size: f32,
+) {
+    let Some(fid) = planar.face_at_point(world_mouse) else {
+        return;
+    };
+    let Some(face) = planar.faces.iter().find(|f| f.id == fid) else {
+        return;
+    };
+    let Some((fmin, fmax)) = face_poly_bounds(&face.polygon) else {
+        return;
+    };
+
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+
+    let (tint_col, line_col, text_col) = if light_canvas {
+        (
+            Color32::from_rgba_unmultiplied(0xf4, 0x72, 0xb6, 22),
+            Color32::from_rgba_unmultiplied(0xdb, 0x27, 0x77, 195),
+            Color32::from_rgb(0xbe, 0x18, 0x5d),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0xf9, 0xa8, 0xd4, 15),
+            Color32::from_rgba_unmultiplied(0xf9, 0xa8, 0xd4, 215),
+            Color32::from_rgb(0xfb, 0xcf, 0xe8),
+        )
+    };
+
+    // Subtle pastel-pink tint on the hovered area
+    let pts: Vec<Pos2> = face
+        .polygon
+        .iter()
+        .map(|&v| cam.world_to_screen(canvas_rect, v))
+        .collect();
+    if pts.len() >= 3 {
+        draw_filled_polygon(&p, &pts, tint_col);
+    }
+
+    let dotted_stroke = Stroke::new(1.15_f32, line_col);
+    let arrow_len = 6.5_f32;
+    let arrow_w = 2.4_f32;
+    let font_sz = (dims_size * 0.94).clamp(10.0, 18.0);
+
+    let draw_virtual_dim = |sa: Pos2, sb: Pos2, label: String, label_pos: Pos2, align: Align2| {
+        draw_dashed_line(&p, sa, sb, dotted_stroke, 2.4, 3.4);
+        let delta = sb - sa;
+        let len_px = delta.length();
+        if len_px > arrow_len * 2.4 {
+            let u = delta / len_px;
+            let perp = EguiVec2::new(-u.y, u.x);
+            let a_base = sa + u * arrow_len;
+            p.add(egui::Shape::convex_polygon(
+                vec![sa, a_base + perp * arrow_w, a_base - perp * arrow_w],
+                line_col,
+                Stroke::NONE,
+            ));
+            let b_base = sb - u * arrow_len;
+            p.add(egui::Shape::convex_polygon(
+                vec![sb, b_base + perp * arrow_w, b_base - perp * arrow_w],
+                line_col,
+                Stroke::NONE,
+            ));
+        }
+        p.text(
+            label_pos,
+            align,
+            label,
+            FontId::proportional(font_sz),
+            text_col,
+        );
+    };
+
+    let fw = fmax.x - fmin.x;
+    let fh = fmax.y - fmin.y;
+
+    // Horizontal virtual width dimension (offset slightly from center & auto-dims)
+    if fw > 1.0 {
+        let y_h = fmin.y + fh * 0.34;
+        let sa = cam.world_to_screen(canvas_rect, Vec2::new(fmin.x, y_h));
+        let sb = cam.world_to_screen(canvas_rect, Vec2::new(fmax.x, y_h));
+        if sa.distance(sb) >= 18.0 {
+            draw_virtual_dim(
+                sa,
+                sb,
+                format!("{fw:.1} mm"),
+                Pos2::new((sa.x + sb.x) * 0.5, sa.y - 3.0),
+                Align2::CENTER_BOTTOM,
+            );
+        }
+    }
+
+    // Vertical virtual height dimension
+    if fh > 1.0 {
+        let x_v = fmin.x + fw * 0.30;
+        let sa = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmin.y));
+        let sb = cam.world_to_screen(canvas_rect, Vec2::new(x_v, fmax.y));
+        if sa.distance(sb) >= 18.0 {
+            draw_virtual_dim(
+                sa,
+                sb,
+                format!("{fh:.1} mm"),
+                Pos2::new(sa.x + 4.0, (sa.y + sb.y) * 0.5),
+                Align2::LEFT_CENTER,
+            );
+        }
+    }
+}
