@@ -13,6 +13,7 @@ use crate::model::{
     BezierPath, Camera2D, Dimension, DimensionKind, Document, Guide, GuideOrientation, Segment,
     StrokeKind, TextItem, Vec2,
 };
+use crate::parametric::{self, BoxTopology, ParametricSource};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
@@ -703,6 +704,15 @@ pub struct CadApp {
     pub recent_files: Vec<PathBuf>,
     pub show_pdf_modal: bool,
     pub pdf_page_mode: io_cad::PdfPageMode,
+    // Top-left Parametric Dimensions HUD (Ancho / Largo / Alto)
+    pub param_w_buf: String,
+    pub param_l_buf: String,
+    pub param_h_buf: String,
+    pub param_synced_rev: u64,
+    pub param_synced_base: Option<usize>,
+    pub param_source: Option<ParametricSource>,
+    pub param_topology: BoxTopology,
+    pub param_has_height: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,6 +882,14 @@ impl Default for CadApp {
             recent_files: templates::load_recent_files(),
             show_pdf_modal: false,
             pdf_page_mode: io_cad::PdfPageMode::Scale1to1,
+            param_w_buf: String::new(),
+            param_l_buf: String::new(),
+            param_h_buf: String::new(),
+            param_synced_rev: u64::MAX,
+            param_synced_base: None,
+            param_source: None,
+            param_topology: BoxTopology::Empty,
+            param_has_height: false,
         }
     }
 }
@@ -8723,6 +8741,184 @@ public class MapiHelper {{\n\
         }
     }
 
+    fn format_param_mm(v: f64) -> String {
+        if !v.is_finite() || v <= 0.05 {
+            return String::new();
+        }
+        let rounded = (v * 10.0).round() / 10.0;
+        if (rounded - rounded.round()).abs() < 1e-4 {
+            format!("{:.0}", rounded.round())
+        } else {
+            format!("{rounded:.1}")
+        }
+    }
+
+    fn parse_param_mm(s: &str) -> Option<f64> {
+        let cleaned = s.trim().replace(',', ".");
+        let v = cleaned.parse::<f64>().ok()?;
+        if v.is_finite() && v >= 5.0 && v <= 50000.0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// Keeps the top-left `Ancho / Largo / Alto` inputs synchronized with the current BASE/dieline
+    /// whenever the document or BASE face changes externally (drawing, loading, stretching, undo/redo).
+    fn sync_parametric_hud_if_needed(&mut self, any_focused: bool) {
+        // If user edited the document manually (or undid/redid), discard the stored parametric baseline
+        // so the next parametric edit starts cleanly from the modified geometry.
+        if let Some(ref src) = self.param_source {
+            if src.last_applied_revision != self.doc.revision
+                || src.planar.base_face_id != self.planar.base_face_id
+            {
+                self.param_source = None;
+            }
+        }
+
+        if self.param_synced_rev == self.planar.revision
+            && self.param_synced_base == self.planar.base_face_id
+        {
+            return;
+        }
+        if any_focused {
+            return;
+        }
+
+        let analysis = parametric::analyze_dieline(&self.planar);
+        self.param_topology = analysis.topology;
+        self.param_has_height = analysis.has_height;
+        if analysis.topology == BoxTopology::Empty {
+            self.param_w_buf.clear();
+            self.param_l_buf.clear();
+            self.param_h_buf.clear();
+        } else if self.param_source.is_none() {
+            self.param_w_buf = Self::format_param_mm(analysis.width_mm);
+            self.param_l_buf = Self::format_param_mm(analysis.length_mm);
+            self.param_h_buf = if analysis.has_height {
+                Self::format_param_mm(analysis.height_mm)
+            } else {
+                String::new()
+            };
+        }
+        self.param_synced_rev = self.planar.revision;
+        self.param_synced_base = self.planar.base_face_id;
+    }
+
+    /// Applies the parametric transformation from the top-left `Ancho / Largo / Alto` HUD inputs.
+    fn apply_parametric_hud_dimensions(&mut self) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+
+        // Capture a clean pre-parametric baseline on the first resize of the current geometry
+        if self.param_source.is_none() {
+            let analysis = parametric::analyze_dieline(&self.planar);
+            if analysis.topology == BoxTopology::Empty {
+                self.status = "No hay ningún troquel en el lienzo para parametrizar.".into();
+                return;
+            }
+            let had_dieboard = self.dieboard_group_id.map_or(false, |gid| {
+                self.doc.segments.iter().any(|s| s.group_id == Some(gid))
+            }) || self.doc.segments.iter().any(crate::planar::is_dieboard_segment);
+            self.param_source = Some(ParametricSource {
+                snapshot: self.doc.snapshot(),
+                planar: self.planar.clone(),
+                analysis,
+                dieboard_group_id: self.dieboard_group_id,
+                had_dieboard,
+                last_applied_revision: self.doc.revision,
+            });
+        }
+
+        let Some(src) = self.param_source.clone() else {
+            return;
+        };
+        let orig_w = src.analysis.width_mm.max(5.0);
+        let orig_l = src.analysis.length_mm.max(5.0);
+        let orig_h = if src.analysis.has_height {
+            src.analysis.height_mm.max(5.0)
+        } else {
+            0.0
+        };
+
+        let target_w = Self::parse_param_mm(&self.param_w_buf).unwrap_or(orig_w);
+        let target_l = Self::parse_param_mm(&self.param_l_buf).unwrap_or(orig_l);
+        let target_h = if src.analysis.has_height {
+            Self::parse_param_mm(&self.param_h_buf).unwrap_or(orig_h)
+        } else {
+            0.0
+        };
+
+        match parametric::resize_document_parametric(&src, target_w, target_l, target_h) {
+            Ok(res) => {
+                self.doc.push_undo();
+                self.doc.segments = res.doc.segments;
+                self.doc.guides = res.doc.guides;
+                self.doc.bezier_paths = res.doc.bezier_paths;
+                self.doc.dimensions = res.doc.dimensions;
+                self.doc.fills = res.doc.fills;
+                self.doc.texts = res.doc.texts;
+                self.doc.next_id = res.doc.next_id;
+                if src.had_dieboard {
+                    self.dieboard_group_id = res.new_dieboard_group_id;
+                }
+                self.selected.clear();
+                self.draft = None;
+                self.doc.mark_changed();
+                self.spatial.ensure_fresh(&self.doc);
+
+                // Keep BASE face anchored on the exact mapped panel centroid after resizing
+                self.planar.revision = 0;
+                self.planar.ensure_updated_with_auto_base(
+                    &self.doc,
+                    res.mapped_base_centroid.or(self.preferred_base_pt),
+                    true,
+                );
+                if let Some(bid) = self.planar.base_face_id {
+                    if let Some(bf) = self.planar.faces.iter().find(|f| f.id == bid) {
+                        self.preferred_base_pt = Some(bf.centroid);
+                    }
+                }
+
+                // Update baseline tracking so consecutive resizes keep working from the clean source
+                if let Some(ref mut ps) = self.param_source {
+                    ps.last_applied_revision = self.doc.revision;
+                }
+                self.param_topology = src.analysis.topology;
+                self.param_has_height = src.analysis.has_height;
+                self.param_w_buf = Self::format_param_mm(target_w);
+                self.param_l_buf = Self::format_param_mm(target_l);
+                self.param_h_buf = if src.analysis.has_height {
+                    Self::format_param_mm(target_h)
+                } else {
+                    String::new()
+                };
+                self.param_synced_rev = self.planar.revision;
+                self.param_synced_base = self.planar.base_face_id;
+
+                self.status = if src.analysis.has_height {
+                    format!(
+                        "Paramétrico ({}): Ancho {:.1} × Largo {:.1} × Alto {:.1} mm.",
+                        src.analysis.topology.label_es(),
+                        target_w,
+                        target_l,
+                        target_h
+                    )
+                } else {
+                    format!(
+                        "Paramétrico ({}): Ancho {:.1} × Largo {:.1} mm.",
+                        src.analysis.topology.label_es(),
+                        target_w,
+                        target_l
+                    )
+                };
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
     fn apply_dieboard_template(&mut self) {
         let has_dieline = self
             .doc
@@ -10503,6 +10699,35 @@ impl eframe::App for CadApp {
 
                     // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
                     for &t in &all_tools {
+                        // Place "Limpiar solapadas" (red cross icon-only) immediately to the left of Zoom
+                        if t == Tool::Zoom {
+                            let red = Color32::from_rgb(0xef, 0x44, 0x44);
+                            let (c_rect, c_resp) = ui.allocate_exact_size(
+                                EguiVec2::new(38.0, 46.0),
+                                egui::Sense::click(),
+                            );
+                            let c_resp = c_resp.on_hover_text(
+                                "Limpiar solapadas — Elimina líneas duplicadas o superpuestas dejando un solo trazo",
+                            );
+                            let c_hov = c_resp.hovered();
+                            let cp = ui.painter();
+                            cp.rect_filled(c_rect, 6.0, if c_hov { btn_hover } else { btn_bg });
+                            cp.rect_stroke(
+                                c_rect,
+                                6.0,
+                                Stroke::new(
+                                    if c_hov { 1.4_f32 } else { 1.0_f32 },
+                                    if c_hov { red } else { btn_border },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            let ico_r = Rect::from_center_size(c_rect.center(), EguiVec2::splat(24.0));
+                            icons::draw_red_cross_icon(cp, ico_r);
+                            if c_resp.clicked() {
+                                self.action_clean_overlaps();
+                            }
+                        }
+
                         let is_active = self.tool == t
                             || (t == Tool::Rect && matches!(self.tool, Tool::Circle | Tool::Triangle | Tool::Star));
                         let accent = t.accent();
@@ -12283,44 +12508,7 @@ impl eframe::App for CadApp {
                             );
                         }
                         Tool::Tecnico => {
-                            // 1. Cruz Roja: Limpiar líneas superpuestas
-                            {
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    EguiVec2::new(112.0, 54.0),
-                                    egui::Sense::click(),
-                                );
-                                let hovered = resp.hovered();
-                                let red = Color32::from_rgb(0xef, 0x44, 0x44);
-                                let bg = if hovered { btn_hover } else { card_bg };
-                                let border = if hovered {
-                                    Stroke::new(1.5_f32, red)
-                                } else {
-                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 120))
-                                };
-                                let p = ui.painter();
-                                p.rect_filled(rect, 7.0, bg);
-                                p.rect_stroke(rect, 7.0, border, egui::StrokeKind::Inside);
-                                let ico_r = Rect::from_center_size(
-                                    Pos2::new(rect.center().x, rect.min.y + 19.0),
-                                    EguiVec2::splat(22.0),
-                                );
-                                icons::draw_red_cross_icon(p, ico_r);
-                                p.text(
-                                    Pos2::new(rect.center().x, rect.max.y - 10.0),
-                                    Align2::CENTER_CENTER,
-                                    "Limpiar solapadas",
-                                    FontId::proportional(11.0),
-                                    text_primary,
-                                );
-                                if resp
-                                    .on_hover_text("Analiza todos los trazos y elimina líneas duplicadas o superpuestas dejando solo un trazo")
-                                    .clicked()
-                                {
-                                    self.action_clean_overlaps();
-                                }
-                            }
-
-                            // 2. El dibujante: normaliza todo a azul (corte) y detecta automáticamente hendidos (rojo)
+                            // 1. El dibujante: normaliza todo a azul (corte) y detecta automáticamente hendidos (rojo)
                             {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     EguiVec2::new(104.0, 54.0),
@@ -14235,6 +14423,172 @@ impl eframe::App for CadApp {
                         });
                     if let Some((rot_cw, fh, fv)) = gizmo_action {
                         self.transform_dieline(rot_cw, fh, fv);
+                    }
+                }
+
+                // Top-Left Parametric Dimensions HUD inside the 2D canvas: Ancho / Largo / Alto
+                {
+                    let w_id = egui::Id::new("hud_param_ancho_input");
+                    let l_id = egui::Id::new("hud_param_largo_input");
+                    let h_id = egui::Id::new("hud_param_alto_input");
+                    let any_param_focused = ctx.memory(|m| {
+                        m.has_focus(w_id) || m.has_focus(l_id) || m.has_focus(h_id)
+                    });
+                    self.sync_parametric_hud_if_needed(any_param_focused);
+
+                    let hud_anchor = Pos2::new(
+                        canvas_rect.min.x + RULER_SIZE + 10.0,
+                        canvas_rect.min.y + RULER_SIZE + 10.0,
+                    );
+                    let h_bg = if self.light_canvas {
+                        Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 238)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 232)
+                    };
+                    let h_border = if self.light_canvas {
+                        Color32::from_rgb(0x94, 0xa3, 0xb8)
+                    } else {
+                        Color32::from_rgb(0x33, 0x41, 0x55)
+                    };
+                    let h_muted = if self.light_canvas {
+                        Color32::from_rgb(0x47, 0x55, 0x69)
+                    } else {
+                        Color32::from_rgb(0x94, 0xa3, 0xb8)
+                    };
+                    let has_dieline = self.param_topology != BoxTopology::Empty;
+                    let mut trigger_param_apply = false;
+
+                    egui::Area::new(egui::Id::new("canvas_2d_parametric_dims_hud"))
+                        .order(egui::Order::Middle)
+                        .pivot(Align2::LEFT_TOP)
+                        .fixed_pos(hud_anchor)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(h_bg)
+                                .stroke(Stroke::new(1.0_f32, h_border))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                                        let mut draw_field = |ui: &mut egui::Ui,
+                                                              label: &str,
+                                                              col: Color32,
+                                                              id: egui::Id,
+                                                              buf: &mut String,
+                                                              enabled: bool| {
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if enabled { col } else { h_muted }),
+                                            );
+                                            let resp = ui.add_enabled(
+                                                enabled,
+                                                egui::TextEdit::singleline(buf)
+                                                    .id(id)
+                                                    .desired_width(54.0)
+                                                    .font(FontId::proportional(13.0))
+                                                    .hint_text("—"),
+                                            );
+                                            if enabled {
+                                                if resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    trigger_param_apply = true;
+                                                }
+                                                // Mouse-wheel smooth adjustment when hovering field
+                                                if resp.hovered() {
+                                                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                                                    if scroll_y.abs() > 1.0 {
+                                                        let step = if ui.input(|i| i.modifiers.shift) {
+                                                            5.0
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        if let Some(cur) = Self::parse_param_mm(buf) {
+                                                            let next = (cur + if scroll_y > 0.0 { step } else { -step })
+                                                                .max(5.0);
+                                                            *buf = Self::format_param_mm(next);
+                                                            trigger_param_apply = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            resp
+                                        };
+
+                                        let w_col = if self.light_canvas {
+                                            Color32::from_rgb(0x03, 0x69, 0xa1)
+                                        } else {
+                                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                                        };
+                                        let l_col = if self.light_canvas {
+                                            Color32::from_rgb(0x15, 0x80, 0x3d)
+                                        } else {
+                                            Color32::from_rgb(0x4a, 0xde, 0x80)
+                                        };
+                                        let h_col = if self.light_canvas {
+                                            Color32::from_rgb(0xb4, 0x53, 0x09)
+                                        } else {
+                                            Color32::from_rgb(0xfb, 0xbf, 0x24)
+                                        };
+
+                                        let r_w = draw_field(
+                                            ui,
+                                            "Ancho:",
+                                            w_col,
+                                            w_id,
+                                            &mut self.param_w_buf,
+                                            has_dieline,
+                                        );
+                                        let r_l = draw_field(
+                                            ui,
+                                            "Largo:",
+                                            l_col,
+                                            l_id,
+                                            &mut self.param_l_buf,
+                                            has_dieline,
+                                        );
+                                        let r_h = draw_field(
+                                            ui,
+                                            "Alto:",
+                                            h_col,
+                                            h_id,
+                                            &mut self.param_h_buf,
+                                            has_dieline && self.param_has_height,
+                                        );
+                                        let tip = format!(
+                                            "{} · Escribe la medida (mm) y pulsa Enter o usa la rueda del ratón para transformar paramétricamente",
+                                            self.param_topology.label_es()
+                                        );
+                                        r_w.on_hover_text(&tip);
+                                        r_l.on_hover_text(&tip);
+                                        r_h.on_hover_text(&tip);
+
+                                        ui.label(RichText::new("mm").size(11.5).color(h_muted));
+
+                                        if has_dieline {
+                                            let ok_btn = egui::Button::new(
+                                                RichText::new("✓").size(12.5).strong().color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                                            .min_size(EguiVec2::new(24.0, 22.0));
+                                            if ui
+                                                .add(ok_btn)
+                                                .on_hover_text("Aplicar transformación paramétrica (Enter)")
+                                                .clicked()
+                                            {
+                                                trigger_param_apply = true;
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+
+                    if trigger_param_apply {
+                        self.apply_parametric_hud_dimensions();
                     }
                 }
 

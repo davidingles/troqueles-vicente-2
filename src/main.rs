@@ -7,6 +7,7 @@ mod icons;
 mod io_cad;
 mod library;
 mod model;
+mod parametric;
 mod parts;
 mod planar;
 mod renderer_2d;
