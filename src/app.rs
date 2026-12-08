@@ -13656,7 +13656,15 @@ impl eframe::App for CadApp {
                 // - In Draft::Move: toggles Parallel / Orthogonal mode (single or multi-selection!)
                 // - In Draft::StretchReady: toggles manual Orthogonal displacement without typing!
                 if !live_corner_active && response.clicked_by(egui::PointerButton::Middle) {
-                    if let Some(Draft::ClipboardPaste { quadrant }) = &mut self.draft {
+                    if self.tool == Tool::Zoom {
+                        let target = self.last_screen_mouse.unwrap_or_else(|| canvas_rect.center());
+                        self.cam.zoom_at(canvas_rect, target, 1.0 / 2.15);
+                        let span_mm = ((canvas_rect.width() as f64) / self.cam.zoom.max(0.05)).round();
+                        self.status = format!(
+                            "Zoom {:.0}% (~{span_mm:.0} mm visibles · Clic: acercar · Botón central / Shift+Z: alejar).",
+                            (self.cam.zoom / 2.2) * 100.0
+                        );
+                    } else if let Some(Draft::ClipboardPaste { quadrant }) = &mut self.draft {
                         *quadrant = (*quadrant + 1) % 4;
                         let q = *quadrant;
                         self.status = format!(

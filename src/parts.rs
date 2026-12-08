@@ -428,6 +428,429 @@ pub fn find_part_edge(
     }
 }
 
+/// Represents one side/flap pair for `Machos y hembras` (either horizontal top/bottom like #150010,
+/// or vertical left/right like a rotated mailer or tray).
+#[derive(Debug, Clone)]
+pub struct SideLockStrip {
+    pub macho_face_id: usize,
+    pub is_horizontal: bool,
+    /// Outward direction from `macho_face` (+1.0 for top/right, -1.0 for bottom/left).
+    pub outward_sign: f64,
+    /// Baseline coordinate of the flap's outer cut edge (Y if horizontal, X if vertical).
+    pub outer_edge_coord: f64,
+    /// Span `[lo, hi]` along the edge axis (X if horizontal, Y if vertical).
+    pub span_lo: f64,
+    pub span_hi: f64,
+    /// Optional receiving fold edge coordinate on BASE where female slots (hembras) are cut.
+    pub hembra_edge_coord: Option<f64>,
+    /// Direction pointing INTO the receiving BASE face (+1.0 or -1.0).
+    pub hembra_inward_sign: f64,
+    /// Existing female slot faces detected on this edge (removed before regenerating).
+    pub existing_hembra_faces: Vec<usize>,
+    /// True if existing machos/hembras were detected in the design.
+    pub detected_existing: bool,
+}
+
+impl SideLockStrip {
+    #[inline]
+    pub fn span_len(&self) -> f64 {
+        (self.span_hi - self.span_lo).max(10.0)
+    }
+}
+
+/// Checks if a face's outer edge already has stepped macho protrusions and returns
+/// `(has_stepped_machos, baseline_coord)`.
+fn detect_stepped_outer_edge(
+    face: &PlanarFace,
+    is_horizontal: bool,
+    outward_sign: f64,
+) -> (bool, f64) {
+    let extreme = if is_horizontal {
+        if outward_sign > 0.0 { face.bbox_max.y } else { face.bbox_min.y }
+    } else if outward_sign > 0.0 {
+        face.bbox_max.x
+    } else {
+        face.bbox_min.x
+    };
+    let n = face.polygon.len();
+    if n < 6 {
+        return (false, extreme);
+    }
+    // Collect coordinates of all edges parallel to the outer edge within 14 mm of `extreme`
+    let mut levels: Vec<(f64, f64)> = Vec::new(); // (coord, total_length)
+    for i in 0..n {
+        let a = face.polygon[i];
+        let b = face.polygon[(i + 1) % n];
+        let (is_par, coord, seg_len) = if is_horizontal {
+            ((a.y - b.y).abs() < 0.35, 0.5 * (a.y + b.y), (a.x - b.x).abs())
+        } else {
+            ((a.x - b.x).abs() < 0.35, 0.5 * (a.x + b.x), (a.y - b.y).abs())
+        };
+        if !is_par || seg_len < 3.0 {
+            continue;
+        }
+        let inward_dist = (extreme - coord) * outward_sign;
+        if inward_dist >= -0.35 && inward_dist <= 14.0 {
+            if let Some(entry) = levels.iter_mut().find(|(c, _)| (*c - coord).abs() < 0.6) {
+                entry.1 += seg_len;
+            } else {
+                levels.push((coord, seg_len));
+            }
+        }
+    }
+    if levels.len() >= 2 {
+        // Outer extreme level = macho tips; recessed level (1.2..12.0 mm inward) = flap baseline!
+        let mut recessed: Vec<(f64, f64)> = levels
+            .iter()
+            .copied()
+            .filter(|(c, _)| {
+                let d = (extreme - *c) * outward_sign;
+                d >= 1.2 && d <= 12.0
+            })
+            .collect();
+        recessed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((base_coord, _)) = recessed.first() {
+            return (true, *base_coord);
+        }
+    }
+    (false, extreme)
+}
+
+/// Scans `planar` for EXISTING machos & hembras (either horizontal top/bottom like #150010,
+/// or vertical left/right). Returns non-empty strips if existing locks are found.
+pub fn detect_existing_side_locks(planar: &PlanarGraph) -> Vec<SideLockStrip> {
+    if planar.faces.len() < 3 {
+        return Vec::new();
+    }
+    let Some(base) = planar
+        .base_face_id
+        .and_then(|id| planar.faces.iter().find(|f| f.id == id))
+        .or_else(|| {
+            planar.faces.iter().max_by(|a, b| {
+                a.area_mm2
+                    .partial_cmp(&b.area_mm2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+    else {
+        return Vec::new();
+    };
+
+    let bw = (base.bbox_max.x - base.bbox_min.x).max(1.0);
+    let bh = (base.bbox_max.y - base.bbox_min.y).max(1.0);
+    let mut strips: Vec<SideLockStrip> = Vec::new();
+
+    // 1. Look for small closed female slot faces (hembras) touching BASE's TOP or BOTTOM edge
+    let mut top_hembras: Vec<usize> = Vec::new();
+    let mut bot_hembras: Vec<usize> = Vec::new();
+    let mut left_hembras: Vec<usize> = Vec::new();
+    let mut right_hembras: Vec<usize> = Vec::new();
+
+    for f in &planar.faces {
+        if f.id == base.id || f.area_mm2 > base.area_mm2 * 0.12 {
+            continue;
+        }
+        let fw = f.bbox_max.x - f.bbox_min.x;
+        let fh = f.bbox_max.y - f.bbox_min.y;
+        // Horizontal slot touching BASE top or bottom edge
+        if fh <= 14.0
+            && fw >= 6.0
+            && fw <= bw * 0.48
+            && f.bbox_min.x >= base.bbox_min.x - 1.5
+            && f.bbox_max.x <= base.bbox_max.x + 1.5
+        {
+            if (f.bbox_max.y - base.bbox_max.y).abs() <= 2.5
+                || (f.bbox_min.y - base.bbox_max.y).abs() <= 2.5
+            {
+                top_hembras.push(f.id);
+            } else if (f.bbox_min.y - base.bbox_min.y).abs() <= 2.5
+                || (f.bbox_max.y - base.bbox_min.y).abs() <= 2.5
+            {
+                bot_hembras.push(f.id);
+            }
+        }
+        // Vertical slot touching BASE left or right edge
+        if fw <= 14.0
+            && fh >= 6.0
+            && fh <= bh * 0.48
+            && f.bbox_min.y >= base.bbox_min.y - 1.5
+            && f.bbox_max.y <= base.bbox_max.y + 1.5
+        {
+            if (f.bbox_min.x - base.bbox_min.x).abs() <= 2.5
+                || (f.bbox_max.x - base.bbox_min.x).abs() <= 2.5
+            {
+                left_hembras.push(f.id);
+            } else if (f.bbox_max.x - base.bbox_max.x).abs() <= 2.5
+                || (f.bbox_min.x - base.bbox_max.x).abs() <= 2.5
+            {
+                right_hembras.push(f.id);
+            }
+        }
+    }
+
+    // Helper: find outermost flap overlapping BASE on a given side (top/bottom/left/right)
+    let find_outer_flap = |is_horizontal: bool, outward_sign: f64| -> Option<&PlanarFace> {
+        let mut best: Option<&PlanarFace> = None;
+        for f in &planar.faces {
+            if f.id == base.id {
+                continue;
+            }
+            let fw = f.bbox_max.x - f.bbox_min.x;
+            let fh = f.bbox_max.y - f.bbox_min.y;
+            if is_horizontal {
+                let x_ov = f.bbox_max.x.min(base.bbox_max.x) - f.bbox_min.x.max(base.bbox_min.x);
+                if x_ov < bw * 0.55 || fh < 14.0 {
+                    continue;
+                }
+                if outward_sign > 0.0 && f.centroid.y > base.bbox_max.y {
+                    if best.map_or(true, |b| f.bbox_max.y > b.bbox_max.y) {
+                        best = Some(f);
+                    }
+                } else if outward_sign < 0.0 && f.centroid.y < base.bbox_min.y {
+                    if best.map_or(true, |b| f.bbox_min.y < b.bbox_min.y) {
+                        best = Some(f);
+                    }
+                }
+            } else {
+                let y_ov = f.bbox_max.y.min(base.bbox_max.y) - f.bbox_min.y.max(base.bbox_min.y);
+                if y_ov < bh * 0.55 || fw < 14.0 {
+                    continue;
+                }
+                if outward_sign > 0.0 && f.centroid.x > base.bbox_max.x {
+                    if best.map_or(true, |b| f.bbox_max.x > b.bbox_max.x) {
+                        best = Some(f);
+                    }
+                } else if outward_sign < 0.0 && f.centroid.x < base.bbox_min.x {
+                    if best.map_or(true, |b| f.bbox_min.x < b.bbox_min.x) {
+                        best = Some(f);
+                    }
+                }
+            }
+        }
+        best
+    };
+
+    // Build horizontal strips if top/bottom hembras or stepped machos exist
+    let top_flap = find_outer_flap(true, 1.0);
+    let bot_flap = find_outer_flap(true, -1.0);
+    let top_step = top_flap.map(|f| detect_stepped_outer_edge(f, true, 1.0));
+    let bot_step = bot_flap.map(|f| detect_stepped_outer_edge(f, true, -1.0));
+
+    if !top_hembras.is_empty()
+        || !bot_hembras.is_empty()
+        || top_step.is_some_and(|(s, _)| s)
+        || bot_step.is_some_and(|(s, _)| s)
+    {
+        if let (Some(tf), Some((_, base_y))) = (top_flap, top_step) {
+            strips.push(SideLockStrip {
+                macho_face_id: tf.id,
+                is_horizontal: true,
+                outward_sign: 1.0,
+                outer_edge_coord: base_y,
+                span_lo: tf.bbox_min.x.max(base.bbox_min.x),
+                span_hi: tf.bbox_max.x.min(base.bbox_max.x),
+                hembra_edge_coord: Some(base.bbox_max.y),
+                hembra_inward_sign: -1.0,
+                existing_hembra_faces: top_hembras,
+                detected_existing: true,
+            });
+        }
+        if let (Some(bf), Some((_, base_y))) = (bot_flap, bot_step) {
+            strips.push(SideLockStrip {
+                macho_face_id: bf.id,
+                is_horizontal: true,
+                outward_sign: -1.0,
+                outer_edge_coord: base_y,
+                span_lo: bf.bbox_min.x.max(base.bbox_min.x),
+                span_hi: bf.bbox_max.x.min(base.bbox_max.x),
+                hembra_edge_coord: Some(base.bbox_min.y),
+                hembra_inward_sign: 1.0,
+                existing_hembra_faces: bot_hembras,
+                detected_existing: true,
+            });
+        }
+        if !strips.is_empty() {
+            return strips;
+        }
+    }
+
+    // Build vertical strips if left/right hembras or stepped machos exist
+    let left_flap = find_outer_flap(false, -1.0);
+    let right_flap = find_outer_flap(false, 1.0);
+    let left_step = left_flap.map(|f| detect_stepped_outer_edge(f, false, -1.0));
+    let right_step = right_flap.map(|f| detect_stepped_outer_edge(f, false, 1.0));
+
+    if !left_hembras.is_empty()
+        || !right_hembras.is_empty()
+        || left_step.is_some_and(|(s, _)| s)
+        || right_step.is_some_and(|(s, _)| s)
+    {
+        if let (Some(lf), Some((_, base_x))) = (left_flap, left_step) {
+            strips.push(SideLockStrip {
+                macho_face_id: lf.id,
+                is_horizontal: false,
+                outward_sign: -1.0,
+                outer_edge_coord: base_x,
+                span_lo: lf.bbox_min.y.max(base.bbox_min.y),
+                span_hi: lf.bbox_max.y.min(base.bbox_max.y),
+                hembra_edge_coord: Some(base.bbox_min.x),
+                hembra_inward_sign: 1.0,
+                existing_hembra_faces: left_hembras,
+                detected_existing: true,
+            });
+        }
+        if let (Some(rf), Some((_, base_x))) = (right_flap, right_step) {
+            strips.push(SideLockStrip {
+                macho_face_id: rf.id,
+                is_horizontal: false,
+                outward_sign: 1.0,
+                outer_edge_coord: base_x,
+                span_lo: rf.bbox_min.y.max(base.bbox_min.y),
+                span_hi: rf.bbox_max.y.min(base.bbox_max.y),
+                hembra_edge_coord: Some(base.bbox_max.x),
+                hembra_inward_sign: -1.0,
+                existing_hembra_faces: right_hembras,
+                detected_existing: true,
+            });
+        }
+    }
+
+    strips
+}
+
+/// Resolves the target strip(s) for `PartKind::SideLocks` following the exact priority:
+/// 1. If the design ALREADY has machos & hembras, returns those so sliders modify them directly.
+/// 2. Otherwise, if the user selected 1+ face(s), builds strips on those selected face(s).
+/// 3. Otherwise, falls back to auto-detected symmetric lateral flaps around BASE.
+pub fn resolve_side_lock_strips(
+    planar: &PlanarGraph,
+    selected_centroids: &[Vec2],
+) -> Vec<SideLockStrip> {
+    // 1. Existing machos & hembras in the design take top priority!
+    let existing = detect_existing_side_locks(planar);
+    if !existing.is_empty() {
+        return existing;
+    }
+
+    let base = planar
+        .base_face_id
+        .and_then(|id| planar.faces.iter().find(|f| f.id == id))
+        .or_else(|| {
+            planar.faces.iter().max_by(|a, b| {
+                a.area_mm2
+                    .partial_cmp(&b.area_mm2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+
+    // 2. Use the user's selected face(s) if any!
+    if !selected_centroids.is_empty() {
+        let mut strips: Vec<SideLockStrip> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for &c in selected_centroids {
+            let Some(face) = resolve_target_face(planar, Some(c)) else {
+                continue;
+            };
+            if !seen_ids.insert(face.id) {
+                continue;
+            }
+            let Some(edge) = find_part_edge(planar, face, false, true) else {
+                continue;
+            };
+            let is_horizontal = (edge.a.y - edge.b.y).abs() <= (edge.a.x - edge.b.x).abs();
+            let (outward_sign, outer_edge_coord, span_lo, span_hi) = if is_horizontal {
+                let ey = 0.5 * (edge.a.y + edge.b.y);
+                let out_s = if ey >= face.centroid.y { 1.0 } else { -1.0 };
+                (out_s, ey, edge.a.x.min(edge.b.x), edge.a.x.max(edge.b.x))
+            } else {
+                let ex = 0.5 * (edge.a.x + edge.b.x);
+                let out_s = if ex >= face.centroid.x { 1.0 } else { -1.0 };
+                (out_s, ex, edge.a.y.min(edge.b.y), edge.a.y.max(edge.b.y))
+            };
+            let (hembra_edge_coord, hembra_inward_sign) = if let Some(b) = base {
+                if b.id != face.id {
+                    if is_horizontal {
+                        let x_ov = span_hi.min(b.bbox_max.x) - span_lo.max(b.bbox_min.x);
+                        if x_ov > 10.0 {
+                            if face.centroid.y >= b.centroid.y {
+                                (Some(b.bbox_max.y), -1.0)
+                            } else {
+                                (Some(b.bbox_min.y), 1.0)
+                            }
+                        } else {
+                            (None, 0.0)
+                        }
+                    } else {
+                        let y_ov = span_hi.min(b.bbox_max.y) - span_lo.max(b.bbox_min.y);
+                        if y_ov > 10.0 {
+                            if face.centroid.x >= b.centroid.x {
+                                (Some(b.bbox_max.x), -1.0)
+                            } else {
+                                (Some(b.bbox_min.x), 1.0)
+                            }
+                        } else {
+                            (None, 0.0)
+                        }
+                    }
+                } else {
+                    (None, 0.0)
+                }
+            } else {
+                (None, 0.0)
+            };
+            strips.push(SideLockStrip {
+                macho_face_id: face.id,
+                is_horizontal,
+                outward_sign,
+                outer_edge_coord,
+                span_lo,
+                span_hi,
+                hembra_edge_coord,
+                hembra_inward_sign,
+                existing_hembra_faces: Vec::new(),
+                detected_existing: false,
+            });
+        }
+        if !strips.is_empty() {
+            return strips;
+        }
+    }
+
+    // 3. Fallback: auto-detected symmetric lateral flaps around BASE
+    if let Some(t) = find_side_locks_targets(planar) {
+        let min_y = t.hl.bbox_min.y.max(t.hr.bbox_min.y);
+        let max_y = t.hl.bbox_max.y.min(t.hr.bbox_max.y);
+        return vec![
+            SideLockStrip {
+                macho_face_id: t.hl.id,
+                is_horizontal: false,
+                outward_sign: -1.0,
+                outer_edge_coord: t.hl.bbox_min.x,
+                span_lo: min_y,
+                span_hi: max_y,
+                hembra_edge_coord: Some(t.base.bbox_min.x),
+                hembra_inward_sign: 1.0,
+                existing_hembra_faces: Vec::new(),
+                detected_existing: false,
+            },
+            SideLockStrip {
+                macho_face_id: t.hr.id,
+                is_horizontal: false,
+                outward_sign: 1.0,
+                outer_edge_coord: t.hr.bbox_max.x,
+                span_lo: min_y,
+                span_hi: max_y,
+                hembra_edge_coord: Some(t.base.bbox_max.x),
+                hembra_inward_sign: -1.0,
+                existing_hembra_faces: Vec::new(),
+                detected_existing: false,
+            },
+        ];
+    }
+
+    Vec::new()
+}
+
 /// Identifies lateral flaps (left/right) attached via vertical hinges to the central base face.
 pub struct SideLocksTargets<'a> {
     pub base: &'a PlanarFace,
@@ -514,12 +937,26 @@ pub fn compute_part_settings(
     match kind {
         PartKind::Original | PartKind::TearStrip => return (p, lim),
         PartKind::SideLocks => {
-            let span = find_side_locks_targets(planar)
-                .map(|t| t.span_y)
-                .unwrap_or(100.0);
+            let sel: Vec<Vec2> = target_centroid.into_iter().collect();
+            let strips = resolve_side_lock_strips(planar, &sel);
+            let span = strips
+                .iter()
+                .map(|s| s.span_len())
+                .fold(f64::INFINITY, f64::min);
+            let span = if span.is_finite() { span } else { 100.0 };
             p.count = if (1..=3).contains(&p.count) { p.count } else { 2 };
             if raw.is_none() {
-                p.count = 2;
+                // Pre-fill count from detected existing hembras if available
+                let detected_count = strips
+                    .iter()
+                    .map(|s| s.existing_hembra_faces.len())
+                    .max()
+                    .unwrap_or(0);
+                p.count = if (1..=3).contains(&detected_count) {
+                    detected_count
+                } else {
+                    2
+                };
                 p.length = 36.0;
                 p.radius = 2.5;
                 p.depth = 3.8;
@@ -724,11 +1161,17 @@ pub fn affected_faces_for_hover(
     match kind {
         PartKind::Original => Vec::new(),
         PartKind::SideLocks => {
-            if let Some(t) = find_side_locks_targets(planar) {
-                vec![t.hl.id, t.hr.id, t.base.id]
-            } else {
-                Vec::new()
+            let sel: Vec<Vec2> = selected_centroid.into_iter().collect();
+            let strips = resolve_side_lock_strips(planar, &sel);
+            let mut ids: Vec<usize> = strips.iter().map(|s| s.macho_face_id).collect();
+            if strips.iter().any(|s| s.hembra_edge_coord.is_some()) {
+                if let Some(bid) = planar.base_face_id {
+                    if !ids.contains(&bid) {
+                        ids.push(bid);
+                    }
+                }
             }
+            ids
         }
         PartKind::DoubleFlaps => {
             let Some(face) = resolve_target_face(planar, selected_centroid) else {
@@ -805,6 +1248,59 @@ fn remove_cut_along_edge(doc: &mut Document, edge: &PartEdge, start: f64, end: f
                 id,
                 p1: edge.at(end, 0.0),
                 p2: edge.at(hi, 0.0),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+    }
+    doc.segments = new_segs;
+}
+
+/// Removes/clips any segment (Cut or Fold) on a horizontal line `y = y_line` overlapping `[x_lo, x_hi]`.
+fn remove_horizontal_segments(
+    doc: &mut Document,
+    y_line: f64,
+    x_lo: f64,
+    x_hi: f64,
+    kind_filter: Option<StrokeKind>,
+) {
+    let mut new_segs: Vec<Segment> = Vec::with_capacity(doc.segments.len() + 4);
+    let old = std::mem::take(&mut doc.segments);
+    for seg in old {
+        if let Some(kf) = kind_filter {
+            if seg.kind != kf {
+                new_segs.push(seg);
+                continue;
+            }
+        }
+        if (seg.p1.y - y_line).abs() > 0.35 || (seg.p2.y - y_line).abs() > 0.35 {
+            new_segs.push(seg);
+            continue;
+        }
+        let lo = seg.p1.x.min(seg.p2.x);
+        let hi = seg.p1.x.max(seg.p2.x);
+        if hi <= x_lo + 1e-4 || lo >= x_hi - 1e-4 {
+            new_segs.push(seg);
+            continue;
+        }
+        if lo < x_lo - 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: Vec2::new(lo, y_line),
+                p2: Vec2::new(x_lo, y_line),
+                kind: seg.kind,
+                stroke_color: seg.stroke_color,
+                group_id: seg.group_id,
+            });
+        }
+        if hi > x_hi + 1e-4 {
+            let id = doc.alloc_id();
+            new_segs.push(Segment {
+                id,
+                p1: Vec2::new(x_hi, y_line),
+                p2: Vec2::new(hi, y_line),
                 kind: seg.kind,
                 stroke_color: seg.stroke_color,
                 group_id: seg.group_id,
@@ -1109,118 +1605,319 @@ pub fn apply_single_part(
         }
 
         PartKind::SideLocks => {
-            let targets = find_side_locks_targets(&planar).ok_or(
-                "Esta variación requiere una caja o bandeja con solapas laterales a izquierda y derecha de la base.",
-            )?;
+            let sel_centroids: Vec<Vec2> = if !op.target_face_centroids.is_empty() {
+                op.target_face_centroids.clone()
+            } else {
+                op.target_face_centroid.into_iter().collect()
+            };
+            let strips = resolve_side_lock_strips(&planar, &sel_centroids);
+            if strips.is_empty() {
+                return Err(
+                    "No se encontraron machos y hembras existentes ni caras seleccionadas válidas. Selecciona un área con «Elegir área»."
+                        .into(),
+                );
+            }
 
-            let min_y = targets.hl.bbox_min.y.max(targets.hr.bbox_min.y);
-            let max_y = targets.hl.bbox_max.y.min(targets.hr.bbox_max.y);
-            let mid_y = (min_y + max_y) * 0.5;
             let count = params.count.clamp(1, 3);
             let len = params.length;
             let dist = params.distance;
             let depth = params.depth;
             let slot_w = 5.0_f64;
             let r = params.radius.clamp(0.0, (slot_w * 0.5).min(len * 0.25));
-
-            let mut centers = match count {
-                1 => vec![mid_y],
-                2 => vec![mid_y - dist * 0.5, mid_y + dist * 0.5],
-                _ => vec![mid_y - dist, mid_y, mid_y + dist],
-            };
-            centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-            // 1. Machos on left flap (HL) outer edge (x = hl.bbox_min.x)
-            let x_hl_outer = targets.hl.bbox_min.x;
-            let x_hl_protrude = x_hl_outer - depth;
             let taper = 1.5_f64.min(depth);
-            for &cy in &centers {
-                let yb = cy - len * 0.5;
-                let yt = cy + len * 0.5;
-                remove_vertical_segments(doc, x_hl_outer, yb - taper, yt + taper, Some(StrokeKind::Cut));
-                add_polyline(
-                    doc,
-                    &[
-                        Vec2::new(x_hl_outer, yb - taper),
-                        Vec2::new(x_hl_protrude, yb),
-                        Vec2::new(x_hl_protrude, yt),
-                        Vec2::new(x_hl_outer, yt + taper),
-                    ],
-                    StrokeKind::Cut,
-                    false,
-                );
+
+            let any_existing = strips.iter().any(|s| s.detected_existing);
+
+            for strip in &strips {
+                let mid = 0.5 * (strip.span_lo + strip.span_hi);
+                let span_avail = strip.span_len();
+                let eff_len = len.min((span_avail * 0.45).max(8.0));
+                let eff_dist = if count == 3 {
+                    dist.min(((span_avail - eff_len - 6.0) * 0.5).max(8.0))
+                } else {
+                    dist.min((span_avail - eff_len - 6.0).max(8.0))
+                };
+                let mut centers = match count {
+                    1 => vec![mid],
+                    2 => vec![mid - eff_dist * 0.5, mid + eff_dist * 0.5],
+                    _ => vec![mid - eff_dist, mid, mid + eff_dist],
+                };
+                centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+                // 1. Clean old stepped machos on the flap's outer edge band (if modifying existing)
+                //    and rebuild clean baseline + new machos!
+                if strip.is_horizontal {
+                    let y_base = strip.outer_edge_coord;
+                    let y_protrude = y_base + strip.outward_sign * depth;
+                    if strip.detected_existing {
+                        let band_lo = y_base.min(y_base + strip.outward_sign * 14.0) - 0.5;
+                        let band_hi = y_base.max(y_base + strip.outward_sign * 14.0) + 0.5;
+                        doc.segments.retain(|s| {
+                            if s.kind != StrokeKind::Cut {
+                                return true;
+                            }
+                            let in_y = s.p1.y >= band_lo
+                                && s.p1.y <= band_hi
+                                && s.p2.y >= band_lo
+                                && s.p2.y <= band_hi;
+                            let in_x = s.p1.x >= strip.span_lo - 0.8
+                                && s.p1.x <= strip.span_hi + 0.8
+                                && s.p2.x >= strip.span_lo - 0.8
+                                && s.p2.x <= strip.span_hi + 0.8;
+                            !(in_y && in_x)
+                        });
+                        // Restore full baseline cut edge
+                        add_polyline(
+                            doc,
+                            &[
+                                Vec2::new(strip.span_lo, y_base),
+                                Vec2::new(strip.span_hi, y_base),
+                            ],
+                            StrokeKind::Cut,
+                            false,
+                        );
+                    }
+                    for &cx in &centers {
+                        let xl = cx - eff_len * 0.5;
+                        let xr = cx + eff_len * 0.5;
+                        remove_horizontal_segments(
+                            doc,
+                            y_base,
+                            xl - taper,
+                            xr + taper,
+                            Some(StrokeKind::Cut),
+                        );
+                        add_polyline(
+                            doc,
+                            &[
+                                Vec2::new(xl - taper, y_base),
+                                Vec2::new(xl, y_protrude),
+                                Vec2::new(xr, y_protrude),
+                                Vec2::new(xr + taper, y_base),
+                            ],
+                            StrokeKind::Cut,
+                            false,
+                        );
+                    }
+
+                    // 2. Female slots (hembras) on BASE horizontal fold edge
+                    if let Some(y_fold) = strip.hembra_edge_coord {
+                        // Remove old hembra cutout segments if modifying existing
+                        for &hf_id in &strip.existing_hembra_faces {
+                            if let Some(hf) = planar.faces.iter().find(|f| f.id == hf_id) {
+                                doc.segments.retain(|s| {
+                                    if s.kind != StrokeKind::Cut {
+                                        return true;
+                                    }
+                                    let inside = s.p1.x >= hf.bbox_min.x - 0.5
+                                        && s.p1.x <= hf.bbox_max.x + 0.5
+                                        && s.p2.x >= hf.bbox_min.x - 0.5
+                                        && s.p2.x <= hf.bbox_max.x + 0.5
+                                        && s.p1.y >= hf.bbox_min.y - 0.5
+                                        && s.p1.y <= hf.bbox_max.y + 0.5
+                                        && s.p2.y >= hf.bbox_min.y - 0.5
+                                        && s.p2.y <= hf.bbox_max.y + 0.5;
+                                    !inside
+                                });
+                            }
+                        }
+                        if !strip.existing_hembra_faces.is_empty() {
+                            // Restore clean fold line along BASE edge before cutting new slots
+                            remove_horizontal_segments(
+                                doc,
+                                y_fold,
+                                strip.span_lo,
+                                strip.span_hi,
+                                Some(StrokeKind::Fold),
+                            );
+                            add_polyline(
+                                doc,
+                                &[
+                                    Vec2::new(strip.span_lo, y_fold),
+                                    Vec2::new(strip.span_hi, y_fold),
+                                ],
+                                StrokeKind::Fold,
+                                false,
+                            );
+                        }
+                        let y_in = y_fold + strip.hembra_inward_sign * slot_w;
+                        for &cx in &centers {
+                            let xl = cx - eff_len * 0.5;
+                            let xr = cx + eff_len * 0.5;
+                            remove_horizontal_segments(doc, y_fold, xl, xr, Some(StrokeKind::Fold));
+                            let mut pts = Vec::new();
+                            if r < 0.2 {
+                                pts.extend_from_slice(&[
+                                    Vec2::new(xl, y_fold),
+                                    Vec2::new(xl, y_in),
+                                    Vec2::new(xr, y_in),
+                                    Vec2::new(xr, y_fold),
+                                ]);
+                            } else {
+                                pts.push(Vec2::new(xl, y_fold));
+                                for i in 0..=4 {
+                                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                                    pts.push(Vec2::new(
+                                        xl + r - a.cos() * r,
+                                        y_in - strip.hembra_inward_sign * r
+                                            + strip.hembra_inward_sign * a.sin() * r,
+                                    ));
+                                }
+                                for i in 0..=4 {
+                                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                                    pts.push(Vec2::new(
+                                        xr - r + a.sin() * r,
+                                        y_in - strip.hembra_inward_sign * r
+                                            + strip.hembra_inward_sign * a.cos() * r,
+                                    ));
+                                }
+                                pts.push(Vec2::new(xr, y_fold));
+                            }
+                            add_polyline(doc, &pts, StrokeKind::Cut, true);
+                        }
+                    }
+                } else {
+                    // Vertical strip (left/right)
+                    let x_base = strip.outer_edge_coord;
+                    let x_protrude = x_base + strip.outward_sign * depth;
+                    if strip.detected_existing {
+                        let band_lo = x_base.min(x_base + strip.outward_sign * 14.0) - 0.5;
+                        let band_hi = x_base.max(x_base + strip.outward_sign * 14.0) + 0.5;
+                        doc.segments.retain(|s| {
+                            if s.kind != StrokeKind::Cut {
+                                return true;
+                            }
+                            let in_x = s.p1.x >= band_lo
+                                && s.p1.x <= band_hi
+                                && s.p2.x >= band_lo
+                                && s.p2.x <= band_hi;
+                            let in_y = s.p1.y >= strip.span_lo - 0.8
+                                && s.p1.y <= strip.span_hi + 0.8
+                                && s.p2.y >= strip.span_lo - 0.8
+                                && s.p2.y <= strip.span_hi + 0.8;
+                            !(in_x && in_y)
+                        });
+                        add_polyline(
+                            doc,
+                            &[
+                                Vec2::new(x_base, strip.span_lo),
+                                Vec2::new(x_base, strip.span_hi),
+                            ],
+                            StrokeKind::Cut,
+                            false,
+                        );
+                    }
+                    for &cy in &centers {
+                        let yb = cy - eff_len * 0.5;
+                        let yt = cy + eff_len * 0.5;
+                        remove_vertical_segments(
+                            doc,
+                            x_base,
+                            yb - taper,
+                            yt + taper,
+                            Some(StrokeKind::Cut),
+                        );
+                        add_polyline(
+                            doc,
+                            &[
+                                Vec2::new(x_base, yb - taper),
+                                Vec2::new(x_protrude, yb),
+                                Vec2::new(x_protrude, yt),
+                                Vec2::new(x_base, yt + taper),
+                            ],
+                            StrokeKind::Cut,
+                            false,
+                        );
+                    }
+
+                    // 2. Female slots (hembras) on BASE vertical fold edge
+                    if let Some(x_fold) = strip.hembra_edge_coord {
+                        for &hf_id in &strip.existing_hembra_faces {
+                            if let Some(hf) = planar.faces.iter().find(|f| f.id == hf_id) {
+                                doc.segments.retain(|s| {
+                                    if s.kind != StrokeKind::Cut {
+                                        return true;
+                                    }
+                                    let inside = s.p1.x >= hf.bbox_min.x - 0.5
+                                        && s.p1.x <= hf.bbox_max.x + 0.5
+                                        && s.p2.x >= hf.bbox_min.x - 0.5
+                                        && s.p2.x <= hf.bbox_max.x + 0.5
+                                        && s.p1.y >= hf.bbox_min.y - 0.5
+                                        && s.p1.y <= hf.bbox_max.y + 0.5
+                                        && s.p2.y >= hf.bbox_min.y - 0.5
+                                        && s.p2.y <= hf.bbox_max.y + 0.5;
+                                    !inside
+                                });
+                            }
+                        }
+                        if !strip.existing_hembra_faces.is_empty() {
+                            remove_vertical_segments(
+                                doc,
+                                x_fold,
+                                strip.span_lo,
+                                strip.span_hi,
+                                Some(StrokeKind::Fold),
+                            );
+                            add_polyline(
+                                doc,
+                                &[
+                                    Vec2::new(x_fold, strip.span_lo),
+                                    Vec2::new(x_fold, strip.span_hi),
+                                ],
+                                StrokeKind::Fold,
+                                false,
+                            );
+                        }
+                        let x_in = x_fold + strip.hembra_inward_sign * slot_w;
+                        for &cy in &centers {
+                            let yb = cy - eff_len * 0.5;
+                            let yt = cy + eff_len * 0.5;
+                            remove_vertical_segments(doc, x_fold, yb, yt, Some(StrokeKind::Fold));
+                            let mut pts = Vec::new();
+                            if r < 0.2 {
+                                pts.extend_from_slice(&[
+                                    Vec2::new(x_fold, yt),
+                                    Vec2::new(x_in, yt),
+                                    Vec2::new(x_in, yb),
+                                    Vec2::new(x_fold, yb),
+                                ]);
+                            } else {
+                                pts.push(Vec2::new(x_fold, yt));
+                                for i in 0..=4 {
+                                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                                    pts.push(Vec2::new(
+                                        x_in - strip.hembra_inward_sign * r
+                                            + strip.hembra_inward_sign * a.sin() * r,
+                                        yt - r + a.cos() * r,
+                                    ));
+                                }
+                                pts.push(Vec2::new(x_in, yb + r));
+                                for i in 0..=4 {
+                                    let a = (i as f64 / 4.0) * (PI * 0.5);
+                                    pts.push(Vec2::new(
+                                        x_in - strip.hembra_inward_sign * r
+                                            + strip.hembra_inward_sign * a.cos() * r,
+                                        yb + r - a.sin() * r,
+                                    ));
+                                }
+                                pts.push(Vec2::new(x_fold, yb));
+                            }
+                            add_polyline(doc, &pts, StrokeKind::Cut, true);
+                        }
+                    }
+                }
             }
 
-            // 2. Machos on right flap (HR) outer edge (x = hr.bbox_max.x)
-            let x_hr_outer = targets.hr.bbox_max.x;
-            let x_hr_protrude = x_hr_outer + depth;
-            for &cy in &centers {
-                let yb = cy - len * 0.5;
-                let yt = cy + len * 0.5;
-                remove_vertical_segments(doc, x_hr_outer, yb - taper, yt + taper, Some(StrokeKind::Cut));
-                add_polyline(
-                    doc,
-                    &[
-                        Vec2::new(x_hr_outer, yb - taper),
-                        Vec2::new(x_hr_protrude, yb),
-                        Vec2::new(x_hr_protrude, yt),
-                        Vec2::new(x_hr_outer, yt + taper),
-                    ],
-                    StrokeKind::Cut,
-                    false,
-                );
-            }
-
-            // 3. Female slots (hembras) on left & right fold edges of base
-            let make_slot = |cx: f64, cy: f64, inward_sign: f64| -> Vec<Vec2> {
-                let yt = cy + len * 0.5;
-                let yb = cy - len * 0.5;
-                let x_in = cx + inward_sign * slot_w;
-                if r < 0.2 {
-                    return vec![
-                        Vec2::new(cx, yt),
-                        Vec2::new(x_in, yt),
-                        Vec2::new(x_in, yb),
-                        Vec2::new(cx, yb),
-                    ];
-                }
-                let mut pts = vec![Vec2::new(cx, yt)];
-                for i in 0..=4 {
-                    let a = (i as f64 / 4.0) * (PI * 0.5);
-                    pts.push(Vec2::new(
-                        x_in - inward_sign * r + inward_sign * a.sin() * r,
-                        yt - r + a.cos() * r,
-                    ));
-                }
-                pts.push(Vec2::new(x_in, yb + r));
-                for i in 0..=4 {
-                    let a = (i as f64 / 4.0) * (PI * 0.5);
-                    pts.push(Vec2::new(
-                        x_in - inward_sign * r + inward_sign * a.cos() * r,
-                        yb + r - a.sin() * r,
-                    ));
-                }
-                pts.push(Vec2::new(cx, yb));
-                pts
+            let action_txt = if any_existing {
+                "modificados"
+            } else {
+                "aplicados"
             };
-
-            let x_base_l = targets.base.bbox_min.x;
-            let x_base_r = targets.base.bbox_max.x;
-            for &cy in &centers {
-                let yb = cy - len * 0.5;
-                let yt = cy + len * 0.5;
-                remove_vertical_segments(doc, x_base_l, yb, yt, Some(StrokeKind::Fold));
-                let slot_l = make_slot(x_base_l, cy, 1.0);
-                add_polyline(doc, &slot_l, StrokeKind::Cut, true);
-
-                remove_vertical_segments(doc, x_base_r, yb, yt, Some(StrokeKind::Fold));
-                let slot_r = make_slot(x_base_r, cy, -1.0);
-                add_polyline(doc, &slot_r, StrokeKind::Cut, true);
-            }
-
             Ok(format!(
-                "Machos y hembras ({} por lado, {:.1} mm) aplicados.",
-                count, len
+                "Machos y hembras ({} por lado, {:.1} mm) {action_txt} en {} zona(s).",
+                count,
+                len,
+                strips.len()
             ))
         }
 
