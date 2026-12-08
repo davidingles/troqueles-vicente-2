@@ -542,6 +542,78 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
             })
     };
 
+    // 0. Check Mailer / Tray-with-Lid / Automontable (e.g. #150010 / FEFCO 0427):
+    //    If BASE is hinged on BOTH horizontal sides (top & bottom) AND BOTH vertical sides (left & right)
+    //    with matching wall depths (all ~ H), then BASE is definitely the box FLOOR (`BoxTopology::Tray`),
+    //    even if the middle strip has 5 panels (H | W | H | W | H)!
+    let mut h_wall_seen: HashSet<usize> = HashSet::new();
+    let mut v_wall_seen: HashSet<usize> = HashSet::new();
+    let mut h_wall_depths: Vec<f64> = Vec::new();
+    let mut v_wall_depths: Vec<f64> = Vec::new();
+    for h in &planar.hinges {
+        let other_id = if h.face_a == base_id {
+            h.face_b
+        } else if h.face_b == base_id {
+            h.face_a
+        } else {
+            continue;
+        };
+        let Some(of) = face_by_id(planar, other_id) else {
+            continue;
+        };
+        if is_hinge_horizontal(h.p1, h.p2) && h_wall_seen.insert(other_id) {
+            let d = face_h(of);
+            if d > 2.0 {
+                h_wall_depths.push(d);
+            }
+        } else if is_hinge_vertical(h.p1, h.p2) && v_wall_seen.insert(other_id) {
+            let d = face_w(of);
+            if d > 2.0 {
+                v_wall_depths.push(d);
+            }
+        }
+    }
+
+    let is_four_sided_floor_base = if h_wall_depths.len() >= 2 && v_wall_depths.len() >= 2 {
+        let mut hs = h_wall_depths.clone();
+        let mut vs = v_wall_depths.clone();
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_h = hs[hs.len() / 2];
+        let med_v = vs[vs.len() / 2];
+        (med_h - med_v).abs() <= (med_h.max(med_v) * 0.18).max(8.0)
+    } else {
+        false
+    };
+
+    if is_four_sided_floor_base {
+        let mut all_depths: Vec<f64> = h_wall_depths
+            .iter()
+            .chain(v_wall_depths.iter())
+            .copied()
+            .collect();
+        all_depths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let height_mm = all_depths[all_depths.len() / 2];
+        let (width_mm, length_mm, dir_to_dim) = if bw >= bh {
+            (bh, bw, [DimAxis::Length, DimAxis::Width, DimAxis::Height])
+        } else {
+            (bw, bh, [DimAxis::Width, DimAxis::Length, DimAxis::Height])
+        };
+        return ParametricAnalysis {
+            topology: BoxTopology::Tray,
+            base_face_id: Some(base_id),
+            width_mm,
+            length_mm,
+            height_mm,
+            has_height: true,
+            dir_to_dim,
+            face_frames,
+            sleeve_wall_ids: Vec::new(),
+            glue_flap_ids: HashSet::new(),
+            oblique_hinge_slopes,
+        };
+    }
+
     // 1. Check 4-wall (or more) horizontal tubular sleeve (B1, RSC, Estuche, Fondo automático)
     if h_walls.len() >= 4 {
         let adj_w = pick_sleeve_adj(&h_walls, true).unwrap_or(bw);
@@ -589,32 +661,6 @@ pub fn analyze_dieline(planar: &PlanarGraph) -> ParametricAnalysis {
     }
 
     // 3. Check Tray / Automontable / Display (BASE is floor, walls hinged orthogonally to BASE)
-    let mut h_wall_depths: Vec<f64> = Vec::new(); // walls hinged on horizontal edges (top/bottom)
-    let mut v_wall_depths: Vec<f64> = Vec::new(); // walls hinged on vertical edges (left/right)
-    for h in &planar.hinges {
-        let other_id = if h.face_a == base_id {
-            h.face_b
-        } else if h.face_b == base_id {
-            h.face_a
-        } else {
-            continue;
-        };
-        let Some(of) = face_by_id(planar, other_id) else {
-            continue;
-        };
-        if is_hinge_horizontal(h.p1, h.p2) {
-            let d = face_h(of);
-            if d > 2.0 {
-                h_wall_depths.push(d);
-            }
-        } else if is_hinge_vertical(h.p1, h.p2) {
-            let d = face_w(of);
-            if d > 2.0 {
-                v_wall_depths.push(d);
-            }
-        }
-    }
-
     let is_tray_both_axes = !h_wall_depths.is_empty() && !v_wall_depths.is_empty();
     let has_any_hinged_walls = !h_wall_depths.is_empty() || !v_wall_depths.is_empty();
 
@@ -1489,6 +1535,111 @@ pub fn resize_document_parametric(
         }
     }
 
+    // 5b. Post-warp structural constraint pass for Tray / Mailer boxes (e.g. #150010 / FEFCO 0427):
+    //     Corner dust flaps hinged to the side walls of BASE (e.g. Solapa-sup-5, Solapa-sup-9,
+    //     Solapa-inf-3, Solapa-inf-5) fold across the BASE width and must NEVER exceed half of Ancho!
+    if analysis.topology == BoxTopology::Tray {
+        let warped_planar = crate::planar::build_planar_graph_with_options(
+            &out_doc,
+            analysis
+                .base_face_id
+                .and_then(|bid| face_by_id(planar, bid))
+                .map(|f| map_pt(f.centroid)),
+            false,
+        );
+        if let Some(w_base_id) = warped_planar.base_face_id {
+            if let Some(w_base) = face_by_id(&warped_planar, w_base_id) {
+                let base_w = face_w(w_base);
+                let base_h = face_h(w_base);
+                let mut v_side_walls: HashSet<usize> = HashSet::new();
+                let mut h_side_walls: HashSet<usize> = HashSet::new();
+                for h in &warped_planar.hinges {
+                    let other = if h.face_a == w_base_id {
+                        h.face_b
+                    } else if h.face_b == w_base_id {
+                        h.face_a
+                    } else {
+                        continue;
+                    };
+                    if is_hinge_vertical(h.p1, h.p2) {
+                        v_side_walls.insert(other);
+                    } else if is_hinge_horizontal(h.p1, h.p2) {
+                        h_side_walls.insert(other);
+                    }
+                }
+
+                // (face, is_y_axis, anchor_coord, scale)
+                let mut corner_flap_edits: Vec<(PlanarFace, bool, f64, f64)> = Vec::new();
+                for flap in &warped_planar.faces {
+                    if flap.id == w_base_id
+                        || v_side_walls.contains(&flap.id)
+                        || h_side_walls.contains(&flap.id)
+                    {
+                        continue;
+                    }
+                    let inc: Vec<_> = warped_planar
+                        .hinges
+                        .iter()
+                        .filter(|h| h.face_a == flap.id || h.face_b == flap.id)
+                        .collect();
+                    if inc.len() != 1 {
+                        continue;
+                    }
+                    let h = inc[0];
+                    let wall_id = if h.face_a == flap.id { h.face_b } else { h.face_a };
+
+                    // Leaf flap hinged horizontally to a left/right wall of BASE -> folds across base_w
+                    if is_hinge_horizontal(h.p1, h.p2) && v_side_walls.contains(&wall_id) {
+                        let cap = (base_w * 0.5).max(5.0);
+                        let cur_h = face_h(flap);
+                        if cur_h > cap + 0.05 {
+                            let anchor_y = 0.5 * (h.p1.y + h.p2.y);
+                            corner_flap_edits.push((flap.clone(), true, anchor_y, cap / cur_h));
+                        }
+                    } else if is_hinge_vertical(h.p1, h.p2) && h_side_walls.contains(&wall_id) {
+                        // Symmetric 90°-rotated mailer: leaf flap hinged vertically to a top/bottom wall of BASE
+                        let cap = (base_h * 0.5).max(5.0);
+                        let cur_w = face_w(flap);
+                        if cur_w > cap + 0.05 {
+                            let anchor_x = 0.5 * (h.p1.x + h.p2.x);
+                            corner_flap_edits.push((flap.clone(), false, anchor_x, cap / cur_w));
+                        }
+                    }
+                }
+
+                if !corner_flap_edits.is_empty() {
+                    let map_corner_flap_pt = |pt: Vec2| -> Vec2 {
+                        for (face, is_y, anchor, scale) in &corner_flap_edits {
+                            if point_belongs_to_face(pt, face, 0.35) {
+                                return if *is_y {
+                                    Vec2::new(pt.x, anchor + (pt.y - anchor) * scale)
+                                } else {
+                                    Vec2::new(anchor + (pt.x - anchor) * scale, pt.y)
+                                };
+                            }
+                        }
+                        pt
+                    };
+                    for s in &mut out_doc.segments {
+                        s.p1 = map_corner_flap_pt(s.p1);
+                        s.p2 = map_corner_flap_pt(s.p2);
+                    }
+                    for bp in &mut out_doc.bezier_paths {
+                        for n in &mut bp.nodes {
+                            n.anchor = map_corner_flap_pt(n.anchor);
+                            if let Some(hi) = &mut n.handle_in {
+                                *hi = map_corner_flap_pt(*hi);
+                            }
+                            if let Some(ho) = &mut n.handle_out {
+                                *ho = map_corner_flap_pt(*ho);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 6. Post-warp structural constraint pass B: Preserve oblique hinge slopes
     //    (e.g. 45° automatic-bottom folds keep exact original planar slope via shared horizontal shear
     //     holding the horizontal body attachment hinge fixed!)
@@ -1824,5 +1975,105 @@ mod tests {
             (slope.abs() - 1.0).abs() < 0.05,
             "45° automatic-bottom hinge must preserve slope ±1.0, got {slope:.3}"
         );
+    }
+
+    #[test]
+    fn test_parametric_mailer_150010_dimensions_and_corner_flaps_half_width() {
+        // Reproduces #150010 mailer box layout:
+        // Middle strip (5 panels): A1(100) | A2(180) | A3(100) | BASE(180) | A7(100), height = 315.1
+        // Top/bottom walls on BASE: height = 100
+        // 4 corner dust flaps on A3 and A7 (Solapa-sup-5, Solapa-sup-9, Solapa-inf-3, Solapa-inf-5): height = 90
+        let mut doc = Document::new();
+        let w = 180.0;
+        let l = 315.1;
+        let h = 100.0;
+        let xs = [0.0, h, h + w, 2.0 * h + w, 2.0 * h + 2.0 * w, 3.0 * h + 2.0 * w];
+
+        // 5-panel horizontal body strip
+        for i in 0..5 {
+            let x0 = xs[i];
+            let x1 = xs[i + 1];
+            let top_kind = if i >= 2 { StrokeKind::Fold } else { StrokeKind::Cut };
+            let bot_kind = if i >= 2 { StrokeKind::Fold } else { StrokeKind::Cut };
+            doc.add_segment(Vec2::new(x0, 0.0), Vec2::new(x1, 0.0), bot_kind, None, None);
+            doc.add_segment(Vec2::new(x0, l), Vec2::new(x1, l), top_kind, None, None);
+        }
+        doc.add_segment(Vec2::new(xs[0], 0.0), Vec2::new(xs[0], l), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(xs[5], 0.0), Vec2::new(xs[5], l), StrokeKind::Cut, None, None);
+        for i in 1..5 {
+            doc.add_segment(Vec2::new(xs[i], 0.0), Vec2::new(xs[i], l), StrokeKind::Fold, None, None);
+        }
+
+        // Top & bottom walls on BASE (panel 3: xs[3]..xs[4]), depth = h = 100
+        let bx0 = xs[3];
+        let bx1 = xs[4];
+        for (y0, y1) in [(l, l + h), (0.0, -h)] {
+            doc.add_segment(Vec2::new(bx0, y0), Vec2::new(bx0, y1), StrokeKind::Cut, None, None);
+            doc.add_segment(Vec2::new(bx0, y1), Vec2::new(bx1, y1), StrokeKind::Cut, None, None);
+            doc.add_segment(Vec2::new(bx1, y1), Vec2::new(bx1, y0), StrokeKind::Cut, None, None);
+        }
+
+        // 4 corner dust flaps on A3 (panel 2) and A7 (panel 4), initial height = 85 (<= 180/2 = 90)
+        for panel in [2usize, 4usize] {
+            let px0 = xs[panel] + 1.0;
+            let px1 = xs[panel + 1] - 1.0;
+            for (y0, y1) in [(l, l + 85.0), (0.0, -85.0)] {
+                doc.add_segment(Vec2::new(px0, y0), Vec2::new(px0, y1), StrokeKind::Cut, None, None);
+                doc.add_segment(Vec2::new(px0, y1), Vec2::new(px1, y1), StrokeKind::Cut, None, None);
+                doc.add_segment(Vec2::new(px1, y1), Vec2::new(px1, y0), StrokeKind::Cut, None, None);
+            }
+        }
+
+        // Set BASE explicitly on panel 3 (xs[3]..xs[4], 0..l)
+        let base_pt = Vec2::new(0.5 * (bx0 + bx1), 0.5 * l);
+        let planar = build_planar_graph(&doc, Some(base_pt));
+        let analysis = analyze_dieline(&planar);
+        assert_eq!(analysis.topology, BoxTopology::Tray, "Mailer box must be detected as Tray/Floor BASE");
+        assert!((analysis.width_mm - 180.0).abs() < 0.5, "Ancho must be 180, got {}", analysis.width_mm);
+        assert!((analysis.length_mm - 315.1).abs() < 0.5, "Largo must be 315.1, got {}", analysis.length_mm);
+        assert!((analysis.height_mm - 100.0).abs() < 0.5, "Alto must be 100, got {}", analysis.height_mm);
+
+        let src = ParametricSource {
+            snapshot: doc.snapshot(),
+            planar,
+            analysis,
+            dieboard_group_id: None,
+            had_dieboard: false,
+            last_applied_revision: doc.revision,
+        };
+
+        // Shrink Ancho to 120 (half = 60 mm!) and increase Alto to 130 mm!
+        // The 4 corner dust flaps on A3/A7 MUST be clamped to <= 60 mm, while BASE walls reach 130 mm!
+        let res = resize_document_parametric(&src, 120.0, 340.0, 130.0).unwrap();
+        let p2 = build_planar_graph(&res.doc, res.mapped_base_centroid);
+        let a2 = analyze_dieline(&p2);
+        assert!((a2.width_mm - 120.0).abs() < 1.0, "Resized Ancho must be 120, got {}", a2.width_mm);
+        assert!((a2.length_mm - 340.0).abs() < 1.0, "Resized Largo must be 340, got {}", a2.length_mm);
+        assert!((a2.height_mm - 130.0).abs() < 1.0, "Resized Alto must be 130, got {}", a2.height_mm);
+
+        // Verify all 4 corner flaps (leaf faces hinged horizontally to A3/A7) have height <= Ancho/2 = 60.0 mm
+        let b2_id = p2.base_face_id.unwrap();
+        let side_walls: HashSet<usize> = p2
+            .hinges
+            .iter()
+            .filter(|hg| is_hinge_vertical(hg.p1, hg.p2) && (hg.face_a == b2_id || hg.face_b == b2_id))
+            .map(|hg| if hg.face_a == b2_id { hg.face_b } else { hg.face_a })
+            .collect();
+        let mut checked_flaps = 0usize;
+        for f in &p2.faces {
+            let inc: Vec<_> = p2.hinges.iter().filter(|hg| hg.face_a == f.id || hg.face_b == f.id).collect();
+            if inc.len() == 1 && is_hinge_horizontal(inc[0].p1, inc[0].p2) {
+                let wall = if inc[0].face_a == f.id { inc[0].face_b } else { inc[0].face_a };
+                if side_walls.contains(&wall) {
+                    checked_flaps += 1;
+                    assert!(
+                        face_h(f) <= 60.5,
+                        "Corner dust flap height {:.2} exceeded half of Ancho (60.0 mm)",
+                        face_h(f)
+                    );
+                }
+            }
+        }
+        assert_eq!(checked_flaps, 4, "Should have verified all 4 corner dust flaps");
     }
 }
