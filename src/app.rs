@@ -2032,6 +2032,97 @@ impl CadApp {
     }
 
     /// Deletes a guide or an ENTIRE connected shape (circle, square, rectangle, group, or chain of joined traces).
+    /// Unified delete behavior shared by pressing `D` and clicking the canvas with `Tool::Erase`:
+    /// 1. If there is an active selection, deletes all selected elements (segments, guides, beziers, dims, texts).
+    /// 2. Otherwise, deletes the text, dimension, or connected segment chain / group / guide under `world_raw`.
+    /// Selects all dimensions in the scene. If automatic dimensions (`Principales` / `Todas`)
+    /// are currently visible, converts them into editable/selectable `doc.dimensions` first
+    /// (hiding the automatic overlay to avoid duplicates) so every visible dimension is selected.
+    fn select_all_dimensions(&mut self) {
+        if self.dims_mode != DimsMode::Hidden {
+            self.planar
+                .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+            let ext_mm = 34.0_f64 / self.cam.zoom.max(0.05);
+            let auto_dims =
+                renderer_2d::collect_visible_auto_dims(&self.planar, self.dims_mode, ext_mm);
+            if !auto_dims.is_empty() {
+                self.doc.push_undo();
+                for ad in auto_dims {
+                    let (p1, p2, offset) = match (ad.ext1, ad.ext2) {
+                        (Some(e1), Some(e2)) => (e1, e2, ad.p1.sub(e1)),
+                        _ => (ad.p1, ad.p2, Vec2::ZERO),
+                    };
+                    let id = self.doc.alloc_id();
+                    self.doc.dimensions.push(crate::model::Dimension {
+                        id,
+                        p1,
+                        p2,
+                        label: ad.label,
+                        offset,
+                        text_pos: None,
+                        color: self.dim_color,
+                        kind: crate::model::DimensionKind::Linear,
+                        text_scale: 1.0,
+                        arrow_scale: 1.0,
+                        ext_scale: 1.0,
+                    });
+                }
+                self.dims_mode = DimsMode::Hidden;
+                self.doc.mark_changed();
+            }
+        }
+        self.selected.clear();
+        for dim in &self.doc.dimensions {
+            self.selected.insert(dim.id);
+        }
+        self.status = format!(
+            "{} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas o cambia su color en Acotar.",
+            self.selected.len()
+        );
+    }
+
+    fn delete_selected_or_at(&mut self, world_raw: Vec2, prefix: &str) {
+        if !self.selected.is_empty() {
+            self.doc.push_undo();
+            let before_s = self.doc.segments.len();
+            let before_g = self.doc.guides.len();
+            let before_b = self.doc.bezier_paths.len();
+            let before_d = self.doc.dimensions.len();
+            let before_t = self.doc.texts.len();
+            self.doc.segments.retain(|s| !self.selected.contains(&s.id));
+            self.doc.guides.retain(|g| !self.selected.contains(&g.id));
+            self.doc.bezier_paths.retain(|b| !self.selected.contains(&b.id));
+            self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
+            self.doc.texts.retain(|t| !self.selected.contains(&t.id));
+            let rem = (before_s - self.doc.segments.len())
+                + (before_g - self.doc.guides.len())
+                + (before_b - self.doc.bezier_paths.len())
+                + (before_d - self.doc.dimensions.len())
+                + (before_t - self.doc.texts.len());
+            self.selected.clear();
+            self.last_f_seg = None;
+            self.doc.mark_changed();
+            self.status = format!("{prefix}: {rem} elemento(s) seleccionados eliminados.");
+            return;
+        }
+        let hit_tol = 18.0 / self.cam.zoom.max(0.05);
+        if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
+            self.doc.push_undo();
+            self.doc.texts.retain(|t| t.id != tid);
+            self.selected.remove(&tid);
+            self.doc.mark_changed();
+            self.status = format!("{prefix}: texto eliminado.");
+        } else if let Some(did) = self.nearest_dimension(world_raw, hit_tol * 1.4) {
+            self.doc.push_undo();
+            self.doc.dimensions.retain(|d| d.id != did);
+            self.selected.remove(&did);
+            self.doc.mark_changed();
+            self.status = format!("{prefix}: cota eliminada.");
+        } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol, true) {
+            self.delete_connected_or_guide(id, is_guide, prefix);
+        }
+    }
+
     fn delete_connected_or_guide(&mut self, id: u64, is_guide: bool, prefix: &str) {
         self.doc.push_undo();
         if is_guide {
@@ -3438,34 +3529,12 @@ impl CadApp {
         }
         if ctx.input(|i| i.key_pressed(Key::D)) {
             if !self.selected.is_empty() {
-                self.doc.push_undo();
-                let before_s = self.doc.segments.len();
-                let before_g = self.doc.guides.len();
-                let before_b = self.doc.bezier_paths.len();
-                let before_d = self.doc.dimensions.len();
-                let before_t = self.doc.texts.len();
-                self.doc.segments.retain(|s| !self.selected.contains(&s.id));
-                self.doc.guides.retain(|g| !self.selected.contains(&g.id));
-                self.doc.bezier_paths.retain(|b| !self.selected.contains(&b.id));
-                self.doc.dimensions.retain(|d| !self.selected.contains(&d.id));
-                self.doc.texts.retain(|t| !self.selected.contains(&t.id));
-                let rem = (before_s - self.doc.segments.len())
-                    + (before_g - self.doc.guides.len())
-                    + (before_b - self.doc.bezier_paths.len())
-                    + (before_d - self.doc.dimensions.len())
-                    + (before_t - self.doc.texts.len());
-                self.selected.clear();
-                self.last_f_seg = None;
-                self.doc.mark_changed();
-                self.status = format!("Delete (D): {rem} elemento(s) seleccionados eliminados.");
+                self.delete_selected_or_at(self.last_world_mouse, "Delete (D)");
                 return;
             }
             self.set_tool(Tool::Erase);
             if self.mouse_over_canvas {
-                let hit_tol = 18.0 / self.cam.zoom.max(0.05);
-                if let Some((id, is_guide)) = self.nearest_segment_or_guide(self.last_world_mouse, hit_tol, true) {
-                    self.delete_connected_or_guide(id, is_guide, "Delete (D)");
-                }
+                self.delete_selected_or_at(self.last_world_mouse, "Delete (D)");
             } else {
                 self.status = "Delete (D) activo: clic en cualquier figura, cadena o guía para borrarla completa.".into();
             }
@@ -5716,15 +5785,7 @@ impl CadApp {
                 }
             }
             Tool::Erase => {
-                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.8) {
-                    self.doc.push_undo();
-                    self.doc.texts.retain(|t| t.id != tid);
-                    self.selected.remove(&tid);
-                    self.doc.mark_changed();
-                    self.status = "Delete: texto eliminado.".into();
-                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 2.5, true) {
-                    self.delete_connected_or_guide(id, is_guide, "Delete");
-                }
+                self.delete_selected_or_at(world_raw, "Delete (D)");
             }
             Tool::Tangent => match self.tangent_mode {
                 TangentMode::Circle => {
@@ -11229,14 +11290,7 @@ impl eframe::App for CadApp {
                                 self.select_all();
                             }
                             if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
-                                self.selected.clear();
-                                for dim in &self.doc.dimensions {
-                                    self.selected.insert(dim.id);
-                                }
-                                self.status = format!(
-                                    "{} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas o cambia su color en Acotar.",
-                                    self.selected.len()
-                                );
+                                self.select_all_dimensions();
                             }
                             if opt_action_btn(ui, "Seleccionar textos", Color32::from_rgb(0xd9, 0x77, 0x06)) {
                                 self.selected.clear();
@@ -11412,14 +11466,7 @@ impl eframe::App for CadApp {
                                 self.status = "Acotar: Ángulo — haz clic en 1ª línea y luego en 2ª línea.".into();
                             }
                             if opt_action_btn(ui, "Seleccionar cotas", Color32::from_rgb(0x0d, 0x94, 0x88)) {
-                                self.selected.clear();
-                                for dim in &self.doc.dimensions {
-                                    self.selected.insert(dim.id);
-                                }
-                                self.status = format!(
-                                    "{} cota(s) seleccionada(s). Pulsa D/Supr para borrar o elige un color.",
-                                    self.selected.len()
-                                );
+                                self.select_all_dimensions();
                             }
                             ui.separator();
                             // Compact color swatch button -> opens large interactive color picker popup & updates existing dims!
