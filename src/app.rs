@@ -216,6 +216,21 @@ impl Tool {
         }
     }
 
+    /// True for tools that actively draw new vector geometry (where Smart Guides should appear and snap).
+    pub fn uses_smart_guides(self) -> bool {
+        matches!(
+            self,
+            Tool::Line
+                | Tool::Perpendicular
+                | Tool::Pen
+                | Tool::Pencil
+                | Tool::Rect
+                | Tool::Circle
+                | Tool::Triangle
+                | Tool::Star
+        )
+    }
+
     pub fn shortcut_hint(self) -> &'static str {
         match self {
             Tool::Select => "Seleccionar (S)",
@@ -722,6 +737,7 @@ pub struct CadApp {
     pub stamp_angle_deg: f64,
     pub smart_guides_enabled: bool,
     pub last_smart_guides: SmartGuidesResult,
+    pub stroke_color_toggle_mode: bool,
     pub recent_files: Vec<PathBuf>,
     pub show_pdf_modal: bool,
     pub pdf_page_mode: io_cad::PdfPageMode,
@@ -915,6 +931,7 @@ impl Default for CadApp {
             stamp_angle_deg: 0.0,
             smart_guides_enabled: true,
             last_smart_guides: SmartGuidesResult::default(),
+            stroke_color_toggle_mode: false,
             recent_files: templates::load_recent_files(),
             show_pdf_modal: false,
             pdf_page_mode: io_cad::PdfPageMode::Scale1to1,
@@ -992,6 +1009,7 @@ impl CadApp {
         }
         self.tool = next;
         self.draft = None;
+        self.last_smart_guides = SmartGuidesResult::default();
         self.typed_buf.clear();
         self.star_wheel_accum = 0.0;
         self.stretch_xy_input.clear();
@@ -1029,6 +1047,9 @@ impl CadApp {
         }
         if next == Tool::Star {
             self.star_points_input = self.star_points.to_string();
+        }
+        if next == Tool::StrokeColor {
+            self.status = "Trazo/Color: elige un color abajo (o arriba) y haz clic o arrastra un cuadro sobre los trazos · Shift+clic: cadena · Ctrl+clic: trazo suelto.".into();
         }
         if next == Tool::Transform {
             if self.selected.is_empty() {
@@ -1090,6 +1111,14 @@ impl CadApp {
         false
     }
 
+    #[inline]
+    fn smart_guides_active(&self) -> bool {
+        self.smart_guides_enabled
+            && self.tool.uses_smart_guides()
+            && !self.picking_base
+            && !self.parts.picking_face
+    }
+
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
         if self.active_rgb == StrokeKind::Cut.default_rgb()
             || self.active_rgb == StrokeKind::Fold.default_rgb()
@@ -1102,6 +1131,7 @@ impl CadApp {
 
     fn set_active_color(&mut self, rgb: [u8; 3], apply_to_selection: bool) {
         self.active_rgb = rgb;
+        self.stroke_color_toggle_mode = false;
         if rgb == StrokeKind::Fold.default_rgb() {
             self.active_kind = StrokeKind::Fold;
         } else if rgb == StrokeKind::Cut.default_rgb() {
@@ -5818,10 +5848,80 @@ impl CadApp {
                 }
             }
             Tool::StrokeColor => {
-                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
+                    let target_rgb = if self.stroke_color_toggle_mode {
+                        let cur = self
+                            .doc
+                            .texts
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.color)
+                            .unwrap_or(self.active_rgb);
+                        if cur == StrokeKind::Fold.default_rgb() {
+                            StrokeKind::Cut.default_rgb()
+                        } else {
+                            StrokeKind::Fold.default_rgb()
+                        }
+                    } else {
+                        self.active_rgb
+                    };
                     self.doc.push_undo();
-                    geometry::apply_color_to_segments(&mut self.doc, &[id], self.active_rgb);
-                    self.status = "Color de trazo aplicado.".into();
+                    if let Some(t) = self.doc.texts.iter_mut().find(|t| t.id == tid) {
+                        t.color = target_rgb;
+                        self.doc.mark_changed();
+                    }
+                    self.selected.remove(&tid);
+                    self.status = "Color aplicado al texto.".into();
+                } else if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                    let target_ids: Vec<u64> = if shift {
+                        geometry::select_connected_chain(&self.doc, id, 0.5)
+                    } else if !ctrl {
+                        if let Some(gid) = self
+                            .doc
+                            .find_segment_index(id)
+                            .and_then(|idx| self.doc.segments[idx].group_id)
+                        {
+                            self.doc
+                                .segments
+                                .iter()
+                                .filter(|s| s.group_id == Some(gid))
+                                .map(|s| s.id)
+                                .collect()
+                        } else {
+                            vec![id]
+                        }
+                    } else {
+                        vec![id]
+                    };
+                    let target_rgb = if self.stroke_color_toggle_mode {
+                        let is_fold = self
+                            .doc
+                            .find_segment_index(id)
+                            .map(|idx| self.doc.segments[idx].kind == StrokeKind::Fold)
+                            .unwrap_or(false);
+                        if is_fold {
+                            StrokeKind::Cut.default_rgb()
+                        } else {
+                            StrokeKind::Fold.default_rgb()
+                        }
+                    } else {
+                        self.active_rgb
+                    };
+                    self.doc.push_undo();
+                    let n = geometry::apply_color_to_segments(&mut self.doc, &target_ids, target_rgb);
+                    for tid in &target_ids {
+                        self.selected.remove(tid);
+                    }
+                    let kind_lbl = if target_rgb == StrokeKind::Cut.default_rgb() {
+                        "Corte (Azul)"
+                    } else if target_rgb == StrokeKind::Fold.default_rgb() {
+                        "Hendido (Rojo)"
+                    } else {
+                        "Color"
+                    };
+                    self.status = format!("Trazo/Color: {kind_lbl} aplicado a {n} trazo(s).");
+                } else {
+                    self.status = "Trazo/Color: haz clic sobre un trazo (o arrastra un cuadro para pintar varios).".into();
                 }
             }
             Tool::Erase => {
@@ -6172,6 +6272,74 @@ impl CadApp {
             }
         }
         match self.tool {
+            Tool::StrokeColor if self.draft.is_none() => {
+                let hit_tol = (10.0 / self.cam.zoom.max(0.05)) * 2.5;
+                let raw_pt = self.last_world_mouse;
+                let mut best: Option<(f64, u64)> = None;
+                for seg in &self.doc.segments {
+                    let ab = seg.p2.sub(seg.p1);
+                    let l2 = ab.x * ab.x + ab.y * ab.y;
+                    let t = if l2 > 1e-12 {
+                        ((raw_pt.x - seg.p1.x) * ab.x + (raw_pt.y - seg.p1.y) * ab.y) / l2
+                    } else {
+                        0.0
+                    }
+                    .clamp(0.0, 1.0);
+                    let proj = Vec2::new(seg.p1.x + ab.x * t, seg.p1.y + ab.y * t);
+                    let d = raw_pt.dist(proj);
+                    if d <= hit_tol && best.map_or(true, |(bd, _)| d < bd) {
+                        best = Some((d, seg.id));
+                    }
+                }
+                if let Some((_, id)) = best {
+                    let preview_ids: Vec<u64> = if shift {
+                        geometry::select_connected_chain(&self.doc, id, 0.5)
+                    } else if !ctrl {
+                        if let Some(gid) = self
+                            .doc
+                            .find_segment_index(id)
+                            .and_then(|idx| self.doc.segments[idx].group_id)
+                        {
+                            self.doc
+                                .segments
+                                .iter()
+                                .filter(|s| s.group_id == Some(gid))
+                                .map(|s| s.id)
+                                .collect()
+                        } else {
+                            vec![id]
+                        }
+                    } else {
+                        vec![id]
+                    };
+                    let preview_rgb = if self.stroke_color_toggle_mode {
+                        let is_fold = self
+                            .doc
+                            .find_segment_index(id)
+                            .map(|idx| self.doc.segments[idx].kind == StrokeKind::Fold)
+                            .unwrap_or(false);
+                        if is_fold {
+                            StrokeKind::Cut.default_rgb()
+                        } else {
+                            StrokeKind::Fold.default_rgb()
+                        }
+                    } else {
+                        self.active_rgb
+                    };
+                    let pcol = Color32::from_rgb(preview_rgb[0], preview_rgb[1], preview_rgb[2]);
+                    let halo = Color32::from_rgba_unmultiplied(preview_rgb[0], preview_rgb[1], preview_rgb[2], 95);
+                    for sid in preview_ids {
+                        if let Some(idx) = self.doc.find_segment_index(sid) {
+                            let s = &self.doc.segments[idx];
+                            let a = self.cam.world_to_screen(canvas_rect, s.p1);
+                            let b = self.cam.world_to_screen(canvas_rect, s.p2);
+                            p.line_segment([a, b], Stroke::new(5.5_f32, halo));
+                            p.line_segment([a, b], Stroke::new(2.4_f32, pcol));
+                        }
+                    }
+                }
+                return;
+            }
             Tool::Guide => {
                 let s0 = self.cam.world_to_screen(canvas_rect, world_cur);
                 let (dir, label) = if self.guide_use_angle {
@@ -7399,6 +7567,10 @@ impl CadApp {
                     Tool::Zoom => (
                         Color32::from_rgba_unmultiplied(96, 165, 250, 38),
                         Color32::from_rgb(96, 165, 250),
+                    ),
+                    Tool::StrokeColor => (
+                        Color32::from_rgba_unmultiplied(active_col.r(), active_col.g(), active_col.b(), 42),
+                        active_col,
                     ),
                     _ => (
                         Color32::from_rgba_unmultiplied(0, 192, 135, 38),
@@ -11813,6 +11985,7 @@ impl eframe::App for CadApp {
                         Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
                         Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
                         Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
+                        Tool::StrokeColor => "Trazo/Color: clic o arrastra un cuadro para pintar trazos · Shift+clic: cadena conectada · Ctrl+clic: trazo suelto · Elige color o Alternar Corte/Hendido abajo.",
                         _ => &self.status,
                     };
                     ui.label(RichText::new(hint).size(12.5).color(text_primary));
@@ -13690,6 +13863,80 @@ impl eframe::App for CadApp {
                                 );
                             }
                         }
+                        Tool::StrokeColor => {
+                            let cut_rgb = StrokeKind::Cut.default_rgb();
+                            let fold_rgb = StrokeKind::Fold.default_rgb();
+                            if opt_mode_btn(
+                                ui,
+                                "Corte (Azul)",
+                                !self.stroke_color_toggle_mode && self.active_rgb == cut_rgb,
+                                Color32::from_rgb(cut_rgb[0], cut_rgb[1], cut_rgb[2]),
+                            ) {
+                                self.stroke_color_toggle_mode = false;
+                                self.set_active_color(cut_rgb, false);
+                                self.status = "Trazo/Color: Corte (Azul) activo. Haz clic o arrastra un cuadro sobre los trazos.".into();
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Hendido (Rojo)",
+                                !self.stroke_color_toggle_mode && self.active_rgb == fold_rgb,
+                                Color32::from_rgb(fold_rgb[0], fold_rgb[1], fold_rgb[2]),
+                            ) {
+                                self.stroke_color_toggle_mode = false;
+                                self.set_active_color(fold_rgb, false);
+                                self.status = "Trazo/Color: Hendido (Rojo) activo. Haz clic o arrastra un cuadro sobre los trazos.".into();
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Alternar Corte ↔ Hendido",
+                                self.stroke_color_toggle_mode,
+                                Color32::from_rgb(0x93, 0x33, 0xea),
+                            ) {
+                                self.stroke_color_toggle_mode = !self.stroke_color_toggle_mode;
+                                self.status = if self.stroke_color_toggle_mode {
+                                    "Trazo/Color: modo Alternar Corte ↔ Hendido activado.".into()
+                                } else {
+                                    "Trazo/Color: modo color directo activado.".into()
+                                };
+                            }
+                            ui.separator();
+                            for (rgb, tip) in PALETTE {
+                                if rgb == cut_rgb || rgb == fold_rgb {
+                                    continue;
+                                }
+                                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let active = !self.stroke_color_toggle_mode && self.active_rgb == rgb;
+                                let (rect, resp) = ui.allocate_exact_size(EguiVec2::splat(24.0), egui::Sense::click());
+                                ui.painter().circle_filled(rect.center(), 9.5, col);
+                                if active {
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        11.0,
+                                        Stroke::new(
+                                            2.0_f32,
+                                            if light { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE },
+                                        ),
+                                    );
+                                }
+                                if resp.on_hover_text(tip).clicked() {
+                                    self.stroke_color_toggle_mode = false;
+                                    self.set_active_color(rgb, false);
+                                    self.status = format!("Trazo/Color: {tip} activo. Haz clic o arrastra un cuadro sobre los trazos.");
+                                }
+                            }
+                            if !self.selected.is_empty() {
+                                ui.separator();
+                                let n_sel = self.selected.len();
+                                let apply_col = Color32::from_rgb(self.active_rgb[0], self.active_rgb[1], self.active_rgb[2]);
+                                if opt_action_btn(ui, &format!("Aplicar a selección ({n_sel})"), apply_col) {
+                                    let ids: Vec<u64> = self.selected.iter().copied().collect();
+                                    self.doc.push_undo();
+                                    let n = geometry::apply_color_to_segments(&mut self.doc, &ids, self.active_rgb);
+                                    self.selected.clear();
+                                    self.status = format!("Trazo/Color: color aplicado a {n} trazo(s) seleccionados.");
+                                }
+                            }
+                        }
                         Tool::Pencil => {
                             wheel_f64(ui, "Suavizado (mm)", &mut self.pencil_smooth_mm, 0.2, 0.0, 10.0);
                             if let Some(Draft::PenBezier { nodes, closed, .. }) = self.draft.clone() {
@@ -13808,7 +14055,7 @@ impl eframe::App for CadApp {
                         self.last_smart_guides = SmartGuidesResult::default();
                     } else {
                         let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
-                        if self.smart_guides_enabled {
+                        if self.smart_guides_active() {
                             let (snapped, sg) =
                                 self.spatial.eval_smart_guides(&self.doc, base_snap, snap_tol_mm);
                             self.last_snap = snapped;
@@ -14462,7 +14709,7 @@ impl eframe::App for CadApp {
                             if draw_area_rect.contains(sp) {
                                 let raw = self.cam.screen_to_world(canvas_rect, sp);
                                 let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
-                                let snapped = if self.smart_guides_enabled {
+                                let snapped = if self.smart_guides_active() {
                                     self.spatial
                                         .eval_smart_guides(&self.doc, base_snap, snap_tol_mm)
                                         .0
@@ -14716,7 +14963,14 @@ impl eframe::App for CadApp {
                     && !transform_handle_active
                     && (matches!(
                         self.tool,
-                        Tool::Select | Tool::Align | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom | Tool::Palletize
+                        Tool::Select
+                            | Tool::Align
+                            | Tool::Transform
+                            | Tool::StrokeColor
+                            | Tool::Erase
+                            | Tool::ErasePartial
+                            | Tool::Zoom
+                            | Tool::Palletize
                     ) || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
@@ -14811,6 +15065,84 @@ impl eframe::App for CadApp {
                                     self.cam.zoom = (avail_w / w_mm).min(avail_h / h_mm).clamp(0.05, 80.0);
                                     self.cam.center = Vec2::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
                                     self.status = format!("Zoom enfocado ({:.0}%).", (self.cam.zoom / 2.2) * 100.0);
+                                }
+                                Tool::StrokeColor => {
+                                    let raw_ids = self.spatial.segments_in_box(&self.doc, min, max);
+                                    let mut expanded: HashSet<u64> = raw_ids.iter().copied().collect();
+                                    let mut groups: HashSet<u64> = HashSet::new();
+                                    for &sid in &raw_ids {
+                                        if let Some(gid) = self
+                                            .doc
+                                            .find_segment_index(sid)
+                                            .and_then(|idx| self.doc.segments[idx].group_id)
+                                        {
+                                            groups.insert(gid);
+                                        }
+                                    }
+                                    if !groups.is_empty() {
+                                        for s in &self.doc.segments {
+                                            if s.group_id.map_or(false, |g| groups.contains(&g)) {
+                                                expanded.insert(s.id);
+                                            }
+                                        }
+                                    }
+                                    let txt_ids: Vec<u64> = self
+                                        .doc
+                                        .texts
+                                        .iter()
+                                        .filter(|t| {
+                                            t.pos.x >= min.x
+                                                && t.pos.x <= max.x
+                                                && t.pos.y >= min.y
+                                                && t.pos.y <= max.y
+                                        })
+                                        .map(|t| t.id)
+                                        .collect();
+                                    if !expanded.is_empty() || !txt_ids.is_empty() {
+                                        self.doc.push_undo();
+                                        let mut n_segs = 0usize;
+                                        if self.stroke_color_toggle_mode {
+                                            let cut_rgb = StrokeKind::Cut.default_rgb();
+                                            let fold_rgb = StrokeKind::Fold.default_rgb();
+                                            let mut to_cut = Vec::new();
+                                            let mut to_fold = Vec::new();
+                                            for &sid in &expanded {
+                                                if let Some(idx) = self.doc.find_segment_index(sid) {
+                                                    if self.doc.segments[idx].kind == StrokeKind::Fold {
+                                                        to_cut.push(sid);
+                                                    } else {
+                                                        to_fold.push(sid);
+                                                    }
+                                                }
+                                            }
+                                            if !to_cut.is_empty() {
+                                                n_segs += geometry::apply_color_to_segments(&mut self.doc, &to_cut, cut_rgb);
+                                            }
+                                            if !to_fold.is_empty() {
+                                                n_segs += geometry::apply_color_to_segments(&mut self.doc, &to_fold, fold_rgb);
+                                            }
+                                        } else if !expanded.is_empty() {
+                                            let ids: Vec<u64> = expanded.iter().copied().collect();
+                                            n_segs = geometry::apply_color_to_segments(&mut self.doc, &ids, self.active_rgb);
+                                        }
+                                        for tid in &txt_ids {
+                                            if let Some(t) = self.doc.texts.iter_mut().find(|t| t.id == *tid) {
+                                                t.color = self.active_rgb;
+                                            }
+                                            self.selected.remove(tid);
+                                        }
+                                        for sid in &expanded {
+                                            self.selected.remove(sid);
+                                        }
+                                        if !txt_ids.is_empty() {
+                                            self.doc.mark_changed();
+                                        }
+                                        self.status = match (n_segs, txt_ids.len()) {
+                                            (s, 0) => format!("Trazo/Color: color aplicado a {s} trazo(s)."),
+                                            (0, t) => format!("Trazo/Color: color aplicado a {t} texto(s)."),
+                                            (s, t) => format!("Trazo/Color: color aplicado a {s} trazo(s) y {t} texto(s)."),
+                                        };
+                                    }
                                 }
                                 Tool::Erase => {
                                     let seg_ids: HashSet<u64> = self.spatial.segments_in_box(&self.doc, min, max).into_iter().collect();
@@ -14994,7 +15326,7 @@ impl eframe::App for CadApp {
                             self.status = format!("Zoom {:.0}%.", (self.cam.zoom / 2.2) * 100.0);
                         } else {
                             let base_snap = self.spatial.snap(&self.doc, raw, snap_tol_mm);
-                            let snapped = if self.smart_guides_enabled {
+                            let snapped = if self.smart_guides_active() {
                                 self.spatial
                                     .eval_smart_guides(&self.doc, base_snap, snap_tol_mm)
                                     .0
@@ -15109,7 +15441,7 @@ impl eframe::App for CadApp {
                 if matches!(self.tool, Tool::Line | Tool::Pen) && !self.doc.bezier_paths.is_empty() {
                     self.draw_persistent_spline_handles(&painter, canvas_rect, hovered_spline_handle);
                 }
-                if self.mouse_over_canvas && self.smart_guides_enabled && self.last_smart_guides.is_active() {
+                if self.mouse_over_canvas && self.smart_guides_active() && self.last_smart_guides.is_active() {
                     renderer_2d::draw_smart_guides(
                         &painter,
                         canvas_rect,

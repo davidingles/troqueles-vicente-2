@@ -1099,6 +1099,7 @@ pub fn scale_segments(doc: &mut Document, ids: &[u64], origin: Vec2, factor: f64
 pub fn apply_color_to_segments(doc: &mut Document, ids: &[u64], rgb: [u8; 3]) -> usize {
     let id_set: HashSet<u64> = ids.iter().copied().collect();
     let mut count = 0;
+    let mut touched_groups: HashSet<u64> = HashSet::new();
     for s in &mut doc.segments {
         if id_set.contains(&s.id) {
             if rgb == StrokeKind::Fold.default_rgb() {
@@ -1110,7 +1111,25 @@ pub fn apply_color_to_segments(doc: &mut Document, ids: &[u64], rgb: [u8; 3]) ->
             } else {
                 s.stroke_color = Some(rgb);
             }
+            if let Some(gid) = s.group_id {
+                touched_groups.insert(gid);
+            }
             count += 1;
+        }
+    }
+    if !touched_groups.is_empty() {
+        for bp in &mut doc.bezier_paths {
+            if touched_groups.contains(&bp.id) {
+                if rgb == StrokeKind::Fold.default_rgb() {
+                    bp.kind = StrokeKind::Fold;
+                    bp.stroke_color = None;
+                } else if rgb == StrokeKind::Cut.default_rgb() {
+                    bp.kind = StrokeKind::Cut;
+                    bp.stroke_color = None;
+                } else {
+                    bp.stroke_color = Some(rgb);
+                }
+            }
         }
     }
     if count > 0 {
