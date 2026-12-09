@@ -13,6 +13,7 @@ use crate::model::{
     BezierPath, Camera2D, Dimension, DimensionKind, Document, Guide, GuideOrientation, Segment,
     StrokeKind, TextItem, Vec2,
 };
+use crate::palletize::{self, PalletKind, PalletSolution};
 use crate::parametric::{self, BoxTopology, ParametricSource};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
@@ -68,6 +69,7 @@ pub enum Tool {
     Stamp,
     Align,
     Tecnico,
+    Palletize,
 }
 
 impl Tool {
@@ -108,6 +110,7 @@ impl Tool {
             Tool::Stamp => "Estampas",
             Tool::Align => "Centrado",
             Tool::Tecnico => "Técnico",
+            Tool::Palletize => "Paletizado",
         }
     }
 
@@ -147,6 +150,7 @@ impl Tool {
                 | Tool::Stamp
                 | Tool::Align
                 | Tool::Tecnico
+                | Tool::Palletize
         )
     }
 
@@ -208,6 +212,7 @@ impl Tool {
             Tool::Stamp => Color32::from_rgb(0x14, 0xb8, 0xa6),
             Tool::Align => Color32::from_rgb(0xc0, 0x84, 0xfc),
             Tool::Tecnico => Color32::from_rgb(0x22, 0xd3, 0xee),
+            Tool::Palletize => Color32::from_rgb(0x10, 0xb9, 0x81),
         }
     }
 
@@ -248,6 +253,7 @@ impl Tool {
             Tool::Stamp => "Estampas (colocar o añadir diseños multi-vector)",
             Tool::Align => "Centrado (alinear y repartir elementos seleccionados)",
             Tool::Tecnico => "Técnico (limpieza de solapadas, El dibujante, Elegir Base y Apoyo)",
+            Tool::Palletize => "Paletizado (Palé Americano 1200×1000 / Palé Europeo 1200×800 · giro automático 0°/90°)",
         }
     }
 }
@@ -694,6 +700,17 @@ pub struct CadApp {
     pub live_corner_angle_deg: f64,
     pub live_corner_input: String,
     pub dieboard_group_id: Option<u64>,
+    // Top-down Palletization ("Paletizado") state
+    pub pallet_kind: PalletKind,
+    pub pallet_box_w: f64,
+    pub pallet_box_l: f64,
+    pub pallet_dims_manual: bool,
+    pub pallet_group_id: Option<u64>,
+    pub pallet_sample_group_id: Option<u64>,
+    pub pallet_fill_ids: Vec<u64>,
+    pub pallet_text_ids: Vec<u64>,
+    pub pallet_last_solution: Option<PalletSolution>,
+    pub pallet_last_max_seg_id: u64,
     pub saved_stamps: Vec<(String, PathBuf)>,
     pub stamp_cards: Vec<StampPreviewCard>,
     pub stamp_name_input: String,
@@ -873,6 +890,16 @@ impl Default for CadApp {
             live_corner_angle_deg: 45.0,
             live_corner_input: String::new(),
             dieboard_group_id: None,
+            pallet_kind: PalletKind::European,
+            pallet_box_w: 200.0,
+            pallet_box_l: 150.0,
+            pallet_dims_manual: false,
+            pallet_group_id: None,
+            pallet_sample_group_id: None,
+            pallet_fill_ids: Vec::new(),
+            pallet_text_ids: Vec::new(),
+            pallet_last_solution: None,
+            pallet_last_max_seg_id: 0,
             saved_stamps: templates::list_stamps(),
             stamp_cards: load_stamp_preview_cards(),
             stamp_name_input: String::new(),
@@ -4713,7 +4740,7 @@ impl CadApp {
             return;
         }
         match self.tool {
-            Tool::Select | Tool::Align | Tool::Tecnico => {
+            Tool::Select | Tool::Align | Tool::Tecnico | Tool::Palletize => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if !self.selected.remove(&tid) {
@@ -8241,6 +8268,7 @@ impl CadApp {
                 let count = doc.segments.len();
                 self.doc = doc;
                 self.dieboard_group_id = None;
+                self.reset_pallet_state();
                 self.selected.clear();
                 self.draft = None;
                 self.preferred_base_pt = None;
@@ -8281,8 +8309,11 @@ impl CadApp {
             return;
         }
         self.doc.push_undo();
-        // 1. Pintar primero todo del azul estándar de corte (#005cc5)
+        // 1. Pintar primero todo del azul estándar de corte (#005cc5) (respetando madera/palé)
         for s in &mut self.doc.segments {
+            if crate::planar::is_auxiliary_segment(s) {
+                continue;
+            }
             s.kind = StrokeKind::Cut;
             s.stroke_color = None;
         }
@@ -8612,6 +8643,7 @@ public class MapiHelper {{\n\
         let n = new_doc.segments.len();
         self.doc = new_doc;
         self.dieboard_group_id = None;
+        self.reset_pallet_state();
         self.selected.clear();
         self.draft = None;
         self.preferred_base_pt = None;
@@ -8941,10 +8973,215 @@ public class MapiHelper {{\n\
                     res.gripper_size_mm,
                 );
             }
-            Err(msg) => {
+                    Err(msg) => {
                 self.status = msg;
             }
         }
+    }
+
+    fn reset_pallet_state(&mut self) {
+        self.pallet_group_id = None;
+        self.pallet_sample_group_id = None;
+        self.pallet_fill_ids.clear();
+        self.pallet_text_ids.clear();
+        self.pallet_last_solution = None;
+        self.pallet_dims_manual = false;
+        self.pallet_last_max_seg_id = self.doc.segments.iter().map(|s| s.id).max().unwrap_or(0);
+    }
+
+    /// Computes `(width, length)` of a set of segment indices if non-empty and valid.
+    fn segments_bbox_dims(segs: &[&Segment]) -> Option<(f64, f64)> {
+        if segs.is_empty() {
+            return None;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for s in segs {
+            min_x = min_x.min(s.p1.x).min(s.p2.x);
+            max_x = max_x.max(s.p1.x).max(s.p2.x);
+            min_y = min_y.min(s.p1.y).min(s.p2.y);
+            max_y = max_y.max(s.p1.y).max(s.p2.y);
+        }
+        let w = (max_x - min_x).abs();
+        let h = (max_y - min_y).abs();
+        if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    /// Detects the `(width_mm, length_mm, source_label)` to pack on the pallet:
+    /// 1. User-selected rectangle/segments (excluding pallet frame & packed boxes; sample box IS allowed).
+    /// 2. Sample reference rectangle if the user resized/edited it.
+    /// 3. Any newly drawn rectangle/shape added AFTER the previous pallet calculation.
+    /// 4. Manually typed Ancho × Largo in the Paletizado options bar.
+    /// 5. Current troquel's detected `Ancho × Largo` (`parametric::analyze_dieline`).
+    /// 6. Bounding box of all non-auxiliary segments on the canvas.
+    /// 7. Current `pallet_box_w × pallet_box_l` fallback.
+    fn detect_box_footprint_for_pallet(
+        &mut self,
+        prefer_custom_or_selection: bool,
+    ) -> Option<(f64, f64, &'static str)> {
+        // 1. Explicit selection (e.g. user selected a custom rectangle they drew)
+        if !self.selected.is_empty() {
+            let sel_segs: Vec<&Segment> = self
+                .doc
+                .segments
+                .iter()
+                .filter(|s| {
+                    if !self.selected.contains(&s.id) {
+                        return false;
+                    }
+                    // Allow selecting the reference rectangle, ignore pallet frame & packed boxes
+                    let is_sample = self.pallet_sample_group_id.is_some()
+                        && s.group_id == self.pallet_sample_group_id;
+                    is_sample || !crate::planar::is_auxiliary_segment(s)
+                })
+                .collect();
+            if let Some((w, h)) = Self::segments_bbox_dims(&sel_segs) {
+                return Some((w, h, "rectángulo seleccionado"));
+            }
+        }
+
+        if prefer_custom_or_selection {
+            // 2. Did the user edit/resize the sample reference rectangle?
+            if let (Some(sgid), Some(last)) = (self.pallet_sample_group_id, &self.pallet_last_solution) {
+                let sample_segs: Vec<&Segment> = self
+                    .doc
+                    .segments
+                    .iter()
+                    .filter(|s| s.group_id == Some(sgid))
+                    .collect();
+                if let Some((sw, sh)) = Self::segments_bbox_dims(&sample_segs) {
+                    if (sw - last.box_w).abs() > 0.25 || (sh - last.box_l).abs() > 0.25 {
+                        return Some((sw, sh, "rectángulo de referencia"));
+                    }
+                }
+            }
+
+            // 3. Did the user draw a new standalone custom rectangle (4 segments) after the last pallet calculation?
+            if self.pallet_last_max_seg_id > 0 {
+                let newer_segs: Vec<&Segment> = self
+                    .doc
+                    .segments
+                    .iter()
+                    .filter(|s| {
+                        s.id > self.pallet_last_max_seg_id && !crate::planar::is_auxiliary_segment(s)
+                    })
+                    .collect();
+                if newer_segs.len() == 4 {
+                    if let Some((nw, nh)) = Self::segments_bbox_dims(&newer_segs) {
+                        return Some((nw, nh, "rectángulo propio"));
+                    }
+                }
+            }
+
+            // 4. Did the user manually adjust Ancho / Largo in the options bar?
+            if self.pallet_dims_manual && self.pallet_box_w >= 1.0 && self.pallet_box_l >= 1.0 {
+                return Some((self.pallet_box_w, self.pallet_box_l, "medidas manuales"));
+            }
+        }
+
+        // 5. Troquel Ancho × Largo from parametric analysis (same Single Source of Truth as HUD!)
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, false);
+        let analysis = parametric::analyze_dieline(&self.planar);
+        if analysis.width_mm >= 1.0 && analysis.length_mm >= 1.0 {
+            return Some((analysis.width_mm, analysis.length_mm, "troquel"));
+        }
+
+        // 6. Fallback: bounding box of any non-auxiliary geometry (e.g. a single drawn rectangle)
+        let non_aux: Vec<&Segment> = self
+            .doc
+            .segments
+            .iter()
+            .filter(|s| !crate::planar::is_auxiliary_segment(s))
+            .collect();
+        if let Some((w, h)) = Self::segments_bbox_dims(&non_aux) {
+            return Some((w, h, "rectángulo en lienzo"));
+        }
+
+        // 7. Fallback to manual dimensions if valid
+        if self.pallet_box_w >= 1.0 && self.pallet_box_l >= 1.0 {
+            return Some((self.pallet_box_w, self.pallet_box_l, "medidas manuales"));
+        }
+
+        None
+    }
+
+    fn run_palletize(&mut self, kind: PalletKind, prefer_custom_or_selection: bool) {
+        self.pallet_kind = kind;
+        let Some((bw, bl, src_lbl)) = self.detect_box_footprint_for_pallet(prefer_custom_or_selection) else {
+            self.status = "Paletizado: carga un troquel o dibuja un rectángulo (C) y pulsa Calcular.".into();
+            return;
+        };
+
+        self.pallet_box_w = bw;
+        self.pallet_box_l = bl;
+        self.doc.push_undo();
+        let res = palletize::draw_pallet_layout_on_doc(
+            &mut self.doc,
+            kind,
+            bw,
+            bl,
+            self.pallet_group_id,
+            self.pallet_sample_group_id,
+            &self.pallet_fill_ids,
+            &self.pallet_text_ids,
+        );
+
+        let total = res.solution.boxes.len();
+        let c0 = res.solution.count_0;
+        let c90 = res.solution.count_90;
+        let util = res.solution.utilization_pct;
+        let (pw, pl) = kind.dimensions_mm();
+
+        self.pallet_group_id = Some(res.pallet_group_id);
+        self.pallet_sample_group_id = Some(res.sample_group_id);
+        self.pallet_fill_ids = res.fill_ids;
+        self.pallet_text_ids = res.text_ids;
+        self.pallet_last_solution = Some(res.solution);
+        self.pallet_dims_manual = false;
+        self.pallet_last_max_seg_id = self.doc.segments.iter().map(|s| s.id).max().unwrap_or(0);
+        self.selected.clear();
+        self.draft = None;
+        self.spatial.ensure_fresh(&self.doc);
+        self.pending_fit = true;
+
+        let orient_str = match (c0, c90) {
+            (n, 0) => format!("{n} a 0°"),
+            (0, n) => format!("{n} a 90°"),
+            (a, b) => format!("{a} a 0° + {b} a 90°"),
+        };
+        self.status = if total == 0 {
+            format!(
+                "{} ({pw:.0}×{pl:.0} mm): la caja ({bw:.1} × {bl:.1} mm, {src_lbl}) es más grande que el palé.",
+                kind.label()
+            )
+        } else {
+            format!(
+                "{} ({pw:.0}×{pl:.0} mm): {total} uds/capa ({orient_str}) · {util:.1}% · Rectángulo {bw:.1} × {bl:.1} mm ({src_lbl}).",
+                kind.label()
+            )
+        };
+    }
+
+    fn clear_pallet(&mut self) {
+        self.doc.push_undo();
+        palletize::clear_pallet_from_doc(
+            &mut self.doc,
+            self.pallet_group_id,
+            self.pallet_sample_group_id,
+            &self.pallet_fill_ids,
+            &self.pallet_text_ids,
+        );
+        self.reset_pallet_state();
+        self.selected.clear();
+        self.spatial.ensure_fresh(&self.doc);
+        self.status = "Paletizado eliminado del lienzo.".into();
     }
 
     fn refresh_stamp_cards(&mut self) {
@@ -10173,6 +10410,7 @@ impl eframe::App for CadApp {
                     if ui.button(RichText::new("Reset").color(reset_col)).clicked() {
                         self.doc = Document::new();
                         self.dieboard_group_id = None;
+                        self.reset_pallet_state();
                         self.selected.clear();
                         self.draft = None;
                         self.last_paste = None;
@@ -11281,6 +11519,69 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Card 'Paletizado' a la derecha de 'Técnico': Palé Americano (1200×1000) y Palé Europeo (1200×800)
+                    {
+                        let is_active = self.tool == Tool::Palletize;
+                        let accent = Color32::from_rgb(0x10, 0xb9, 0x81);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(98.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x05, 0x96, 0x69)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_active || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(40.0, 28.0),
+                        );
+                        icons::draw_palletize_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "Paletizado",
+                            FontId::proportional(12.5),
+                            if is_active { Color32::WHITE } else { text_primary },
+                        );
+
+                        if resp
+                            .on_hover_text("Paletizado en planta: Palé Americano (1200×1000) o Palé Europeo (1200×800) con giro óptimo 0°/90° (abajo en Opciones)")
+                            .clicked()
+                        {
+                            self.set_tool(Tool::Palletize);
+                            if let Some((bw, bl, _)) = self.detect_box_footprint_for_pallet(false) {
+                                self.pallet_box_w = bw;
+                                self.pallet_box_l = bl;
+                            }
+                            self.status = "Paletizado activo: elige 'Palé Americano' o 'Palé Europeo' abajo, o dibuja tu rectángulo y pulsa 'Calcular'.".into();
+                        }
+                    }
+
                     // Round '?' Ayuda button aligned at the far right of the toolbar row
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let is_open = self.show_help_modal;
@@ -11365,6 +11666,7 @@ impl eframe::App for CadApp {
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
                         Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
                         Tool::Tecnico => "Técnico: Cruz roja elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo) · Elegir Base y Apoyo para plegado 3D.",
+                        Tool::Palletize => "Paletizado: elige Palé Americano (1200×1000) o Palé Europeo (1200×800), o dibuja/selecciona tu propio rectángulo y pulsa Calcular (gira cajas a 0° y 90°).",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -12963,6 +13265,69 @@ impl eframe::App for CadApp {
                                 self.status = "Apoyo automático restablecido a la cara principal.".into();
                             }
                         }
+                        Tool::Palletize => {
+                            if opt_mode_btn(
+                                ui,
+                                "Palé Americano (1200×1000)",
+                                self.pallet_kind == PalletKind::American && self.pallet_last_solution.is_some(),
+                                Color32::from_rgb(0xd9, 0x77, 0x06),
+                            ) {
+                                let keep_manual = self.pallet_dims_manual;
+                                self.run_palletize(PalletKind::American, keep_manual);
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Palé Europeo (1200×800)",
+                                self.pallet_kind == PalletKind::European && self.pallet_last_solution.is_some(),
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
+                                let keep_manual = self.pallet_dims_manual;
+                                self.run_palletize(PalletKind::European, keep_manual);
+                            }
+
+                            ui.separator();
+
+                            if wheel_f64(ui, "Ancho (mm)", &mut self.pallet_box_w, 5.0, 5.0, 1200.0) {
+                                self.pallet_dims_manual = true;
+                            }
+                            if wheel_f64(ui, "Largo (mm)", &mut self.pallet_box_l, 5.0, 5.0, 1200.0) {
+                                self.pallet_dims_manual = true;
+                            }
+
+                            if opt_action_btn(ui, "Calcular", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                let kind = self.pallet_kind;
+                                self.run_palletize(kind, true);
+                            }
+
+                            if self.pallet_group_id.is_some()
+                                && opt_action_btn(ui, "Limpiar palé", Color32::from_rgb(0xef, 0x44, 0x44))
+                            {
+                                self.clear_pallet();
+                            }
+
+                            if let Some(sol) = &self.pallet_last_solution {
+                                ui.separator();
+                                let orient = match (sol.count_0, sol.count_90) {
+                                    (a, 0) => format!("{a} a 0°"),
+                                    (0, b) => format!("{b} a 90°"),
+                                    (a, b) => format!("{a} a 0° + {b} a 90°"),
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} uds/capa ({orient}) · {:.1}%",
+                                        sol.boxes.len(),
+                                        sol.utilization_pct
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if light {
+                                        Color32::from_rgb(0x04, 0x78, 0x57)
+                                    } else {
+                                        Color32::from_rgb(0x34, 0xd3, 0x99)
+                                    }),
+                                );
+                            }
+                        }
                         Tool::Guide => {
                             if opt_mode_btn(ui, "— Horizontal", !self.guide_use_angle && self.guide_horizontal, Color32::from_rgb(0x0d, 0x94, 0x88)) {
                                 self.guide_horizontal = true;
@@ -14191,7 +14556,7 @@ impl eframe::App for CadApp {
                     && !transform_handle_active
                     && (matches!(
                         self.tool,
-                        Tool::Select | Tool::Align | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom
+                        Tool::Select | Tool::Align | Tool::Transform | Tool::Erase | Tool::ErasePartial | Tool::Zoom | Tool::Palletize
                     ) || (self.tool == Tool::Stretch && !matches!(self.draft, Some(Draft::StretchReady { .. }))));
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
@@ -14213,7 +14578,7 @@ impl eframe::App for CadApp {
                             let min = Vec2::new(start.x.min(current.x), start.y.min(current.y));
                             let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
                             match self.tool {
-                                Tool::Select | Tool::Align | Tool::Transform => {
+                                Tool::Select | Tool::Align | Tool::Transform | Tool::Palletize => {
                                     let seg_ids = self.spatial.segments_in_box(&self.doc, min, max);
                                     let guide_ids = if self.tool == Tool::Transform {
                                         Vec::new()

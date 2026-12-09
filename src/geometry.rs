@@ -3336,6 +3336,9 @@ pub fn add_dieboard_template(
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for s in &doc.segments {
+        if crate::planar::is_pallet_segment(s) {
+            continue;
+        }
         min_x = min_x.min(s.p1.x).min(s.p2.x);
         max_x = max_x.max(s.p1.x).max(s.p2.x);
         min_y = min_y.min(s.p1.y).min(s.p2.y);

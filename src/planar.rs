@@ -2,6 +2,9 @@ use std::collections::HashMap;
 
 use crate::geometry::{DIEBOARD_GRIPPER_RGB, DIEBOARD_WOOD_RGB};
 use crate::model::{Document, Segment, StrokeKind, Vec2};
+use crate::palletize::{
+    PALLET_BOX_0_RGB, PALLET_BOX_90_RGB, PALLET_SAMPLE_RGB, PALLET_SLAT_RGB, PALLET_WOOD_RGB,
+};
 
 /// Returns `true` if the segment belongs to the wooden die-board template
 /// (outer frame, carrying handle, or bottom gripper block).
@@ -11,6 +14,27 @@ pub fn is_dieboard_segment(s: &Segment) -> bool {
         s.stroke_color,
         Some(DIEBOARD_WOOD_RGB) | Some(DIEBOARD_GRIPPER_RGB)
     )
+}
+
+/// Returns `true` if the segment belongs to a top-down palletization diagram
+/// (pallet frame, slats, packed boxes, or box footprint reference rectangle).
+#[inline]
+pub fn is_pallet_segment(s: &Segment) -> bool {
+    matches!(
+        s.stroke_color,
+        Some(PALLET_WOOD_RGB)
+            | Some(PALLET_SLAT_RGB)
+            | Some(PALLET_BOX_0_RGB)
+            | Some(PALLET_BOX_90_RGB)
+            | Some(PALLET_SAMPLE_RGB)
+    )
+}
+
+/// Returns `true` if the segment is auxiliary (wooden dieboard or palletization)
+/// and must be excluded from dieline face detection, 3D folding, and auto-cotas.
+#[inline]
+pub fn is_auxiliary_segment(s: &Segment) -> bool {
+    is_dieboard_segment(s) || is_pallet_segment(s)
 }
 
 const WELD_EPS: f64 = 0.25;
@@ -368,7 +392,7 @@ pub fn build_planar_graph_with_options(
     let raw: Vec<RawSeg> = doc
         .segments
         .iter()
-        .filter(|s| s.length() >= MIN_SEG_LEN && !is_dieboard_segment(s))
+        .filter(|s| s.length() >= MIN_SEG_LEN && !is_auxiliary_segment(s))
         .map(|s| RawSeg {
             p1: s.p1,
             p2: s.p2,

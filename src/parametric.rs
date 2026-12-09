@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::geometry;
 use crate::model::{Document, DocumentSnapshot, GuideOrientation, Vec2};
-use crate::planar::{is_dieboard_segment, point_in_polygon, PlanarFace, PlanarGraph};
+use crate::planar::{is_auxiliary_segment, point_in_polygon, PlanarFace, PlanarGraph};
 
 /// Logical packaging dimension axes (Ancho = Width, Largo = Length, Alto = Height).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -846,7 +846,7 @@ fn find_rigid_interior_groups(
         .segments
         .iter()
         .enumerate()
-        .filter(|(_, s)| !is_dieboard_segment(s))
+        .filter(|(_, s)| !is_auxiliary_segment(s))
         .map(|(i, _)| i)
         .collect();
     if non_db.is_empty() || planar.faces.is_empty() {
@@ -1372,7 +1372,7 @@ pub fn resize_document_parametric(
     // Remove wooden dieboard segments temporarily (we'll re-fit it cleanly at the end if present!)
     if source.had_dieboard {
         out_doc.segments.retain(|s| {
-            !is_dieboard_segment(s)
+            !is_auxiliary_segment(s)
                 && source
                     .dieboard_group_id
                     .map_or(true, |gid| s.group_id != Some(gid))

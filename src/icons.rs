@@ -450,6 +450,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::Tecnico => {
             draw_tecnico_icon(painter, rect, col);
         }
+        Tool::Palletize => {
+            draw_palletize_icon(painter, rect, col);
+        }
     }
 }
 
@@ -1284,4 +1287,57 @@ pub fn draw_plotter_icon(painter: &Painter, rect: Rect, col: Color32) {
         [Pos2::new(sheet.min.x + 2.0, tip.y), tip],
         Stroke::new(1.1_f32, col),
     );
+}
+
+/// Draws a crisp top-down (vista cenital) Palletization ("Paletizado") icon:
+/// wooden pallet rectangle with slats + mixed 0° (cyan) and 90° (amber) packed boxes inside.
+pub fn draw_palletize_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let board = rect.shrink2(EguiVec2::new(1.0, 2.0));
+    let wood_fill = Color32::from_rgba_unmultiplied(0xc2, 0x8b, 0x4e, 60);
+    let wood_border = Stroke::new(1.4_f32, col);
+    let slat_col = Color32::from_rgba_unmultiplied(0xc2, 0x8b, 0x4e, 110);
+
+    // 1. Pallet base
+    painter.rect_filled(board, 2.0, wood_fill);
+    // Subtle top-down wooden deck slats
+    for frac in [0.25_f32, 0.50, 0.75] {
+        let y = board.min.y + board.height() * frac;
+        painter.line_segment(
+            [Pos2::new(board.min.x + 1.5, y), Pos2::new(board.max.x - 1.5, y)],
+            Stroke::new(0.8_f32, slat_col),
+        );
+    }
+    painter.rect_stroke(board, 2.0, wood_border, egui::StrokeKind::Inside);
+
+    // 2. Mixed 0° (left, horizontal) & 90° (right, vertical) packed boxes inside pallet
+    let inner = board.shrink(3.0);
+    let split_x = inner.min.x + inner.width() * 0.56;
+    let mid_y = inner.center().y;
+    let gap = 1.4_f32;
+
+    let box0_fill = Color32::from_rgba_unmultiplied(0x06, 0xb6, 0xd4, 95);
+    let box0_stroke = Stroke::new(1.1_f32, Color32::from_rgb(0x06, 0xb6, 0xd4));
+    let box90_fill = Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 105);
+    let box90_stroke = Stroke::new(1.1_f32, Color32::from_rgb(0xf5, 0x9e, 0x0b));
+
+    // Two horizontal boxes (0°) on left
+    let b1 = Rect::from_min_max(inner.min, Pos2::new(split_x - gap * 0.5, mid_y - gap * 0.5));
+    let b2 = Rect::from_min_max(
+        Pos2::new(inner.min.x, mid_y + gap * 0.5),
+        Pos2::new(split_x - gap * 0.5, inner.max.y),
+    );
+    for b in [b1, b2] {
+        painter.rect_filled(b, 0.8, box0_fill);
+        painter.rect_stroke(b, 0.8, box0_stroke, egui::StrokeKind::Inside);
+    }
+
+    // Two vertical rotated boxes (90°) on right
+    let rx0 = split_x + gap * 0.5;
+    let rmid = 0.5 * (rx0 + inner.max.x);
+    let b3 = Rect::from_min_max(Pos2::new(rx0, inner.min.y), Pos2::new(rmid - gap * 0.4, inner.max.y));
+    let b4 = Rect::from_min_max(Pos2::new(rmid + gap * 0.4, inner.min.y), inner.max);
+    for b in [b3, b4] {
+        painter.rect_filled(b, 0.8, box90_fill);
+        painter.rect_stroke(b, 0.8, box90_stroke, egui::StrokeKind::Inside);
+    }
 }
