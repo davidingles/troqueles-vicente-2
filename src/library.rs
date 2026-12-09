@@ -1118,8 +1118,10 @@ pub fn draw_library_card_preview_2d(
     if t.segs_2d.is_empty() {
         return;
     }
-    let cut_s = Stroke::new(1.15_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
-    let fold_s = Stroke::new(1.0_f32, Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+    let cut_s = Stroke::new(1.15_f32, Color32::from_rgb(cr, cg, cb));
+    let fold_s = Stroke::new(1.0_f32, Color32::from_rgb(fr, fg, fb));
 
     let avail_w = (rect.width() - 8.0).max(8.0);
     let avail_h = (rect.height() - 4.0).max(8.0);

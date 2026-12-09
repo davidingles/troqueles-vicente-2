@@ -207,7 +207,7 @@ pub fn show_3d_viewport(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "Dibuja o importa un troquel con caras cerradas\ny líneas magenta (hendido) para verlo plegarse en 3D.",
+            "Dibuja o importa un troquel con caras cerradas\ny líneas rojas (hendido) para verlo plegarse en 3D.",
             FontId::proportional(14.0),
             Color32::from_rgb(0x94, 0xa3, 0xb8),
         );
@@ -266,7 +266,8 @@ pub fn show_3d_viewport(
     }
 
     // 3. Crisp crease highlights
-    let crease_stroke = Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(0xe5, 0x00, 0x7d, 165));
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
+    let crease_stroke = Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(fr, fg, fb, 185));
     for &(a, b, is_fold) in &mesh_3d.outline_edges {
         if !is_fold {
             continue;

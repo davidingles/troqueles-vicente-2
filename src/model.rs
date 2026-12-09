@@ -112,8 +112,8 @@ pub enum StrokeKind {
 impl StrokeKind {
     pub fn default_rgb(self) -> [u8; 3] {
         match self {
-            StrokeKind::Cut => [0x00, 0x9e, 0xe3],  // #009ee3 Azul corte
-            StrokeKind::Fold => [0xe5, 0x00, 0x7d], // #e5007d Magenta hendido
+            StrokeKind::Cut => [0x00, 0x5c, 0xc5],  // #005cc5 Azul corte (más oscuro)
+            StrokeKind::Fold => [0xe5, 0x22, 0x22], // #e52222 Rojo hendido
         }
     }
 }

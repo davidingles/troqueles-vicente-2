@@ -261,7 +261,7 @@ pub fn draw_artwork_overlay(
     );
 }
 
-/// Renders a crisp, auto-fitted 2D vector dieline preview (Cut #009ee3 / Fold #e5007d) inside any modal card.
+/// Renders a crisp, auto-fitted 2D vector dieline preview (Cut #005cc5 / Fold #e52222) inside any modal card.
 pub fn draw_dieline_preview(painter: &Painter, rect: Rect, segs: &[(Vec2, Vec2, StrokeKind)]) {
     painter.rect_filled(rect, 5.0, Color32::from_rgb(0x07, 0x0a, 0x0f));
     painter.rect_stroke(
@@ -301,8 +301,10 @@ pub fn draw_dieline_preview(painter: &Painter, rect: Rect, segs: &[(Vec2, Vec2, 
         )
     };
 
-    let cut_s = Stroke::new(1.25_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
-    let fold_s = Stroke::new(1.15_f32, Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+    let cut_s = Stroke::new(1.25_f32, Color32::from_rgb(cr, cg, cb));
+    let fold_s = Stroke::new(1.15_f32, Color32::from_rgb(fr, fg, fb));
     let p = painter.with_clip_rect(rect.shrink(2.0));
     for &(a, b, kind) in segs {
         let s = match kind {
@@ -1028,11 +1030,18 @@ pub fn draw_cad_scene(
         );
     }
 
-    // 3. Infinite Guides (subtle dark gray; highlighted in cyan when selected)
+    // Selection color: pure white on dark canvas (dark ink on white paper so it remains visible)
+    let sel_rgb = if light_canvas {
+        [0x0f, 0x17, 0x2a]
+    } else {
+        [0xff, 0xff, 0xff]
+    };
+    let sel_col = Color32::from_rgb(sel_rgb[0], sel_rgb[1], sel_rgb[2]);
+
+    // 3. Infinite Guides (subtle dark gray; turns white when selected)
     let diag = canvas_rect.width().hypot(canvas_rect.height()) + 200.0;
     let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(88, 96, 108, 115));
-    let guide_halo = Stroke::new(4.5, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 65));
-    let guide_sel = Stroke::new(1.8, Color32::from_rgb(0x38, 0xbd, 0xf8));
+    let guide_sel = Stroke::new(1.0, sel_col);
     for g in &doc.guides {
         let (p0, v) = g.line_def();
         let s0 = cam.world_to_screen(canvas_rect, p0);
@@ -1040,7 +1049,6 @@ pub fn draw_cad_scene(
         let a = s0 - dir * diag;
         let b = s0 + dir * diag;
         if selected_ids.contains(&g.id) {
-            draw_dashed_line(&p, a, b, guide_halo, 7.0, 5.0);
             draw_dashed_line(&p, a, b, guide_sel, 7.0, 5.0);
         } else {
             draw_dashed_line(&p, a, b, guide_stroke, 7.0, 5.0);
@@ -1068,40 +1076,7 @@ pub fn draw_cad_scene(
     // 5. User Dimensions (Acotar — ALWAYS drawn UNDERNEATH drawing segments so arrows never cover lines!)
     for dim in &doc.dimensions {
         let is_sel = selected_ids.contains(&dim.id);
-        let col = if is_sel { [0x38, 0xbd, 0xf8] } else { dim.color };
-        if is_sel {
-            match dim.kind {
-                DimensionKind::Angle {
-                    vertex,
-                    start_angle,
-                    sweep_angle,
-                    arc_radius,
-                } => {
-                    let steps = 28usize;
-                    let mut pts = Vec::with_capacity(steps + 1);
-                    for k in 0..=steps {
-                        let a = start_angle + sweep_angle * (k as f64) / (steps as f64);
-                        pts.push(cam.world_to_screen(
-                            canvas_rect,
-                            Vec2::new(vertex.x + a.cos() * arc_radius, vertex.y + a.sin() * arc_radius),
-                        ));
-                    }
-                    p.add(egui::Shape::line(
-                        pts,
-                        Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)),
-                    ));
-                }
-                _ => {
-                    let (d1, d2) = dim.line_endpoints();
-                    let sa = cam.world_to_screen(canvas_rect, d1);
-                    let sb = cam.world_to_screen(canvas_rect, d2);
-                    p.line_segment(
-                        [sa, sb],
-                        Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 75)),
-                    );
-                }
-            }
-        }
+        let col = if is_sel { sel_rgb } else { dim.color };
         draw_dimension_typed_styled(
             &p,
             canvas_rect,
@@ -1156,14 +1131,12 @@ pub fn draw_cad_scene(
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         };
 
-        if selected_ids.contains(&seg.id) {
-            // Fast 2-pass GPU halo glow (no CPU blur!)
-            let halo = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 72);
-            p.line_segment([a, b], Stroke::new(6.0_f32, halo));
-            p.line_segment([a, b], Stroke::new(2.4_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)));
+        let col = if selected_ids.contains(&seg.id) {
+            sel_col
         } else {
-            p.line_segment([a, b], Stroke::new(1.35_f32, base_col));
-        }
+            base_col
+        };
+        p.line_segment([a, b], Stroke::new(1.35_f32, col));
     }
 
     // Render detected circles as TRUE smooth curves (zero straight-line facets at any zoom!)
@@ -1184,14 +1157,15 @@ pub fn draw_cad_scene(
             .and_then(|id| doc.find_segment_index(*id))
             .map(|idx| doc.segments[idx].effective_rgb())
             .unwrap_or_else(|| StrokeKind::Cut.default_rgb());
-        let base_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        if is_sel {
-            let halo = Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 72);
-            p.circle_stroke(cs, r_px, Stroke::new(6.0_f32, halo));
-            p.circle_stroke(cs, r_px, Stroke::new(2.4_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)));
+        let base_col = if light_canvas && rgb[0] > 235 && rgb[1] > 235 && rgb[2] > 235 {
+            Color32::from_rgb(0x11, 0x18, 0x27)
+        } else if !light_canvas && rgb[0] < 24 && rgb[1] < 24 && rgb[2] < 24 {
+            Color32::from_rgb(0xe2, 0xe8, 0xf0)
         } else {
-            p.circle_stroke(cs, r_px, Stroke::new(1.35_f32, base_col));
-        }
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        };
+        let col = if is_sel { sel_col } else { base_col };
+        p.circle_stroke(cs, r_px, Stroke::new(1.35_f32, col));
     }
 
     // 7. User Text annotations (Texto tool)
@@ -1201,23 +1175,13 @@ pub fn draw_cad_scene(
         }
         let s_pos = cam.world_to_screen(canvas_rect, txt.pos);
         let font_px = ((txt.size_mm as f64) * cam.zoom).clamp(4.0, 360.0) as f32;
-        let col = Color32::from_rgb(txt.color[0], txt.color[1], txt.color[2]);
+        let col = if selected_ids.contains(&txt.id) {
+            sel_col
+        } else {
+            Color32::from_rgb(txt.color[0], txt.color[1], txt.color[2])
+        };
         let galley = p.layout_no_wrap(txt.content.clone(), FontId::proportional(font_px), col);
         let rect = Rect::from_center_size(s_pos, galley.size());
-        if selected_ids.contains(&txt.id) {
-            let sel_rect = rect.expand(4.0);
-            p.rect_filled(
-                sel_rect,
-                3.0,
-                Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 36),
-            );
-            p.rect_stroke(
-                sel_rect,
-                3.0,
-                Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8)),
-                egui::StrokeKind::Outside,
-            );
-        }
         p.galley(rect.min, galley, col);
     }
 }
@@ -1543,7 +1507,8 @@ pub fn draw_planar_overlay(
                 .collect();
             let is_base = Some(face.id) == planar.base_face_id;
             let fill = if is_base {
-                Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 46)
+                let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+                Color32::from_rgba_unmultiplied(cr, cg, cb, 56)
             } else {
                 Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 16)
             };
@@ -1673,8 +1638,9 @@ pub fn draw_parts_highlight_overlay(
     );
     let p = painter.with_clip_rect(draw_rect);
 
-    let fill_col = Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 56);
-    let border_stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+    let fill_col = Color32::from_rgba_unmultiplied(cr, cg, cb, 62);
+    let border_stroke = Stroke::new(2.0_f32, Color32::from_rgb(cr, cg, cb));
 
     for &fid in highlight_face_ids {
         if let Some(face) = planar.faces.iter().find(|f| f.id == fid) {

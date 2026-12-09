@@ -1095,7 +1095,7 @@ pub fn scale_segments(doc: &mut Document, ids: &[u64], origin: Vec2, factor: f64
     Ok(())
 }
 
-/// Applies color to segments: magenta (#e5007d) -> real Fold, blue (#009ee3) -> real Cut, other -> stroke_color.
+/// Applies color to segments: red (#e52222) -> real Fold, dark blue (#005cc5) -> real Cut, other -> stroke_color.
 pub fn apply_color_to_segments(doc: &mut Document, ids: &[u64], rgb: [u8; 3]) -> usize {
     let id_set: HashSet<u64> = ids.iter().copied().collect();
     let mut count = 0;

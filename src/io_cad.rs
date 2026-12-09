@@ -17,6 +17,22 @@ pub fn load_project_json(path: &Path) -> Result<Document, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Error leyendo archivo: {e}"))?;
     let mut doc: Document =
         serde_json::from_str(&text).map_err(|e| format!("Archivo de proyecto inválido: {e}"))?;
+    // Normalize legacy default Cut (#009ee3) / Fold (#e5007d) explicit stroke_color to None
+    // so loaded projects seamlessly adopt the updated standard palette.
+    for s in &mut doc.segments {
+        if (s.kind == StrokeKind::Cut && s.stroke_color == Some([0x00, 0x9e, 0xe3]))
+            || (s.kind == StrokeKind::Fold && s.stroke_color == Some([0xe5, 0x00, 0x7d]))
+        {
+            s.stroke_color = None;
+        }
+    }
+    for bp in &mut doc.bezier_paths {
+        if (bp.kind == StrokeKind::Cut && bp.stroke_color == Some([0x00, 0x9e, 0xe3]))
+            || (bp.kind == StrokeKind::Fold && bp.stroke_color == Some([0xe5, 0x00, 0x7d]))
+        {
+            bp.stroke_color = None;
+        }
+    }
     doc.mark_changed();
     Ok(doc)
 }
@@ -62,7 +78,10 @@ pub fn export_svg_1to1(doc: &Document) -> String {
     }
 
     // Cut layer
-    out.push_str("  <g id=\"CUT\" fill=\"none\" stroke=\"#009ee3\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n");
+    let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+    out.push_str(&format!(
+        "  <g id=\"CUT\" fill=\"none\" stroke=\"#{cr:02x}{cg:02x}{cb:02x}\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n"
+    ));
     for c in &circles {
         let first_seg = c.seg_ids.first().and_then(|id| doc.find_segment_index(*id)).map(|i| &doc.segments[i]);
         if first_seg.map_or(true, |s| s.kind == StrokeKind::Cut) {
@@ -101,7 +120,10 @@ pub fn export_svg_1to1(doc: &Document) -> String {
     out.push_str("  </g>\n");
 
     // Fold / Crease layer
-    out.push_str("  <g id=\"CREASE\" fill=\"none\" stroke=\"#e5007d\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n");
+    let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+    out.push_str(&format!(
+        "  <g id=\"CREASE\" fill=\"none\" stroke=\"#{fr:02x}{fg:02x}{fb:02x}\" stroke-width=\"0.35\" stroke-linecap=\"round\">\n"
+    ));
     for c in &circles {
         let first_seg = c.seg_ids.first().and_then(|id| doc.find_segment_index(*id)).map(|i| &doc.segments[i]);
         if first_seg.map_or(false, |s| s.kind == StrokeKind::Fold) {
@@ -303,12 +325,12 @@ fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
     match s.as_str() {
         "black" => Some([0x00, 0x00, 0x00]),
         "white" => Some([0xff, 0xff, 0xff]),
-        "red" => Some([0xef, 0x44, 0x44]),
+        "red" => Some(StrokeKind::Fold.default_rgb()),
         "green" => Some([0x22, 0xc5, 0x5e]),
         "lime" => Some([0x84, 0xcc, 0x16]),
-        "blue" => Some([0x00, 0x9e, 0xe3]),
+        "blue" => Some(StrokeKind::Cut.default_rgb()),
         "cyan" | "aqua" => Some([0x06, 0xb6, 0xd4]),
-        "magenta" | "fuchsia" => Some([0xe5, 0x00, 0x7d]),
+        "magenta" | "fuchsia" => Some(StrokeKind::Fold.default_rgb()),
         "yellow" => Some([0xfa, 0xcc, 0x15]),
         "orange" => Some([0xf9, 0x73, 0x16]),
         "purple" => Some([0xa8, 0x55, 0xf7]),
@@ -346,6 +368,15 @@ fn is_fold_hint(tag: &str, group_fold: bool) -> bool {
         || lower.contains("dobl")
         || lower.contains("score")
         || lower.contains("stroke-dasharray")
+        || lower.contains("#e52222")
+        || lower.contains("#ff0000")
+        || lower.contains("#dc2626")
+        || lower.contains("#ef4444")
+        || lower.contains("stroke=\"red\"")
+        || lower.contains("stroke:red")
+        || lower.contains("stroke: red")
+        || lower.contains("rgb(229,34,34)")
+        || lower.contains("rgb(229, 34, 34)")
         || lower.contains("#e5007d")
         || lower.contains("#ff00ff")
         || lower.contains("#ec4899")
@@ -356,7 +387,11 @@ fn is_fold_hint(tag: &str, group_fold: bool) -> bool {
     {
         return true;
     }
-    if lower.contains("#009ee3") || lower.contains("#0000ff") || lower.contains("id=\"cut\"") {
+    if lower.contains("#005cc5")
+        || lower.contains("#009ee3")
+        || lower.contains("#0000ff")
+        || lower.contains("id=\"cut\"")
+    {
         return false;
     }
     group_fold
@@ -715,11 +750,26 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
 
         let group_fold = *group_fold_stack.last().unwrap_or(&false);
         let group_col = *group_color_stack.last().unwrap_or(&None);
-        let stroke_col = extract_svg_stroke_color(trimmed, group_col);
+        let raw_stroke_col = extract_svg_stroke_color(trimmed, group_col);
         let kind = if is_fold_hint(trimmed, group_fold) {
             StrokeKind::Fold
         } else {
             StrokeKind::Cut
+        };
+        let stroke_col = match (kind, raw_stroke_col) {
+            (StrokeKind::Cut, Some(rgb))
+                if rgb == StrokeKind::Cut.default_rgb() || rgb == [0x00, 0x9e, 0xe3] =>
+            {
+                None
+            }
+            (StrokeKind::Fold, Some(rgb))
+                if rgb == StrokeKind::Fold.default_rgb()
+                    || rgb == [0xe5, 0x00, 0x7d]
+                    || rgb == [0xff, 0x00, 0xff] =>
+            {
+                None
+            }
+            (_, other) => other,
         };
 
         if trimmed.starts_with("<line") {
@@ -875,11 +925,11 @@ pub fn export_dxf_1to1(doc: &Document) -> String {
     let mut out = String::with_capacity(doc.segments.len() * 110 + 600);
     // Header
     out.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
-    // Layer table (CUT = color 5, CREASE = color 6 magenta)
+    // Layer table (CUT = color 5 blue, CREASE = color 1 red)
     out.push_str(
         "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n\
          0\nLAYER\n2\nCUT\n70\n0\n62\n5\n6\nCONTINUOUS\n\
-         0\nLAYER\n2\nCREASE\n70\n0\n62\n6\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nCREASE\n70\n0\n62\n1\n6\nCONTINUOUS\n\
          0\nENDTAB\n0\nENDSEC\n",
     );
     // Entities
@@ -898,7 +948,7 @@ pub fn export_dxf_1to1(doc: &Document) -> String {
             .unwrap_or(StrokeKind::Cut);
         let (layer, color) = match kind {
             StrokeKind::Cut => ("CUT", 5),
-            StrokeKind::Fold => ("CREASE", 6),
+            StrokeKind::Fold => ("CREASE", 1),
         };
         out.push_str(&format!(
             "0\nCIRCLE\n8\n{layer}\n62\n{color}\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n40\n{:.4}\n",
@@ -911,7 +961,7 @@ pub fn export_dxf_1to1(doc: &Document) -> String {
         }
         let (layer, color) = match s.kind {
             StrokeKind::Cut => ("CUT", 5),
-            StrokeKind::Fold => ("CREASE", 6),
+            StrokeKind::Fold => ("CREASE", 1),
         };
         out.push_str(&format!(
             "0\nLINE\n8\n{layer}\n62\n{color}\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n11\n{:.4}\n21\n{:.4}\n31\n0.0\n",
@@ -934,6 +984,7 @@ fn dxf_kind(layer: &str, color: i32, linetype: &str) -> StrokeKind {
         || l.contains("hendido")
         || l.contains("dobl")
         || l.contains("score")
+        || color == 1
         || color == 6
         || lt.contains("dash")
         || lt.contains("hidden")
@@ -1195,8 +1246,8 @@ fn darken_rgb_for_pdf(rgb: [u8; 3]) -> (f64, f64, f64) {
     if rgb[0] > 230 && rgb[1] > 230 && rgb[2] > 230 {
         return (0.08, 0.11, 0.16);
     }
-    // Deepen standard Cut blue (#009ee3) and Fold magenta (#e5007d) and all other strokes (~55% brightness)
-    let f = 0.55_f64;
+    // Deepen standard Cut blue (#005cc5) and Fold red (#e52222) and all other strokes for crisp print contrast
+    let f = 0.68_f64;
     (
         (rgb[0] as f64 / 255.0) * f,
         (rgb[1] as f64 / 255.0) * f,

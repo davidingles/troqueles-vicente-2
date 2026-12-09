@@ -2352,13 +2352,15 @@ pub fn draw_part_card_preview(painter: &Painter, rect: Rect, kind: PartKind) {
 
     let pt = |x: f32, y: f32| -> Pos2 { Pos2::new(ox + x * s, oy + y * s) };
 
-    let cut = Stroke::new((1.8 * s).clamp(1.3, 2.4), Color32::from_rgb(0x00, 0x9e, 0xe3));
-    let cut_thin = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(0x00, 0x9e, 0xe3));
+    let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+    let cut = Stroke::new((1.8 * s).clamp(1.3, 2.4), Color32::from_rgb(cr, cg, cb));
+    let cut_thin = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(cr, cg, cb));
     let cut_faint = Stroke::new(
         (1.1 * s).clamp(0.9, 1.5),
-        Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 120),
+        Color32::from_rgba_unmultiplied(cr, cg, cb, 120),
     );
-    let fold = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let fold = Stroke::new((1.4 * s).clamp(1.1, 2.0), Color32::from_rgb(fr, fg, fb));
     let dash = (3.2 * s).max(2.5);
     let gap = (2.2 * s).max(1.8);
 
@@ -2497,7 +2499,7 @@ pub fn draw_part_card_preview(painter: &Painter, rect: Rect, kind: PartKind) {
         }
 
         PartKind::Windows => {
-            // Dashed magenta frame + blue inner rounded window + diagonal reflection lines
+            // Dashed red frame + blue inner rounded window + diagonal reflection lines
             let x0 = 18.0;
             let y0 = 10.0;
             let x1 = 142.0;

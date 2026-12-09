@@ -511,8 +511,8 @@ pub struct LiveCornerDrag {
 const PALETTE: [([u8; 3], &str); 6] = [
     ([0xfa, 0xcc, 0x15], "Amarillo"),
     ([0x22, 0xc5, 0x5e], "Verde"),
-    ([0x00, 0x9e, 0xe3], "Azul (Corte)"),
-    ([0xe5, 0x00, 0x7d], "Magenta (Hendido · R)"),
+    ([0x00, 0x5c, 0xc5], "Azul (Corte)"),
+    ([0xe5, 0x22, 0x22], "Rojo (Hendido · R)"),
     ([0xff, 0xff, 0xff], "Blanco"),
     ([0xa8, 0x55, 0xf7], "Morado"),
 ];
@@ -3289,7 +3289,7 @@ impl CadApp {
             return;
         }
 
-        // Tab in Tool::Select: toggle Blue (Cut) <-> Red/Magenta (Fold), or return to Blue from other colors
+        // Tab in Tool::Select: toggle Blue (Cut) <-> Red (Fold), or return to Blue from other colors
         if !ctrl && !alt && self.tool == Tool::Select && ctx.input(|i| i.key_pressed(Key::Tab)) {
             let cut_rgb = StrokeKind::Cut.default_rgb();
             let fold_rgb = StrokeKind::Fold.default_rgb();
@@ -3302,7 +3302,7 @@ impl CadApp {
             self.status = if next_rgb == cut_rgb {
                 "Tab: color de trazo cambiado a Azul (Corte).".into()
             } else {
-                "Tab: color de trazo cambiado a Rojo/Magenta (Hendido).".into()
+                "Tab: color de trazo cambiado a Rojo (Hendido).".into()
             };
             return;
         }
@@ -6214,7 +6214,8 @@ impl CadApp {
                             );
                         }
                         MediatrizMode::CutLine => {
-                            let cut_col = Color32::from_rgb(0x00, 0x9e, 0xe3);
+                            let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+                            let cut_col = Color32::from_rgb(cr, cg, cb);
                             let sa = self.cam.world_to_screen(canvas_rect, m.seg_p1);
                             let sb = self.cam.world_to_screen(canvas_rect, m.seg_p2);
                             let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
@@ -6230,7 +6231,8 @@ impl CadApp {
                             );
                         }
                         MediatrizMode::FoldLine => {
-                            let fold_col = Color32::from_rgb(0xe5, 0x00, 0x7d);
+                            let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+                            let fold_col = Color32::from_rgb(fr, fg, fb);
                             let sa = self.cam.world_to_screen(canvas_rect, m.seg_p1);
                             let sb = self.cam.world_to_screen(canvas_rect, m.seg_p2);
                             let s0 = self.cam.world_to_screen(canvas_rect, m.mid_pt);
@@ -8294,7 +8296,7 @@ impl CadApp {
             return;
         }
         self.doc.push_undo();
-        // 1. Pintar primero todo del azul estándar de corte (#009ee3)
+        // 1. Pintar primero todo del azul estándar de corte (#005cc5)
         for s in &mut self.doc.segments {
             s.kind = StrokeKind::Cut;
             s.stroke_color = None;
@@ -8304,7 +8306,7 @@ impl CadApp {
             bp.stroke_color = None;
         }
         self.doc.mark_changed();
-        // 2. Calcular automáticamente qué líneas son hendidos (rojo/magenta #e5007d)
+        // 2. Calcular automáticamente qué líneas son hendidos (rojo #e52222)
         let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
         self.selected.clear();
         self.spatial.ensure_fresh(&self.doc);
@@ -11913,7 +11915,8 @@ impl eframe::App for CadApp {
                                     self.selected.len()
                                 );
                             }
-                            if opt_action_btn(ui, "Seleccionar corte", Color32::from_rgb(0x00, 0x9e, 0xe3)) {
+                            let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+                            if opt_action_btn(ui, "Seleccionar corte", Color32::from_rgb(cr, cg, cb)) {
                                 self.selected.clear();
                                 let cut_rgb = StrokeKind::Cut.default_rgb();
                                 for s in &self.doc.segments {
@@ -11928,7 +11931,8 @@ impl eframe::App for CadApp {
                                     self.selected.len()
                                 );
                             }
-                            if opt_action_btn(ui, "Seleccionar hendidos", Color32::from_rgb(0xe5, 0x00, 0x7d)) {
+                            let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+                            if opt_action_btn(ui, "Seleccionar hendidos", Color32::from_rgb(fr, fg, fb)) {
                                 self.selected.clear();
                                 let fold_rgb = StrokeKind::Fold.default_rgb();
                                 for s in &self.doc.segments {
@@ -12507,10 +12511,12 @@ impl eframe::App for CadApp {
                             if opt_mode_btn(ui, "Guía (W)", self.mediatriz_mode == MediatrizMode::Guide, Color32::from_rgb(0x0d, 0x94, 0x88)) {
                                 self.mediatriz_mode = MediatrizMode::Guide;
                             }
-                            if opt_mode_btn(ui, "Línea corte (W×2)", self.mediatriz_mode == MediatrizMode::CutLine, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                            let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+                            let [fr, fg, fb] = StrokeKind::Fold.default_rgb();
+                            if opt_mode_btn(ui, "Línea corte (W×2)", self.mediatriz_mode == MediatrizMode::CutLine, Color32::from_rgb(cr, cg, cb)) {
                                 self.mediatriz_mode = MediatrizMode::CutLine;
                             }
-                            if opt_mode_btn(ui, "Hendido rojo (W×3)", self.mediatriz_mode == MediatrizMode::FoldLine, Color32::from_rgb(0xe5, 0x00, 0x7d)) {
+                            if opt_mode_btn(ui, "Hendido rojo (W×3)", self.mediatriz_mode == MediatrizMode::FoldLine, Color32::from_rgb(fr, fg, fb)) {
                                 self.mediatriz_mode = MediatrizMode::FoldLine;
                             }
                         }
@@ -12901,12 +12907,13 @@ impl eframe::App for CadApp {
                                     egui::Sense::click(),
                                 );
                                 let hovered = resp.hovered();
-                                let blue = Color32::from_rgb(0x00, 0x9e, 0xe3);
+                                let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+                                let blue = Color32::from_rgb(cr, cg, cb);
                                 let bg = if hovered { btn_hover } else { card_bg };
                                 let border = if hovered {
                                     Stroke::new(1.5_f32, blue)
                                 } else {
-                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 130))
+                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(cr, cg, cb, 145))
                                 };
                                 let p = ui.painter();
                                 p.rect_filled(rect, 7.0, bg);
@@ -12924,7 +12931,7 @@ impl eframe::App for CadApp {
                                     text_primary,
                                 );
                                 if resp
-                                    .on_hover_text("Pinta primero todo del azul de corte (#009ee3) y calcula automáticamente los hendidos (rojo/magenta)")
+                                    .on_hover_text("Pinta primero todo del azul de corte (#005cc5) y calcula automáticamente los hendidos (rojo)")
                                     .clicked()
                                 {
                                     self.action_el_dibujante();
@@ -15447,7 +15454,8 @@ impl CadApp {
             Color32::from_rgb(0x25, 0x33, 0x47)
         };
         let active_blue = Color32::from_rgb(0x00, 0x7a, 0xff);
-        let active_cyan = Color32::from_rgb(0x00, 0x9e, 0xe3);
+        let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+        let active_cyan = Color32::from_rgb(cr, cg, cb);
         let chip_bg = if light {
             Color32::from_rgb(0xf1, 0xf5, 0xf9)
         } else {
@@ -15764,7 +15772,7 @@ impl CadApp {
                         let stroke = if is_active {
                             Stroke::new(1.6_f32, active_cyan)
                         } else if resp.hovered() {
-                            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 150))
+                            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(cr, cg, cb, 160))
                         } else {
                             Stroke::new(1.0_f32, card_border)
                         };
@@ -15875,7 +15883,8 @@ impl CadApp {
         } else {
             Color32::from_rgb(0x25, 0x33, 0x47)
         };
-        let active_border = Color32::from_rgb(0x00, 0x9e, 0xe3);
+        let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
+        let active_border = Color32::from_rgb(cr, cg, cb);
 
         ui.label(
             RichText::new("Cambiar piezas")
@@ -15978,7 +15987,7 @@ impl CadApp {
                     let stroke = if is_active {
                         Stroke::new(1.8_f32, active_border)
                     } else if resp.hovered() {
-                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0x00, 0x9e, 0xe3, 160))
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(cr, cg, cb, 170))
                     } else {
                         Stroke::new(1.0_f32, card_border)
                     };
@@ -16413,7 +16422,7 @@ impl CadApp {
                     if ui
                         .add(
                             egui::Button::new(RichText::new("Listo").strong().color(Color32::WHITE))
-                                .fill(Color32::from_rgb(0x00, 0x9e, 0xe3))
+                                .fill(Color32::from_rgb(0x00, 0x5c, 0xc5))
                                 .corner_radius(5.0),
                         )
                         .clicked()

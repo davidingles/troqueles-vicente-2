@@ -697,8 +697,8 @@ pub fn build_planar_graph_with_options(
 }
 
 /// Automatically classifies every vector segment in `doc` into:
-/// - **Cut** (`StrokeKind::Cut`, blue `#009ee3`): outer perimeter edges, cutouts/holes, arcs/circles, and dangling slits.
-/// - **Fold** (`StrokeKind::Fold`, red/magenta `#e5007d`): interior edges shared between two distinct planar panels.
+/// - **Cut** (`StrokeKind::Cut`, dark blue `#005cc5`): outer perimeter edges, cutouts/holes, arcs/circles, and dangling slits.
+/// - **Fold** (`StrokeKind::Fold`, red `#e52222`): interior edges shared between two distinct planar panels.
 ///
 /// If a single straight segment spans both an exterior cut portion and an interior fold portion
 /// (e.g. across a T-junction in an imported DXF/SVG), it is cleanly split at the transition points.

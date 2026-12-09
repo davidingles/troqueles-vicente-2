@@ -187,8 +187,10 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         }
         Tool::StrokeColor => {
             // Two overlapping swatches (Cut / Fold)
-            painter.circle_filled(Pos2::new(c.x - r * 0.3, c.y - r * 0.15), r * 0.45, Color32::from_rgb(0x00, 0x9e, 0xe3));
-            painter.circle_filled(Pos2::new(c.x + r * 0.3, c.y + r * 0.2), r * 0.45, Color32::from_rgb(0xe5, 0x00, 0x7d));
+            let [cr, cg, cb] = crate::model::StrokeKind::Cut.default_rgb();
+            let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
+            painter.circle_filled(Pos2::new(c.x - r * 0.3, c.y - r * 0.15), r * 0.45, Color32::from_rgb(cr, cg, cb));
+            painter.circle_filled(Pos2::new(c.x + r * 0.3, c.y + r * 0.2), r * 0.45, Color32::from_rgb(fr, fg, fb));
         }
         Tool::Guide => {
             // Dashed guide cross
@@ -457,7 +459,8 @@ pub fn draw_category_icon(painter: &Painter, rect: Rect, cat: CatalogCategory, c
     let w = rect.width() * 0.42;
     let h = rect.height() * 0.42;
     let s = Stroke::new(1.5_f32, col);
-    let fold = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xe5, 0x00, 0x7d, 210));
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
+    let fold = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(fr, fg, fb, 210));
     let soft = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30);
 
     match cat {
@@ -766,22 +769,24 @@ pub fn draw_paste_icon(painter: &Painter, rect: Rect, col: Color32) {
     );
 }
 
-/// Draws a miniature B1 (FEFCO 0201) dieline icon matching the classic cyan-cut / magenta-fold layout:
+/// Draws a miniature B1 (FEFCO 0201) dieline icon matching the dark-blue cut / red fold layout:
 /// left glue tab + 4 panels (L, A, L, A) + top and bottom slotted flaps.
 pub fn draw_b1_box_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
+    let [cr, cg, cb] = crate::model::StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
     let cut_col = if active && light {
         Color32::WHITE
     } else if light {
-        Color32::from_rgb(0x02, 0x84, 0xc7)
+        Color32::from_rgb(0x00, 0x4b, 0xa0)
     } else {
-        Color32::from_rgb(0x00, 0xb8, 0xf5)
+        Color32::from_rgb(cr, cg, cb)
     };
     let fold_col = if active && light {
-        Color32::from_rgb(0xfb, 0xcf, 0xe8)
+        Color32::from_rgb(0xfe, 0xca, 0xca)
     } else if light {
-        Color32::from_rgb(0xbe, 0x18, 0x5d)
+        Color32::from_rgb(0xb9, 0x1c, 0x1c)
     } else {
-        Color32::from_rgb(0xec, 0x29, 0x7b)
+        Color32::from_rgb(fr, fg, fb)
     };
 
     let cut = Stroke::new(1.15_f32, cut_col);
@@ -825,7 +830,7 @@ pub fn draw_b1_box_icon(painter: &Painter, rect: Rect, light: bool, active: bool
     // 3. Rightmost middle band cut
     painter.line_segment([pt(us[4], v_f1), pt(us[4], v_f2)], cut);
 
-    // 4. Interior fold grid (magenta)
+    // 4. Interior fold grid (red)
     painter.line_segment([pt(us[0], v_f1), pt(us[4], v_f1)], fold);
     painter.line_segment([pt(us[0], v_f2), pt(us[4], v_f2)], fold);
     for &u in &us[0..4] {
@@ -833,16 +838,18 @@ pub fn draw_b1_box_icon(painter: &Painter, rect: Rect, light: bool, active: bool
     }
 }
 
-/// Draws a distinctive icon for "Calcular Hendidos": blue outer cut frame + red/magenta inner fold crease + sparkle.
+/// Draws a distinctive icon for "Calcular Hendidos": dark-blue outer cut frame + red inner fold crease + sparkle.
 pub fn draw_calc_folds_icon(painter: &Painter, rect: Rect) {
     let r = rect.shrink(1.5);
-    let cut = Stroke::new(1.5_f32, Color32::from_rgb(0x38, 0xbd, 0xf8));
-    let fold = Stroke::new(1.7_f32, Color32::from_rgb(0xf4, 0x3f, 0x5e));
+    let [cr, cg, cb] = crate::model::StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
+    let cut = Stroke::new(1.5_f32, Color32::from_rgb(cr, cg, cb));
+    let fold = Stroke::new(1.7_f32, Color32::from_rgb(fr, fg, fb));
     let spark = Stroke::new(1.3_f32, Color32::from_rgb(0xfb, 0xbf, 0x24));
 
     // Outer cut rectangle (blue)
     painter.rect_stroke(r, 2.0, cut, egui::StrokeKind::Middle);
-    // Inner crease/fold cross (red/magenta)
+    // Inner crease/fold cross (red)
     let cx = r.center().x;
     let cy = r.center().y;
     painter.line_segment([Pos2::new(cx, r.min.y + 1.5), Pos2::new(cx, r.max.y - 1.5)], fold);
@@ -855,7 +862,7 @@ pub fn draw_calc_folds_icon(painter: &Painter, rect: Rect) {
 
 /// Draws a miniature wooden flatbed die-board ("troquel con su madera"):
 /// warm birch-plywood rounded board, wood-grain lines, top-center carrying handle cutout,
-/// inlaid cyan/magenta steel-rule box dieline, and bottom-center gripper block ("pinza").
+/// inlaid blue/red steel-rule box dieline, and bottom-center gripper block ("pinza").
 pub fn draw_troquel_icon(painter: &Painter, rect: Rect, light: bool, active: bool) {
     let wood_fill = if active && light {
         Color32::from_rgb(0xe8, 0xb8, 0x7d)
@@ -877,15 +884,17 @@ pub fn draw_troquel_icon(painter: &Painter, rect: Rect, light: bool, active: boo
     } else {
         Color32::from_rgb(0x0f, 0x17, 0x24)
     };
+    let [cr, cg, cb] = crate::model::StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
     let cut_col = if light {
-        Color32::from_rgb(0x03, 0x69, 0xa1)
+        Color32::from_rgb(0x00, 0x4b, 0xa0)
     } else {
-        Color32::from_rgb(0x38, 0xbd, 0xf8)
+        Color32::from_rgb(cr, cg, cb)
     };
     let fold_col = if light {
-        Color32::from_rgb(0xbe, 0x18, 0x5d)
+        Color32::from_rgb(0xb9, 0x1c, 0x1c)
     } else {
-        Color32::from_rgb(0xf4, 0x72, 0xb6)
+        Color32::from_rgb(fr, fg, fb)
     };
     let gripper_col = Color32::from_rgb(0xea, 0x58, 0x0c);
 
@@ -1204,11 +1213,13 @@ pub fn draw_red_cross_icon(painter: &Painter, rect: Rect) {
     );
 }
 
-/// Draws a crisp "El dibujante" icon: blue cut box frame + auto-detected red/magenta fold creases + pen nib.
+/// Draws a crisp "El dibujante" icon: dark-blue cut box frame + auto-detected red fold creases + pen nib.
 pub fn draw_dibujante_icon(painter: &Painter, rect: Rect) {
     let r = rect.shrink(1.5);
-    let cut = Stroke::new(1.6_f32, Color32::from_rgb(0x00, 0x9e, 0xe3));
-    let fold = Stroke::new(1.6_f32, Color32::from_rgb(0xe5, 0x00, 0x7d));
+    let [cr, cg, cb] = crate::model::StrokeKind::Cut.default_rgb();
+    let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
+    let cut = Stroke::new(1.6_f32, Color32::from_rgb(cr, cg, cb));
+    let fold = Stroke::new(1.6_f32, Color32::from_rgb(fr, fg, fb));
     let nib_col = Color32::from_rgb(0xfb, 0xbf, 0x24);
 
     // Blue cut outer box
@@ -1217,7 +1228,7 @@ pub fn draw_dibujante_icon(painter: &Painter, rect: Rect) {
         Pos2::new(r.max.x - r.width() * 0.18, r.max.y),
     );
     painter.rect_stroke(box_r, 1.0, cut, egui::StrokeKind::Middle);
-    // Red/magenta fold lines inside
+    // Red fold lines inside
     painter.line_segment(
         [Pos2::new(box_r.center().x, box_r.min.y + 1.0), Pos2::new(box_r.center().x, box_r.max.y - 1.0)],
         fold,
