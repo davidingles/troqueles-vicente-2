@@ -1724,9 +1724,18 @@ impl CadApp {
             } else {
                 "1º clic: seleccionar"
             };
+            // Offset hint away from the corner's edges (into the open quadrant of the handle)
+            let dx = w_s.x - v_s.x;
+            let dy = w_s.y - v_s.y;
+            let (hint_pos, hint_align) = match (dx >= 0.0, dy >= 0.0) {
+                (true, true) => (Pos2::new(w_s.x + 12.0, w_s.y + 4.0), Align2::LEFT_TOP),
+                (true, false) => (Pos2::new(w_s.x + 12.0, w_s.y - 4.0), Align2::LEFT_BOTTOM),
+                (false, true) => (Pos2::new(w_s.x - 12.0, w_s.y + 4.0), Align2::RIGHT_TOP),
+                (false, false) => (Pos2::new(w_s.x - 12.0, w_s.y - 4.0), Align2::RIGHT_BOTTOM),
+            };
             p.text(
-                w_s + EguiVec2::new(11.0, -8.0),
-                Align2::LEFT_BOTTOM,
+                hint_pos,
+                hint_align,
                 format!("{mode_lbl} · {action_hint} · Rueda: Radio/Chaflán/Ángulo{typed_suffix}"),
                 FontId::proportional(11.5),
                 accent,
@@ -1860,9 +1869,18 @@ impl CadApp {
                 format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}{confirm_tag}")
             }
         };
+        // Offset badge away from the corner's edges (into the open quadrant of the handle)
+        let dx = h_s.x - v_s.x;
+        let dy = h_s.y - v_s.y;
+        let (badge_pos, badge_align) = match (dx >= 0.0, dy >= 0.0) {
+            (true, true) => (Pos2::new(h_s.x + 12.0, h_s.y + 4.0), Align2::LEFT_TOP),
+            (true, false) => (Pos2::new(h_s.x + 12.0, h_s.y - 4.0), Align2::LEFT_BOTTOM),
+            (false, true) => (Pos2::new(h_s.x - 12.0, h_s.y + 4.0), Align2::RIGHT_TOP),
+            (false, false) => (Pos2::new(h_s.x - 12.0, h_s.y - 4.0), Align2::RIGHT_BOTTOM),
+        };
         p.text(
-            h_s + EguiVec2::new(12.0, -10.0),
-            Align2::LEFT_BOTTOM,
+            badge_pos,
+            badge_align,
             badge,
             FontId::proportional(13.0),
             if at_max { curve_col } else { amber },
