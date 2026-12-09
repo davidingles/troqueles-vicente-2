@@ -231,6 +231,12 @@ impl Tool {
         )
     }
 
+    /// True for tools where the Live Corner (Radio / Chaflán / Chaflán ángulo) widget
+    /// should appear and be interactive: Select + vector drawing tools only.
+    pub fn uses_live_corners(self) -> bool {
+        self == Tool::Select || self.uses_smart_guides()
+    }
+
     pub fn shortcut_hint(self) -> &'static str {
         match self {
             Tool::Select => "Seleccionar (S)",
@@ -1117,6 +1123,11 @@ impl CadApp {
             && self.tool.uses_smart_guides()
             && !self.picking_base
             && !self.parts.picking_face
+    }
+
+    #[inline]
+    fn live_corners_active(&self) -> bool {
+        self.tool.uses_live_corners() && !self.picking_base && !self.parts.picking_face
     }
 
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
@@ -3123,7 +3134,7 @@ impl CadApp {
 
         // Direct digit typing on canvas for active numeric tools (Live Corners, Mirror angle, Line length, etc.)
         if !ctrl && !alt {
-            let live_corner_typing = self.tool != Tool::Dimension
+            let live_corner_typing = self.live_corners_active()
                 && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty());
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
@@ -3264,7 +3275,7 @@ impl CadApp {
 
         // Enter confirms typed numeric tools (Array, Line, Parallel, Pen)
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if self.tool != Tool::Dimension
+            if self.live_corners_active()
                 && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty())
             {
                 if !self.live_corner_input.is_empty() {
@@ -8488,24 +8499,18 @@ impl CadApp {
             self.status = "El dibujante: no hay trazos en el lienzo.".into();
             return;
         }
-        self.doc.push_undo();
-        // 1. Pintar primero todo del azul estándar de corte (#005cc5) (respetando madera/palé)
-        for s in &mut self.doc.segments {
-            if crate::planar::is_auxiliary_segment(s) {
-                continue;
-            }
-            s.kind = StrokeKind::Cut;
-            s.stroke_color = None;
-        }
+        // 1. Calcular automáticamente qué líneas son cortes (azul #005cc5) y hendidos (rojo #e52222)
+        //    respetando la BASE preferida si el usuario eligió una, ojos/ranuras en azul,
+        //    retranqueos en azul y validez cinemática 3D.
+        let (cuts, folds) =
+            crate::planar::classify_cuts_and_folds_with_base(&mut self.doc, self.preferred_base_pt);
         for bp in &mut self.doc.bezier_paths {
             bp.kind = StrokeKind::Cut;
             bp.stroke_color = None;
         }
-        self.doc.mark_changed();
-        // 2. Calcular automáticamente qué líneas son hendidos (rojo #e52222)
-        let (cuts, folds) = crate::planar::classify_cuts_and_folds(&mut self.doc);
         self.selected.clear();
         self.spatial.ensure_fresh(&self.doc);
+        self.planar.revision = 0;
         self.cam_3d.auto_fitted = false;
         self.status = format!(
             "El dibujante: todo normalizado a azul y clasificados {cuts} cortes (azul) y {folds} hendidos (rojo)."
@@ -12301,7 +12306,9 @@ impl eframe::App for CadApp {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing = EguiVec2::new(10.0, 5.0);
                         ui.horizontal_wrapped(|ui| {
-                            if self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty() {
+                            if self.live_corners_active()
+                                && (self.live_corner_drag.is_some() || !self.selected_live_corners.is_empty())
+                            {
                                 let n_corners = self
                                     .live_corner_drag
                                     .as_ref()
@@ -14092,16 +14099,19 @@ impl eframe::App for CadApp {
                 // - Left-drag widget -> pull all selected widgets simultaneously (or single hovered)
                 // - Middle-click visible widget -> toggle Radio (Fillet) <-> Chaflán (Chamfer)
                 // - Type number + Enter -> apply exact radius/chamfer to all selected widgets
+                if !self.live_corners_active() {
+                    self.live_corner_drag = None;
+                    self.selected_live_corners.clear();
+                    self.live_corner_input.clear();
+                }
                 self.selected_live_corners.retain(|c| {
                     self.doc.find_segment_index(c.seg1_id).is_some()
                         && self.doc.find_segment_index(c.seg2_id).is_some()
                 });
-                let hovered_live_corner = if self.tool != Tool::Dimension
+                let hovered_live_corner = if self.live_corners_active()
                     && self.live_corner_drag.is_none()
                     && self.mouse_over_canvas
                     && self.draft.is_none()
-                    && !self.picking_base
-                    && !self.parts.picking_face
                 {
                     self.last_screen_mouse.and_then(|sp| {
                         // First check if hovering any already-selected widget handle
@@ -15485,7 +15495,7 @@ impl eframe::App for CadApp {
                         }
                     }
                 }
-                if self.tool != Tool::Dimension {
+                if self.live_corners_active() {
                     if let Some(drag) = &self.live_corner_drag {
                         if drag.is_dragging && drag.radius_mm >= 0.1 {
                             self.draw_live_corners_preview_batch(
