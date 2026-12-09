@@ -1136,7 +1136,12 @@ pub fn draw_cad_scene(
         } else {
             base_col
         };
-        p.line_segment([a, b], Stroke::new(1.35_f32, col));
+        let stroke_w = if seg.stroke_color == Some(crate::palletize::PALLET_WOOD_RGB) {
+            2.8_f32
+        } else {
+            1.35_f32
+        };
+        p.line_segment([a, b], Stroke::new(stroke_w, col));
     }
 
     // Render detected circles as TRUE smooth curves (zero straight-line facets at any zoom!)

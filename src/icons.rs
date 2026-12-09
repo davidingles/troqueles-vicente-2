@@ -1290,23 +1290,12 @@ pub fn draw_plotter_icon(painter: &Painter, rect: Rect, col: Color32) {
 }
 
 /// Draws a crisp top-down (vista cenital) Palletization ("Paletizado") icon:
-/// wooden pallet rectangle with slats + mixed 0° (cyan) and 90° (amber) packed boxes inside.
+/// thick wooden pallet border + mixed 0° (cyan) and 90° (amber) packed boxes inside.
 pub fn draw_palletize_icon(painter: &Painter, rect: Rect, col: Color32) {
     let board = rect.shrink2(EguiVec2::new(1.0, 2.0));
-    let wood_fill = Color32::from_rgba_unmultiplied(0xc2, 0x8b, 0x4e, 60);
-    let wood_border = Stroke::new(1.4_f32, col);
-    let slat_col = Color32::from_rgba_unmultiplied(0xc2, 0x8b, 0x4e, 110);
+    let wood_border = Stroke::new(2.0_f32, col);
 
-    // 1. Pallet base
-    painter.rect_filled(board, 2.0, wood_fill);
-    // Subtle top-down wooden deck slats
-    for frac in [0.25_f32, 0.50, 0.75] {
-        let y = board.min.y + board.height() * frac;
-        painter.line_segment(
-            [Pos2::new(board.min.x + 1.5, y), Pos2::new(board.max.x - 1.5, y)],
-            Stroke::new(0.8_f32, slat_col),
-        );
-    }
+    // 1. Clean thicker pallet outline
     painter.rect_stroke(board, 2.0, wood_border, egui::StrokeKind::Inside);
 
     // 2. Mixed 0° (left, horizontal) & 90° (right, vertical) packed boxes inside pallet

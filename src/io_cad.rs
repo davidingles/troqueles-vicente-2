@@ -1608,13 +1608,17 @@ pub fn export_pdf_bytes(
     }
 
     // 2. Cut & Fold Segments — ALWAYS continuous solid lines (no dots or dashes!)
-    stream.push_str("0.90 w\n");
     for s in &doc.segments {
+        let w = if s.stroke_color == Some(crate::palletize::PALLET_WOOD_RGB) {
+            "1.80"
+        } else {
+            "0.90"
+        };
         let (r, g, b) = darken_rgb_for_pdf(s.effective_rgb());
         let (x1, y1) = to_pt(s.p1);
         let (x2, y2) = to_pt(s.p2);
         stream.push_str(&format!(
-            "{r:.3} {g:.3} {b:.3} RG {x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"
+            "{w} w {r:.3} {g:.3} {b:.3} RG {x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"
         ));
     }
 

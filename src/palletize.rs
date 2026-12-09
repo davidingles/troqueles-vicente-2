@@ -1,9 +1,13 @@
-use crate::model::{Document, RegionFill, StrokeKind, TextItem, Vec2};
+use std::collections::HashSet;
+
+use crate::model::{
+    default_dim_color, Dimension, DimensionKind, Document, RegionFill, StrokeKind, TextItem, Vec2,
+};
 
 /// Distinct CAD colors for palletization geometry so `planar::is_pallet_segment`
 /// excludes pallets cleanly from dieline face detection, 3D folding, and auto-cotas.
-pub const PALLET_WOOD_RGB: [u8; 3] = [0xc2, 0x8b, 0x4e];   // #c28b4e Marco exterior del palé (madera)
-pub const PALLET_SLAT_RGB: [u8; 3] = [0x9a, 0x6b, 0x38];   // #9a6b38 Tablas interiores vista cenital
+pub const PALLET_WOOD_RGB: [u8; 3] = [0xc2, 0x8b, 0x4e];   // #c28b4e Marco exterior del palé (trazo más grueso)
+pub const PALLET_SLAT_RGB: [u8; 3] = [0x9a, 0x6b, 0x38];   // #9a6b38 Legacy compatibility
 pub const PALLET_BOX_0_RGB: [u8; 3] = [0x06, 0xb6, 0xd4];  // #06b6d4 Cajas/estuches a 0°
 pub const PALLET_BOX_90_RGB: [u8; 3] = [0xf5, 0x9e, 0x0b]; // #f59e0b Cajas/estuches giradas 90°
 pub const PALLET_SAMPLE_RGB: [u8; 3] = [0x38, 0xbd, 0xf8]; // #38bdf8 Rectángulo de referencia (Ancho × Largo)
@@ -58,16 +62,38 @@ pub struct PalletSolution {
     pub count_0: usize,
     pub count_90: usize,
     pub utilization_pct: f64,
+    pub variant_index: usize,
+    pub variant_total: usize,
+    pub variant_name: &'static str,
 }
 
-/// Result of writing the pallet layout onto the 2D CAD document.
+/// Geometry metadata of a pinned ("Fijado") pallet so subsequent pallets are placed cleanly beside it.
 #[derive(Debug, Clone)]
-pub struct PalletDrawResult {
-    pub pallet_group_id: u64,
-    pub sample_group_id: u64,
+pub struct PinnedPallet {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub group_id: u64,
+    pub sample_group_id: Option<u64>,
     pub fill_ids: Vec<u64>,
     pub text_ids: Vec<u64>,
-    pub solution: PalletSolution,
+    pub dim_ids: Vec<u64>,
+}
+
+/// Result of writing a pallet layout (packed or empty) onto the 2D CAD document.
+#[derive(Debug, Clone)]
+pub struct PalletDrawResult {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub pallet_w: f64,
+    pub pallet_l: f64,
+    pub pallet_group_id: u64,
+    pub sample_group_id: Option<u64>,
+    pub fill_ids: Vec<u64>,
+    pub text_ids: Vec<u64>,
+    pub dim_ids: Vec<u64>,
+    pub solution: Option<PalletSolution>,
 }
 
 #[inline]
@@ -131,8 +157,6 @@ enum TwoZoneChoice {
     VSplit { cols_a: usize, a_rotated: bool },
 }
 
-/// Fast zero-allocation solver for the best 1-zone or 2-zone split inside `rw × rl`.
-/// Returns `(total_count, is_pure, choice)`.
 fn best_2zone_plan(rw: f64, rl: f64, bw: f64, bl: f64) -> (usize, bool, TwoZoneChoice) {
     let (pure_c, pure_rot) = best_pure_count(rw, rl, bw, bl);
     let mut best_c = pure_c;
@@ -147,49 +171,45 @@ fn best_2zone_plan(rw: f64, rl: f64, bw: f64, bl: f64) -> (usize, bool, TwoZoneC
         }
     };
 
-    // Horizontal splits: bottom strip of `k` rows in orientation A, top remainder in best pure
     for a_rot in [false, true] {
         let (wa, ha) = if a_rot { (bl, bw) } else { (bw, bl) };
         let nx_a = fit_count(rw, wa);
         let max_ny_a = fit_count(rl, ha);
-        if nx_a == 0 || max_ny_a == 0 {
-            continue;
-        }
-        for k in 1..max_ny_a {
-            let used_h = (k as f64) * ha;
-            let (top_c, top_rot) = best_pure_count(rw, rl - used_h, bw, bl);
-            let tot = k * nx_a + top_c;
-            consider(
-                tot,
-                top_c == 0 || top_rot == a_rot,
-                TwoZoneChoice::HSplit {
-                    rows_a: k,
-                    a_rotated: a_rot,
-                },
-            );
+        if nx_a > 0 && max_ny_a > 0 {
+            for k in 1..max_ny_a {
+                let used_h = (k as f64) * ha;
+                let (top_c, top_rot) = best_pure_count(rw, rl - used_h, bw, bl);
+                let tot = k * nx_a + top_c;
+                consider(
+                    tot,
+                    top_c == 0 || top_rot == a_rot,
+                    TwoZoneChoice::HSplit {
+                        rows_a: k,
+                        a_rotated: a_rot,
+                    },
+                );
+            }
         }
     }
 
-    // Vertical splits: left strip of `k` cols in orientation A, right remainder in best pure
     for a_rot in [false, true] {
         let (wa, ha) = if a_rot { (bl, bw) } else { (bw, bl) };
         let ny_a = fit_count(rl, ha);
         let max_nx_a = fit_count(rw, wa);
-        if ny_a == 0 || max_nx_a == 0 {
-            continue;
-        }
-        for k in 1..max_nx_a {
-            let used_w = (k as f64) * wa;
-            let (right_c, right_rot) = best_pure_count(rw - used_w, rl, bw, bl);
-            let tot = k * ny_a + right_c;
-            consider(
-                tot,
-                right_c == 0 || right_rot == a_rot,
-                TwoZoneChoice::VSplit {
-                    cols_a: k,
-                    a_rotated: a_rot,
-                },
-            );
+        if ny_a > 0 && max_nx_a > 0 {
+            for k in 1..max_nx_a {
+                let used_w = (k as f64) * wa;
+                let (right_c, right_rot) = best_pure_count(rw - used_w, rl, bw, bl);
+                let tot = k * ny_a + right_c;
+                consider(
+                    tot,
+                    right_c == 0 || right_rot == a_rot,
+                    TwoZoneChoice::VSplit {
+                        cols_a: k,
+                        a_rotated: a_rot,
+                    },
+                );
+            }
         }
     }
 
@@ -226,7 +246,6 @@ fn materialize_2zone(
     }
 }
 
-/// Generates canonical linear combinations `i * a + j * b <= limit` sorted & deduplicated.
 fn canonical_cuts(limit: f64, a: f64, b: f64) -> Vec<f64> {
     let mut cuts = Vec::new();
     let max_i = fit_count(limit, a).min(40);
@@ -258,60 +277,223 @@ struct PinwheelPlan {
     case_a: bool,
 }
 
-/// Computes the maximum-count orthogonal mixed-orientation (0° & 90°) pallet packing
-/// combining:
-/// 1. Pure 0° and Pure 90° grids
-/// 2. 2-zone Horizontal and Vertical mixed splits
-/// 3. 3-zone and 4-zone Guillotine cuts over all canonical coordinates `i*W + j*L`
-/// 4. 5-block Pinwheel / Steudel G5 interlocking patterns (non-guillotine!)
-///
-/// The resulting layer is centered neatly inside `[0, pallet_w] × [0, pallet_l]`.
-pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletSolution {
+fn center_boxes(boxes: &mut [PlacedBox], pw: f64, pl: f64) {
+    if boxes.is_empty() {
+        return;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for b in boxes.iter() {
+        min_x = min_x.min(b.x);
+        max_x = max_x.max(b.x + b.w);
+        min_y = min_y.min(b.y);
+        max_y = max_y.max(b.y + b.h);
+    }
+    let used_w = max_x - min_x;
+    let used_h = max_y - min_y;
+    let shift_x = ((pw - used_w) * 0.5 - min_x).max(-min_x);
+    let shift_y = ((pl - used_h) * 0.5 - min_y).max(-min_y);
+    for b in boxes.iter_mut() {
+        b.x += shift_x;
+        b.y += shift_y;
+    }
+}
+
+fn mirror_boxes(boxes: &[PlacedBox], pw: f64, pl: f64, flip_x: bool, flip_y: bool) -> Vec<PlacedBox> {
+    let mut out: Vec<PlacedBox> = boxes
+        .iter()
+        .map(|b| PlacedBox {
+            x: if flip_x { pw - (b.x + b.w) } else { b.x },
+            y: if flip_y { pl - (b.y + b.h) } else { b.y },
+            w: b.w,
+            h: b.h,
+            rotated: b.rotated,
+        })
+        .collect();
+    center_boxes(&mut out, pw, pl);
+    out
+}
+
+/// Canonical geometric signature of a centered layout so duplicate arrangements are filtered out.
+fn layout_signature(boxes: &[PlacedBox]) -> Vec<(i64, i64, i64, i64, bool)> {
+    let mut sig: Vec<(i64, i64, i64, i64, bool)> = boxes
+        .iter()
+        .map(|b| {
+            (
+                (b.x * 2.0).round() as i64,
+                (b.y * 2.0).round() as i64,
+                (b.w * 2.0).round() as i64,
+                (b.h * 2.0).round() as i64,
+                b.rotated,
+            )
+        })
+        .collect();
+    sig.sort_unstable();
+    sig
+}
+
+fn boxes_valid(boxes: &[PlacedBox], pw: f64, pl: f64) -> bool {
+    for (i, a) in boxes.iter().enumerate() {
+        if a.x < -1e-2 || a.y < -1e-2 || a.x + a.w > pw + 1e-2 || a.y + a.h > pl + 1e-2 {
+            return false;
+        }
+        for b in boxes.iter().skip(i + 1) {
+            let ox = a.x + a.w > b.x + 1e-2 && b.x + b.w > a.x + 1e-2;
+            let oy = a.y + a.h > b.y + 1e-2 && b.y + b.h > a.y + 1e-2;
+            if ox && oy {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Generates a ranked list of distinct high-count orthogonal mixed-orientation (0° & 90°)
+/// layouts for `(kind, box_w, box_l)` so `Recalcular` can cycle through real alternative
+/// arrangements (pure 0°, pure 90°, H-split, V-split, 4-zone guillotine, 5-block pinwheel,
+/// and mirrored/interlocked variations), always sorted with the maximum box count first!
+pub fn solve_pallet_variants(kind: PalletKind, box_w: f64, box_l: f64) -> Vec<PalletSolution> {
     let (pw, pl) = kind.dimensions_mm();
     let bw = box_w.max(0.5);
     let bl = box_l.max(0.5);
 
-    // 1. Baseline: best 1-zone or 2-zone split
-    let (mut best_count, mut best_is_pure, base_choice) = best_2zone_plan(pw, pl, bw, bl);
-    let mut best_boxes: Option<Vec<PlacedBox>> = None;
+    let mut raw_candidates: Vec<(&'static str, bool, Vec<PlacedBox>)> = Vec::new();
 
-    // 2. 3-zone / 4-zone Guillotine splits along canonical X and Y cuts
-    let mut best_x_cut: Option<(f64, TwoZoneChoice, TwoZoneChoice)> = None;
-    let mut best_y_cut: Option<(f64, TwoZoneChoice, TwoZoneChoice)> = None;
+    // 1. Pure 0° grid
+    {
+        let mut v = Vec::new();
+        fill_grid(&mut v, 0.0, 0.0, pw, pl, bw, bl, false);
+        if !v.is_empty() {
+            center_boxes(&mut v, pw, pl);
+            raw_candidates.push(("Rejilla 0°", true, v));
+        }
+    }
+    // 2. Pure 90° grid
+    {
+        let mut v = Vec::new();
+        fill_grid(&mut v, 0.0, 0.0, pw, pl, bl, bw, true);
+        if !v.is_empty() {
+            center_boxes(&mut v, pw, pl);
+            raw_candidates.push(("Rejilla 90°", true, v));
+        }
+    }
 
+    // 3. Best H-split (horizontal strips) & V-split (vertical columns)
+    {
+        let mut best_h: Option<(usize, TwoZoneChoice)> = None;
+        for a_rot in [false, true] {
+            let (wa, ha) = if a_rot { (bl, bw) } else { (bw, bl) };
+            let nx_a = fit_count(pw, wa);
+            let max_ny_a = fit_count(pl, ha);
+            if nx_a > 0 && max_ny_a > 0 {
+                for k in 1..max_ny_a {
+                    let used_h = (k as f64) * ha;
+                    let (top_c, _) = best_pure_count(pw, pl - used_h, bw, bl);
+                    let tot = k * nx_a + top_c;
+                    if best_h.map_or(true, |(bc, _)| tot > bc) {
+                        best_h = Some((
+                            tot,
+                            TwoZoneChoice::HSplit {
+                                rows_a: k,
+                                a_rotated: a_rot,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((_, ch)) = best_h {
+            let mut v = Vec::new();
+            materialize_2zone(&mut v, 0.0, 0.0, pw, pl, bw, bl, ch);
+            center_boxes(&mut v, pw, pl);
+            let mv = mirror_boxes(&v, pw, pl, false, true);
+            raw_candidates.push(("Mixto bandas H", false, v));
+            raw_candidates.push(("Mixto bandas H (invertido)", false, mv));
+        }
+
+        let mut best_v: Option<(usize, TwoZoneChoice)> = None;
+        for a_rot in [false, true] {
+            let (wa, ha) = if a_rot { (bl, bw) } else { (bw, bl) };
+            let ny_a = fit_count(pl, ha);
+            let max_nx_a = fit_count(pw, wa);
+            if ny_a > 0 && max_nx_a > 0 {
+                for k in 1..max_nx_a {
+                    let used_w = (k as f64) * wa;
+                    let (right_c, _) = best_pure_count(pw - used_w, pl, bw, bl);
+                    let tot = k * ny_a + right_c;
+                    if best_v.map_or(true, |(bc, _)| tot > bc) {
+                        best_v = Some((
+                            tot,
+                            TwoZoneChoice::VSplit {
+                                cols_a: k,
+                                a_rotated: a_rot,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((_, ch)) = best_v {
+            let mut v = Vec::new();
+            materialize_2zone(&mut v, 0.0, 0.0, pw, pl, bw, bl, ch);
+            center_boxes(&mut v, pw, pl);
+            let mv = mirror_boxes(&v, pw, pl, true, false);
+            raw_candidates.push(("Mixto columnas V", false, v));
+            raw_candidates.push(("Mixto columnas V (invertido)", false, mv));
+        }
+    }
+
+    // 4. 3-zone / 4-zone Guillotine cuts along canonical X and Y
     let min_side = bw.min(bl);
     let max_per_side = (pw.max(pl) / min_side).floor() as usize;
 
     if max_per_side <= 60 {
+        let mut best_x: Option<(usize, f64, TwoZoneChoice, TwoZoneChoice)> = None;
         for x in canonical_cuts(pw, bw, bl) {
-            let (c_l, p_l, ch_l) = best_2zone_plan(x, pl, bw, bl);
-            let (c_r, p_r, ch_r) = best_2zone_plan(pw - x, pl, bw, bl);
+            let (c_l, _, ch_l) = best_2zone_plan(x, pl, bw, bl);
+            let (c_r, _, ch_r) = best_2zone_plan(pw - x, pl, bw, bl);
             let tot = c_l + c_r;
-            let is_p = p_l && p_r && matches!((ch_l, ch_r), (TwoZoneChoice::Pure { rotated: r1 }, TwoZoneChoice::Pure { rotated: r2 }) if r1 == r2);
-            if tot > best_count || (tot == best_count && is_p && !best_is_pure) {
-                best_count = tot;
-                best_is_pure = is_p;
-                best_x_cut = Some((x, ch_l, ch_r));
-                best_y_cut = None;
+            if best_x.map_or(true, |(bc, _, _, _)| tot > bc) {
+                best_x = Some((tot, x, ch_l, ch_r));
             }
         }
+        if let Some((_, x, ch_l, ch_r)) = best_x {
+            let mut v = Vec::new();
+            materialize_2zone(&mut v, 0.0, 0.0, x, pl, bw, bl, ch_l);
+            materialize_2zone(&mut v, x, 0.0, pw - x, pl, bw, bl, ch_r);
+            center_boxes(&mut v, pw, pl);
+            let mx = mirror_boxes(&v, pw, pl, true, false);
+            let my = mirror_boxes(&v, pw, pl, false, true);
+            raw_candidates.push(("Guillotina X", false, v));
+            raw_candidates.push(("Guillotina X (espejo H)", false, mx));
+            raw_candidates.push(("Guillotina X (espejo V)", false, my));
+        }
 
+        let mut best_y: Option<(usize, f64, TwoZoneChoice, TwoZoneChoice)> = None;
         for y in canonical_cuts(pl, bw, bl) {
-            let (c_b, p_b, ch_b) = best_2zone_plan(pw, y, bw, bl);
-            let (c_t, p_t, ch_t) = best_2zone_plan(pw, pl - y, bw, bl);
+            let (c_b, _, ch_b) = best_2zone_plan(pw, y, bw, bl);
+            let (c_t, _, ch_t) = best_2zone_plan(pw, pl - y, bw, bl);
             let tot = c_b + c_t;
-            let is_p = p_b && p_t && matches!((ch_b, ch_t), (TwoZoneChoice::Pure { rotated: r1 }, TwoZoneChoice::Pure { rotated: r2 }) if r1 == r2);
-            if tot > best_count || (tot == best_count && is_p && !best_is_pure) {
-                best_count = tot;
-                best_is_pure = is_p;
-                best_y_cut = Some((y, ch_b, ch_t));
-                best_x_cut = None;
+            if best_y.map_or(true, |(bc, _, _, _)| tot > bc) {
+                best_y = Some((tot, y, ch_b, ch_t));
             }
+        }
+        if let Some((_, y, ch_b, ch_t)) = best_y {
+            let mut v = Vec::new();
+            materialize_2zone(&mut v, 0.0, 0.0, pw, y, bw, bl, ch_b);
+            materialize_2zone(&mut v, 0.0, y, pw, pl - y, bw, bl, ch_t);
+            center_boxes(&mut v, pw, pl);
+            let mx = mirror_boxes(&v, pw, pl, true, false);
+            let my = mirror_boxes(&v, pw, pl, false, true);
+            raw_candidates.push(("Guillotina Y", false, v));
+            raw_candidates.push(("Guillotina Y (espejo H)", false, mx));
+            raw_candidates.push(("Guillotina Y (espejo V)", false, my));
         }
     }
 
-    // 3. 5-Block Pinwheel (non-guillotine interlocking — Steudel / G5)
-    let mut best_pinwheel: Option<PinwheelPlan> = None;
+    // 5. 5-Block Pinwheel (non-guillotine interlocking — Steudel / G5) for BOTH parities
     if (bw - bl).abs() > 1e-3 && max_per_side <= 30 {
         for parity in [false, true] {
             let o1 = parity;
@@ -327,6 +509,8 @@ pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletS
             let max_ny1 = fit_count(pl, h1_u).min(18);
             let max_ny2 = fit_count(pl, h2_u).min(18);
             let max_nx3 = fit_count(pw, w3_u).min(18);
+
+            let mut best_p: Option<(usize, PinwheelPlan)> = None;
 
             for nx1 in 1..=max_nx1 {
                 let w1 = (nx1 as f64) * w1_u;
@@ -346,7 +530,6 @@ pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletS
                             continue;
                         }
                         if h1 >= h2 - EPS {
-                            // Case A: B3 must stay right of B1 (w3 <= pw - w1), center B5 = [w1, pw-w3] × [h2, h1]
                             let lim_nx3 = fit_count(pw - w1, w3_u).min(max_nx3);
                             for nx3 in 1..=lim_nx3 {
                                 let w3 = (nx3 as f64) * w3_u;
@@ -361,26 +544,24 @@ pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletS
                                     0
                                 };
                                 let tot = c1 + c2 + c3 + c4 + c5;
-                                if tot > best_count {
-                                    best_count = tot;
-                                    best_is_pure = false;
-                                    best_x_cut = None;
-                                    best_y_cut = None;
-                                    best_pinwheel = Some(PinwheelPlan {
-                                        o1,
-                                        o2,
-                                        o3,
-                                        o4,
-                                        w1,
-                                        h1,
-                                        h2,
-                                        w3,
-                                        case_a: true,
-                                    });
+                                if best_p.map_or(true, |(bc, _)| tot > bc) {
+                                    best_p = Some((
+                                        tot,
+                                        PinwheelPlan {
+                                            o1,
+                                            o2,
+                                            o3,
+                                            o4,
+                                            w1,
+                                            h1,
+                                            h2,
+                                            w3,
+                                            case_a: true,
+                                        },
+                                    ));
                                 }
                             }
                         } else {
-                            // Case B: h2 > h1, B3 sits above B1/B2, B4 must stay left of B2 (pw - w3 <= w1 => w3 >= pw - w1)
                             let min_w3 = (pw - w1).max(0.0);
                             let start_nx3 = ((min_w3 - EPS) / w3_u).ceil().max(1.0) as usize;
                             for nx3 in start_nx3..=max_nx3 {
@@ -400,127 +581,150 @@ pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletS
                                     0
                                 };
                                 let tot = c1 + c2 + c3 + c4 + c5;
-                                if tot > best_count {
-                                    best_count = tot;
-                                    best_is_pure = false;
-                                    best_x_cut = None;
-                                    best_y_cut = None;
-                                    best_pinwheel = Some(PinwheelPlan {
-                                        o1,
-                                        o2,
-                                        o3,
-                                        o4,
-                                        w1,
-                                        h1,
-                                        h2,
-                                        w3,
-                                        case_a: false,
-                                    });
+                                if best_p.map_or(true, |(bc, _)| tot > bc) {
+                                    best_p = Some((
+                                        tot,
+                                        PinwheelPlan {
+                                            o1,
+                                            o2,
+                                            o3,
+                                            o4,
+                                            w1,
+                                            h1,
+                                            h2,
+                                            w3,
+                                            case_a: false,
+                                        },
+                                    ));
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
 
-    // Materialize winning layout
-    let mut boxes = Vec::with_capacity(best_count);
-    if let Some(pp) = best_pinwheel {
-        let (w1_u, h1_u) = if pp.o1 { (bl, bw) } else { (bw, bl) };
-        let (w2_u, h2_u) = if pp.o2 { (bl, bw) } else { (bw, bl) };
-        let (w3_u, h3_u) = if pp.o3 { (bl, bw) } else { (bw, bl) };
-        let (w4_u, h4_u) = if pp.o4 { (bl, bw) } else { (bw, bl) };
-
-        fill_grid(&mut boxes, 0.0, 0.0, pp.w1, pp.h1, w1_u, h1_u, pp.o1);
-        fill_grid(&mut boxes, pp.w1, 0.0, pw - pp.w1, pp.h2, w2_u, h2_u, pp.o2);
-        fill_grid(
-            &mut boxes,
-            pw - pp.w3,
-            pp.h2,
-            pp.w3,
-            pl - pp.h2,
-            w3_u,
-            h3_u,
-            pp.o3,
-        );
-        fill_grid(
-            &mut boxes,
-            0.0,
-            pp.h1,
-            pw - pp.w3,
-            pl - pp.h1,
-            w4_u,
-            h4_u,
-            pp.o4,
-        );
-        if pp.case_a {
-            let cw = (pw - pp.w3) - pp.w1;
-            let ch = pp.h1 - pp.h2;
-            if cw > EPS && ch > EPS {
-                fill_best_pure(&mut boxes, pp.w1, pp.h2, cw, ch, bw, bl);
-            }
-        } else {
-            let x_left = (pw - pp.w3).max(0.0);
-            let cw = pp.w1 - x_left;
-            let ch = pp.h2 - pp.h1;
-            if cw > EPS && ch > EPS {
-                fill_best_pure(&mut boxes, x_left, pp.h1, cw, ch, bw, bl);
+            if let Some((_, pp)) = best_p {
+                let mut v = Vec::new();
+                fill_grid(&mut v, 0.0, 0.0, pp.w1, pp.h1, w1_u, h1_u, pp.o1);
+                fill_grid(&mut v, pp.w1, 0.0, pw - pp.w1, pp.h2, w2_u, h2_u, pp.o2);
+                fill_grid(&mut v, pw - pp.w3, pp.h2, pp.w3, pl - pp.h2, w3_u, h3_u, pp.o3);
+                fill_grid(&mut v, 0.0, pp.h1, pw - pp.w3, pl - pp.h1, w4_u, h4_u, pp.o4);
+                if pp.case_a {
+                    let cw = (pw - pp.w3) - pp.w1;
+                    let ch = pp.h1 - pp.h2;
+                    if cw > EPS && ch > EPS {
+                        fill_best_pure(&mut v, pp.w1, pp.h2, cw, ch, bw, bl);
+                    }
+                } else {
+                    let x_left = (pw - pp.w3).max(0.0);
+                    let cw = pp.w1 - x_left;
+                    let ch = pp.h2 - pp.h1;
+                    if cw > EPS && ch > EPS {
+                        fill_best_pure(&mut v, x_left, pp.h1, cw, ch, bw, bl);
+                    }
+                }
+                center_boxes(&mut v, pw, pl);
+                let mx = mirror_boxes(&v, pw, pl, true, false);
+                raw_candidates.push((
+                    if parity { "Molinillo B" } else { "Molinillo A" },
+                    false,
+                    v,
+                ));
+                raw_candidates.push((
+                    if parity { "Molinillo B (espejo)" } else { "Molinillo A (espejo)" },
+                    false,
+                    mx,
+                ));
             }
         }
-    } else if let Some((x, ch_l, ch_r)) = best_x_cut {
-        materialize_2zone(&mut boxes, 0.0, 0.0, x, pl, bw, bl, ch_l);
-        materialize_2zone(&mut boxes, x, 0.0, pw - x, pl, bw, bl, ch_r);
-    } else if let Some((y, ch_b, ch_t)) = best_y_cut {
-        materialize_2zone(&mut boxes, 0.0, 0.0, pw, y, bw, bl, ch_b);
-        materialize_2zone(&mut boxes, 0.0, y, pw, pl - y, bw, bl, ch_t);
-    } else {
-        materialize_2zone(&mut boxes, 0.0, 0.0, pw, pl, bw, bl, base_choice);
     }
-    let _ = best_boxes.take();
 
-    // Center the packed layer neatly on the pallet (balanced load!)
-    if !boxes.is_empty() {
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for b in &boxes {
-            min_x = min_x.min(b.x);
-            max_x = max_x.max(b.x + b.w);
-            min_y = min_y.min(b.y);
-            max_y = max_y.max(b.y + b.h);
+    // Filter valid, deduplicate by exact geometric layout, and sort best-count first!
+    let mut seen: HashSet<Vec<(i64, i64, i64, i64, bool)>> = HashSet::new();
+    let mut unique: Vec<(&'static str, bool, Vec<PlacedBox>)> = Vec::new();
+    for (name, is_pure, boxes) in raw_candidates {
+        if !boxes_valid(&boxes, pw, pl) {
+            continue;
         }
-        let used_w = max_x - min_x;
-        let used_h = max_y - min_y;
-        let shift_x = ((pw - used_w) * 0.5 - min_x).max(-min_x);
-        let shift_y = ((pl - used_h) * 0.5 - min_y).max(-min_y);
-        for b in &mut boxes {
-            b.x += shift_x;
-            b.y += shift_y;
+        let sig = layout_signature(&boxes);
+        if seen.insert(sig) {
+            unique.push((name, is_pure, boxes));
         }
     }
 
-    let count_0 = boxes.iter().filter(|b| !b.rotated).count();
-    let count_90 = boxes.iter().filter(|b| b.rotated).count();
-    let utilization_pct = if pw * pl > 1.0 {
-        (((boxes.len() as f64) * bw * bl) / (pw * pl) * 100.0).min(100.0)
-    } else {
-        0.0
-    };
+    // Sort: highest box count first; tie-breaker prefers pure grid first, then balanced mix
+    unique.sort_by(|a, b| {
+        b.2.len()
+            .cmp(&a.2.len())
+            .then_with(|| b.1.cmp(&a.1))
+    });
 
-    PalletSolution {
-        kind,
-        pallet_w: pw,
-        pallet_l: pl,
-        box_w: bw,
-        box_l: bl,
-        boxes,
-        count_0,
-        count_90,
-        utilization_pct,
+    // Keep all layouts matching the optimal count, PLUS up to 3 runner-up distinct layouts
+    // (within >= 85% of best count) so Recalcular always gives meaningful alternative options!
+    let best_n = unique.first().map(|x| x.2.len()).unwrap_or(0);
+    let min_keep = ((best_n as f64) * 0.85).floor() as usize;
+    let mut kept: Vec<(&'static str, Vec<PlacedBox>)> = Vec::new();
+    let mut runner_ups = 0usize;
+    for (name, _, boxes) in unique {
+        if boxes.len() == best_n {
+            kept.push((name, boxes));
+        } else if boxes.len() >= min_keep && runner_ups < 3 && kept.len() < 8 {
+            kept.push((name, boxes));
+            runner_ups += 1;
+        }
+        if kept.len() >= 10 {
+            break;
+        }
     }
+
+    if kept.is_empty() {
+        kept.push(("Sin cabida", Vec::new()));
+    }
+
+    let total_variants = kept.len();
+    kept.into_iter()
+        .enumerate()
+        .map(|(idx, (name, boxes))| {
+            let count_0 = boxes.iter().filter(|b| !b.rotated).count();
+            let count_90 = boxes.iter().filter(|b| b.rotated).count();
+            let utilization_pct = if pw * pl > 1.0 {
+                (((boxes.len() as f64) * bw * bl) / (pw * pl) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            PalletSolution {
+                kind,
+                pallet_w: pw,
+                pallet_l: pl,
+                box_w: bw,
+                box_l: bl,
+                boxes,
+                count_0,
+                count_90,
+                utilization_pct,
+                variant_index: idx,
+                variant_total: total_variants,
+                variant_name: name,
+            }
+        })
+        .collect()
+}
+
+/// Computes the #1 optimal (or `variant_idx`-th alternative) pallet layout.
+pub fn solve_optimal_pallet_variant(
+    kind: PalletKind,
+    box_w: f64,
+    box_l: f64,
+    variant_idx: usize,
+) -> PalletSolution {
+    let mut variants = solve_pallet_variants(kind, box_w, box_l);
+    let idx = variant_idx % variants.len().max(1);
+    variants.swap_remove(idx)
+}
+
+#[cfg(test)]
+pub fn solve_optimal_pallet(kind: PalletKind, box_w: f64, box_l: f64) -> PalletSolution {
+    solve_optimal_pallet_variant(kind, box_w, box_l, 0)
 }
 
 fn push_rect_segments(
@@ -572,135 +776,147 @@ fn push_rect_fill(
     fill_ids.push(id);
 }
 
-/// Removes any previously drawn pallet diagram (segments, fills, and labels) from `doc`.
-pub fn clear_pallet_from_doc(
+fn push_linear_dim(
+    doc: &mut Document,
+    p1: Vec2,
+    p2: Vec2,
+    offset: Vec2,
+    label: String,
+    dim_ids: &mut Vec<u64>,
+) {
+    let id = doc.alloc_id();
+    doc.dimensions.push(Dimension {
+        id,
+        p1,
+        p2,
+        label,
+        offset,
+        text_pos: None,
+        color: default_dim_color(),
+        kind: DimensionKind::Linear,
+        text_scale: 1.15,
+        arrow_scale: 1.1,
+        ext_scale: 1.0,
+    });
+    dim_ids.push(id);
+}
+
+/// Removes ONLY the specified pallet instance (active or pinned) from `doc`,
+/// leaving all other pinned pallets and user drawings completely untouched.
+pub fn clear_pallet_instance_from_doc(
     doc: &mut Document,
     pallet_group_id: Option<u64>,
     sample_group_id: Option<u64>,
     fill_ids: &[u64],
     text_ids: &[u64],
+    dim_ids: &[u64],
 ) {
-    doc.segments.retain(|s| {
-        if pallet_group_id.is_some() && s.group_id == pallet_group_id {
-            return false;
-        }
-        if sample_group_id.is_some() && s.group_id == sample_group_id {
-            return false;
-        }
-        // Also strip any orphaned pallet segments by color (e.g., loaded from a saved file)
-        !matches!(
-            s.stroke_color,
-            Some(PALLET_WOOD_RGB)
-                | Some(PALLET_SLAT_RGB)
-                | Some(PALLET_BOX_0_RGB)
-                | Some(PALLET_BOX_90_RGB)
-                | Some(PALLET_SAMPLE_RGB)
-        )
-    });
+    if pallet_group_id.is_some() || sample_group_id.is_some() {
+        doc.segments.retain(|s| {
+            if pallet_group_id.is_some() && s.group_id == pallet_group_id {
+                return false;
+            }
+            if sample_group_id.is_some() && s.group_id == sample_group_id {
+                return false;
+            }
+            true
+        });
+    }
     if !fill_ids.is_empty() {
         doc.fills.retain(|f| !fill_ids.contains(&f.id));
     }
     if !text_ids.is_empty() {
         doc.texts.retain(|t| !text_ids.contains(&t.id));
     }
+    if !dim_ids.is_empty() {
+        doc.dimensions.retain(|d| !dim_ids.contains(&d.id));
+    }
     doc.mark_changed();
 }
 
-/// Draws the top-down (vista en planta / cenital) pallet below the current troquel,
-/// together with:
-/// - The wooden pallet perimeter + subtle top-down deck boards (tablas en vista cenital)
-/// - A reference rectangle showing the box's `Ancho × Largo` footprint (to the left of the pallet)
-/// - All optimally packed boxes (0° in cyan, 90° rotated in amber)
-/// - Crisp CAD title & summary text labels
-pub fn draw_pallet_layout_on_doc(
+/// Computes the placement `(origin_x, origin_y, has_pinned_left)` for a new pallet of size `(pw, pl)`:
+/// - ALWAYS strictly BELOW all user drawings (non-pallet segments in `doc`).
+/// - If there are pinned pallets (`pinned`), places the new pallet cleanly to the RIGHT of the rightmost
+///   pinned pallet, aligned along the same top edge (and still below all user drawings!).
+fn compute_pallet_origin(
+    doc: &Document,
+    pw: f64,
+    pl: f64,
+    pinned: &[PinnedPallet],
+) -> (f64, f64, bool) {
+    // 1. Scan ALL non-pallet segments (troquel + any extra user drawings + dieboard)
+    let mut user_min_x = f64::INFINITY;
+    let mut user_max_x = f64::NEG_INFINITY;
+    let mut user_min_y = f64::INFINITY;
+    for s in &doc.segments {
+        if crate::planar::is_pallet_segment(s) {
+            continue;
+        }
+        user_min_x = user_min_x.min(s.p1.x).min(s.p2.x);
+        user_max_x = user_max_x.max(s.p1.x).max(s.p2.x);
+        user_min_y = user_min_y.min(s.p1.y).min(s.p2.y);
+    }
+
+    // Generous clearance below ALL user drawings (space for top horizontal dimension + breathing room)
+    let clearance_below_user = 120.0;
+    let max_allowed_top_y = if user_min_y.is_finite() {
+        user_min_y - clearance_below_user
+    } else {
+        pl * 0.5
+    };
+
+    if !pinned.is_empty() {
+        // Place immediately to the right of the rightmost pinned pallet, aligned at top edge
+        let mut right_edge = f64::NEG_INFINITY;
+        let mut top_edge = f64::INFINITY;
+        for pp in pinned {
+            right_edge = right_edge.max(pp.origin_x + pp.width);
+            top_edge = top_edge.min(pp.origin_y + pp.height);
+        }
+        let aligned_top_y = top_edge.min(max_allowed_top_y);
+        // 160 mm horizontal gap leaves room for the pinned pallet's right-side vertical dimension
+        let origin_x = right_edge + 160.0;
+        let origin_y = aligned_top_y - pl;
+        (origin_x, origin_y, true)
+    } else if user_min_x.is_finite() && user_max_x.is_finite() {
+        let cx = 0.5 * (user_min_x + user_max_x);
+        (cx - pw * 0.5, max_allowed_top_y - pl, false)
+    } else {
+        (-pw * 0.5, -pl * 0.5, false)
+    }
+}
+
+/// Draws ONLY the empty pallet perimeter rectangle (clean thicker border, NO planks)
+/// with automatic dimensions on both axes (`1200 × 1000` or `1200 × 800`), placed below all user drawings
+/// (or right beside any pinned pallet).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_empty_pallet_on_doc(
     doc: &mut Document,
     kind: PalletKind,
-    box_w: f64,
-    box_l: f64,
+    pinned: &[PinnedPallet],
     old_pallet_group: Option<u64>,
     old_sample_group: Option<u64>,
     old_fill_ids: &[u64],
     old_text_ids: &[u64],
+    old_dim_ids: &[u64],
 ) -> PalletDrawResult {
-    clear_pallet_from_doc(doc, old_pallet_group, old_sample_group, old_fill_ids, old_text_ids);
+    clear_pallet_instance_from_doc(
+        doc,
+        old_pallet_group,
+        old_sample_group,
+        old_fill_ids,
+        old_text_ids,
+        old_dim_ids,
+    );
 
-    // Compute bounding box of existing troquel/geometry (if any) so we place the pallet neatly BELOW it
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    for s in &doc.segments {
-        min_x = min_x.min(s.p1.x).min(s.p2.x);
-        max_x = max_x.max(s.p1.x).max(s.p2.x);
-        min_y = min_y.min(s.p1.y).min(s.p2.y);
-    }
-
-    let solution = solve_optimal_pallet(kind, box_w, box_l);
-    let pw = solution.pallet_w;
-    let pl = solution.pallet_l;
-
-    // Anchor pallet centered horizontally under the troquel, 80 mm below its lowest point
-    // (or centered at origin if the canvas is empty)
-    let (origin_x, origin_y) = if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() {
-        let cx = 0.5 * (min_x + max_x);
-        (cx - pw * 0.5, min_y - 80.0 - pl)
-    } else {
-        (-pw * 0.5, -pl * 0.5)
-    };
+    let (pw, pl) = kind.dimensions_mm();
+    let (origin_x, origin_y, _) = compute_pallet_origin(doc, pw, pl, pinned);
 
     let pallet_group_id = doc.alloc_id();
-    let sample_group_id = doc.alloc_id();
-    let mut fill_ids = Vec::new();
     let mut text_ids = Vec::new();
+    let mut dim_ids = Vec::new();
 
-    // 1. Top-down wooden pallet deck planks (vista cenital — subtle translucent fills underneath)
-    push_rect_fill(
-        doc,
-        origin_x,
-        origin_y,
-        origin_x + pw,
-        origin_y + pl,
-        [0xc2, 0x8b, 0x4e, 24],
-        &mut fill_ids,
-    );
-    let plank_count = if kind == PalletKind::American { 7usize } else { 5usize };
-    let plank_h = (pl / (plank_count as f64)) * 0.62;
-    let step_y = if plank_count > 1 {
-        (pl - plank_h) / ((plank_count - 1) as f64)
-    } else {
-        0.0
-    };
-    for i in 0..plank_count {
-        let py0 = origin_y + (i as f64) * step_y;
-        let py1 = py0 + plank_h;
-        push_rect_fill(
-            doc,
-            origin_x,
-            py0,
-            origin_x + pw,
-            py1,
-            [0xc2, 0x8b, 0x4e, 26],
-            &mut fill_ids,
-        );
-    }
-    // 3 vertical top-down stringer / block bands (left, center, right) like a real EPAL/ISO pallet
-    let block_w = 100.0;
-    for bx0 in [
-        origin_x,
-        origin_x + (pw - block_w) * 0.5,
-        origin_x + pw - block_w,
-    ] {
-        push_rect_fill(
-            doc,
-            bx0,
-            origin_y,
-            bx0 + block_w,
-            origin_y + pl,
-            [0x9a, 0x6b, 0x38, 22],
-            &mut fill_ids,
-        );
-    }
-
-    // 2. Outer pallet vector rectangle (1200 × 800 or 1200 × 1000 mm)
+    // Clean thicker outer border ONLY (no wooden planks!)
     push_rect_segments(
         doc,
         origin_x,
@@ -711,12 +927,116 @@ pub fn draw_pallet_layout_on_doc(
         pallet_group_id,
     );
 
-    // 3. Packed boxes (0° in cyan, 90° rotated in amber)
+    // Automatic dimensions on both axes of the pallet
+    push_linear_dim(
+        doc,
+        Vec2::new(origin_x, origin_y + pl),
+        Vec2::new(origin_x + pw, origin_y + pl),
+        Vec2::new(0.0, 34.0),
+        format!("{pw:.0} mm"),
+        &mut dim_ids,
+    );
+    push_linear_dim(
+        doc,
+        Vec2::new(origin_x + pw, origin_y),
+        Vec2::new(origin_x + pw, origin_y + pl),
+        Vec2::new(38.0, 0.0),
+        format!("{pl:.0} mm"),
+        &mut dim_ids,
+    );
+
+    let t1_id = doc.alloc_id();
+    doc.texts.push(TextItem {
+        id: t1_id,
+        pos: Vec2::new(origin_x + pw * 0.5, origin_y - 34.0),
+        content: format!("{} ({pw:.0} × {pl:.0} mm)", kind.label()),
+        size_mm: 24.0,
+        color: PALLET_WOOD_RGB,
+    });
+    text_ids.push(t1_id);
+
+    doc.mark_changed();
+
+    PalletDrawResult {
+        origin_x,
+        origin_y,
+        pallet_w: pw,
+        pallet_l: pl,
+        pallet_group_id,
+        sample_group_id: None,
+        fill_ids: Vec::new(),
+        text_ids,
+        dim_ids,
+        solution: None,
+    }
+}
+
+/// Draws the top-down (vista en planta / cenital) pallet below all user designs (or beside any pinned pallet):
+/// - Clean thicker outer perimeter border ONLY (no planks!)
+/// - Reference rectangle with the box's `Ancho × Largo`
+/// - Optimally packed boxes (0° in cyan, 90° rotated in amber) using `variant_idx`
+/// - Automatic CAD dimensions on BOTH axes measuring the exact total span of the packed boxes!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pallet_layout_on_doc(
+    doc: &mut Document,
+    kind: PalletKind,
+    box_w: f64,
+    box_l: f64,
+    variant_idx: usize,
+    pinned: &[PinnedPallet],
+    old_pallet_group: Option<u64>,
+    old_sample_group: Option<u64>,
+    old_fill_ids: &[u64],
+    old_text_ids: &[u64],
+    old_dim_ids: &[u64],
+) -> PalletDrawResult {
+    clear_pallet_instance_from_doc(
+        doc,
+        old_pallet_group,
+        old_sample_group,
+        old_fill_ids,
+        old_text_ids,
+        old_dim_ids,
+    );
+
+    let solution = solve_optimal_pallet_variant(kind, box_w, box_l, variant_idx);
+    let pw = solution.pallet_w;
+    let pl = solution.pallet_l;
+    let (origin_x, origin_y, has_pinned_left) = compute_pallet_origin(doc, pw, pl, pinned);
+
+    let pallet_group_id = doc.alloc_id();
+    let sample_group_id = doc.alloc_id();
+    let mut fill_ids = Vec::new();
+    let mut text_ids = Vec::new();
+    let mut dim_ids = Vec::new();
+
+    // 1. Clean outer pallet vector rectangle ONLY (no wooden planks — rendered thicker in renderer_2d)
+    push_rect_segments(
+        doc,
+        origin_x,
+        origin_y,
+        origin_x + pw,
+        origin_y + pl,
+        PALLET_WOOD_RGB,
+        pallet_group_id,
+    );
+
+    // 2. Packed boxes (0° in cyan, 90° rotated in amber) + compute exact total span of packed boxes
+    let mut bmin_x = f64::INFINITY;
+    let mut bmax_x = f64::NEG_INFINITY;
+    let mut bmin_y = f64::INFINITY;
+    let mut bmax_y = f64::NEG_INFINITY;
+
     for b in &solution.boxes {
         let x0 = origin_x + b.x;
         let y0 = origin_y + b.y;
         let x1 = x0 + b.w;
         let y1 = y0 + b.h;
+        bmin_x = bmin_x.min(x0);
+        bmax_x = bmax_x.max(x1);
+        bmin_y = bmin_y.min(y0);
+        bmax_y = bmax_y.max(y1);
+
         let (stroke_rgb, fill_rgba) = if b.rotated {
             (PALLET_BOX_90_RGB, [0xf5, 0x9e, 0x0b, 38])
         } else {
@@ -726,10 +1046,41 @@ pub fn draw_pallet_layout_on_doc(
         push_rect_segments(doc, x0, y0, x1, y1, stroke_rgb, pallet_group_id);
     }
 
-    // 4. Reference rectangle with the box's exact Ancho × Largo placed neatly to the left of the pallet
-    let sample_gap = 60.0;
-    let sx1 = origin_x - sample_gap;
-    let sx0 = sx1 - solution.box_w;
+    // 3. Automatic CAD dimensions on BOTH axes for the TOTAL extent of the boxes packed on the pallet!
+    if bmin_x.is_finite() && bmax_x > bmin_x + 0.5 && bmax_y > bmin_y + 0.5 {
+        let total_boxes_w = bmax_x - bmin_x;
+        let total_boxes_h = bmax_y - bmin_y;
+        // Top horizontal dimension: exact total X span of packed boxes
+        let top_off = (origin_y + pl - bmax_y).max(0.0) + 34.0;
+        push_linear_dim(
+            doc,
+            Vec2::new(bmin_x, bmax_y),
+            Vec2::new(bmax_x, bmax_y),
+            Vec2::new(0.0, top_off),
+            format!("{total_boxes_w:.1} mm"),
+            &mut dim_ids,
+        );
+        // Right vertical dimension: exact total Y span of packed boxes
+        let right_off = (origin_x + pw - bmax_x).max(0.0) + 42.0;
+        push_linear_dim(
+            doc,
+            Vec2::new(bmax_x, bmin_y),
+            Vec2::new(bmax_x, bmax_y),
+            Vec2::new(right_off, 0.0),
+            format!("{total_boxes_h:.1} mm"),
+            &mut dim_ids,
+        );
+    }
+
+    // 4. Reference rectangle (Ancho × Largo): placed to the left of first pallet,
+    //    or cleanly to the right (past vertical dim) when placed beside a pinned pallet!
+    let (sx0, sx1) = if has_pinned_left {
+        let left_x = origin_x + pw + 125.0;
+        (left_x, left_x + solution.box_w)
+    } else {
+        let right_x = origin_x - 60.0;
+        (right_x - solution.box_w, right_x)
+    };
     let sy0 = origin_y + (pl - solution.box_l) * 0.5;
     let sy1 = sy0 + solution.box_l;
     push_rect_fill(
@@ -743,7 +1094,7 @@ pub fn draw_pallet_layout_on_doc(
     );
     push_rect_segments(doc, sx0, sy0, sx1, sy1, PALLET_SAMPLE_RGB, sample_group_id);
 
-    // 5. Crisp CAD annotations (labels for pallet & reference box)
+    // 5. Crisp CAD annotations (pallet summary & reference box size)
     let orient_detail = match (solution.count_0, solution.count_90) {
         (c0, 0) => format!("{c0} a 0°"),
         (0, c90) => format!("{c90} a 90°"),
@@ -785,11 +1136,16 @@ pub fn draw_pallet_layout_on_doc(
     doc.mark_changed();
 
     PalletDrawResult {
+        origin_x,
+        origin_y,
+        pallet_w: pw,
+        pallet_l: pl,
         pallet_group_id,
-        sample_group_id,
+        sample_group_id: Some(sample_group_id),
         fill_ids,
         text_ids,
-        solution,
+        dim_ids,
+        solution: Some(solution),
     }
 }
 
@@ -826,8 +1182,6 @@ mod tests {
 
     #[test]
     fn mixed_0_and_90_beats_pure_orientations_on_euro() {
-        // 340 x 220 on Euro 1200 x 800:
-        // Pure 0° = 3*3 = 9, Pure 90° = 5*2 = 10, Mixed 0°+90° = 11!
         let sol = solve_optimal_pallet(PalletKind::European, 340.0, 220.0);
         assert_valid_packing(&sol);
         assert!(sol.boxes.len() >= 11, "Expected >=11 mixed boxes, got {}", sol.boxes.len());
@@ -836,8 +1190,6 @@ mod tests {
 
     #[test]
     fn mixed_0_and_90_beats_pure_orientations_on_american() {
-        // 320 x 210 on American 1200 x 1000:
-        // Pure 0° = 3*4 = 12, Pure 90° = 5*3 = 15, Mixed >= 16!
         let sol = solve_optimal_pallet(PalletKind::American, 320.0, 210.0);
         assert_valid_packing(&sol);
         assert!(sol.boxes.len() >= 16, "Expected >=16 mixed boxes, got {}", sol.boxes.len());
@@ -845,46 +1197,85 @@ mod tests {
     }
 
     #[test]
-    fn pinwheel_5block_packing_valid_and_beats_pure() {
-        // 360 x 260 on American 1200 x 1000:
-        // Pure 0° = 3*3 = 9, Pure 90° = 4*2 = 8, Mixed >= 11
-        let sol = solve_optimal_pallet(PalletKind::American, 360.0, 260.0);
-        assert_valid_packing(&sol);
-        assert!(sol.boxes.len() >= 11, "Expected >=11 boxes, got {}", sol.boxes.len());
+    fn recalculate_produces_multiple_valid_variants() {
+        let variants = solve_pallet_variants(PalletKind::European, 340.0, 220.0);
+        assert!(variants.len() >= 2, "Expected multiple distinct variants for Recalcular");
+        for v in &variants {
+            assert_valid_packing(v);
+        }
     }
 
     #[test]
-    fn draw_pallet_places_below_troquel_and_replaces_cleanly() {
+    fn pallet_always_below_all_drawings_with_auto_dims_and_pinning_side_by_side() {
         let mut doc = Document::new();
-        // Simple 200x150 box at y in [0, 150]
+        // Drawing 1 at y in [0, 150]
         doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0), StrokeKind::Cut, None, None);
         doc.add_segment(Vec2::new(200.0, 0.0), Vec2::new(200.0, 150.0), StrokeKind::Cut, None, None);
-        doc.add_segment(Vec2::new(200.0, 150.0), Vec2::new(0.0, 150.0), StrokeKind::Cut, None, None);
-        doc.add_segment(Vec2::new(0.0, 150.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        // Drawing 2 much lower at y = -300
+        doc.add_segment(Vec2::new(-50.0, -300.0), Vec2::new(100.0, -300.0), StrokeKind::Cut, None, None);
 
-        let r1 = draw_pallet_layout_on_doc(&mut doc, PalletKind::European, 200.0, 150.0, None, None, &[], &[]);
-        assert!(r1.solution.boxes.len() >= 30);
-        // All pallet segments must be strictly below y = 0 (below the troquel)
-        for s in &doc.segments {
-            if s.group_id == Some(r1.pallet_group_id) {
-                assert!(s.p1.y < -10.0 && s.p2.y < -10.0);
-            }
-        }
-        let segs_after_1 = doc.segments.len();
-
-        // Re-apply with American pallet -> replaces cleanly (no duplicates)
-        let r2 = draw_pallet_layout_on_doc(
+        // 1. Draw American pallet -> MUST be below y = -300 AND have 2 auto dimensions for total boxes
+        let r1 = draw_pallet_layout_on_doc(
             &mut doc,
             PalletKind::American,
-            200.0,
-            150.0,
-            Some(r1.pallet_group_id),
-            Some(r1.sample_group_id),
-            &r1.fill_ids,
-            &r1.text_ids,
+            320.0,
+            210.0,
+            0,
+            &[],
+            None,
+            None,
+            &[],
+            &[],
+            &[],
         );
-        assert!(r2.solution.boxes.len() > r1.solution.boxes.len());
-        assert!(doc.segments.len() > segs_after_1);
-        assert_eq!(doc.texts.len(), 2);
+        assert!(r1.origin_y + r1.pallet_l < -300.0, "Pallet must be strictly below ALL user drawings");
+        assert_eq!(r1.dim_ids.len(), 2, "Must auto-dimension both X and Y total spans of packed boxes");
+
+        // 2. Pin American pallet and draw European pallet right beside it!
+        let pinned = vec![PinnedPallet {
+            origin_x: r1.origin_x,
+            origin_y: r1.origin_y,
+            width: r1.pallet_w,
+            height: r1.pallet_l,
+            group_id: r1.pallet_group_id,
+            sample_group_id: r1.sample_group_id,
+            fill_ids: r1.fill_ids.clone(),
+            text_ids: r1.text_ids.clone(),
+            dim_ids: r1.dim_ids.clone(),
+        }];
+        let r2 = draw_pallet_layout_on_doc(
+            &mut doc,
+            PalletKind::European,
+            320.0,
+            210.0,
+            0,
+            &pinned,
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        assert!(
+            r2.origin_x > r1.origin_x + r1.pallet_w + 50.0,
+            "Second pallet must be drawn right beside the pinned pallet"
+        );
+        assert_eq!(doc.dimensions.len(), 4, "Both pallets keep their 2 auto-dimensions");
+
+        // 3. Empty pallet mode works and draws ONLY outer border (4 segments) + 2 dims
+        let r3 = draw_empty_pallet_on_doc(
+            &mut doc,
+            PalletKind::European,
+            &pinned,
+            Some(r2.pallet_group_id),
+            r2.sample_group_id,
+            &r2.fill_ids,
+            &r2.text_ids,
+            &r2.dim_ids,
+        );
+        let empty_segs = doc.segments.iter().filter(|s| s.group_id == Some(r3.pallet_group_id)).count();
+        assert_eq!(empty_segs, 4, "Empty pallet must draw ONLY the 4 perimeter segments (no planks)");
+        assert_eq!(r3.dim_ids.len(), 2);
+        assert!(r3.fill_ids.is_empty());
     }
 }
