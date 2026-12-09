@@ -1712,35 +1712,7 @@ impl CadApp {
             }
         }
 
-        if show_hint {
-            let mode_lbl = self.live_corner_mode.label();
-            let typed_suffix = if !self.live_corner_input.is_empty() {
-                format!(" · Valor: {} mm (Enter)", self.live_corner_input)
-            } else {
-                String::new()
-            };
-            let action_hint = if selected {
-                "2º clic+arrastrar: jalar · Teclear: medida"
-            } else {
-                "1º clic: seleccionar"
-            };
-            // Offset hint away from the corner's edges (into the open quadrant of the handle)
-            let dx = w_s.x - v_s.x;
-            let dy = w_s.y - v_s.y;
-            let (hint_pos, hint_align) = match (dx >= 0.0, dy >= 0.0) {
-                (true, true) => (Pos2::new(w_s.x + 12.0, w_s.y + 4.0), Align2::LEFT_TOP),
-                (true, false) => (Pos2::new(w_s.x + 12.0, w_s.y - 4.0), Align2::LEFT_BOTTOM),
-                (false, true) => (Pos2::new(w_s.x - 12.0, w_s.y + 4.0), Align2::RIGHT_TOP),
-                (false, false) => (Pos2::new(w_s.x - 12.0, w_s.y - 4.0), Align2::RIGHT_BOTTOM),
-            };
-            p.text(
-                hint_pos,
-                hint_align,
-                format!("{mode_lbl} · {action_hint} · Rueda: Radio/Chaflán/Ángulo{typed_suffix}"),
-                FontId::proportional(11.5),
-                accent,
-            );
-        }
+        let _ = show_hint;
     }
 
     /// Draws live Radio/Chaflán/Chaflán ángulo previews for a batch of corners at `value_mm`.
@@ -1857,16 +1829,11 @@ impl CadApp {
         } else {
             String::new()
         };
-        let confirm_tag = if self.live_corner_drag.as_ref().is_some_and(|d| d.awaiting_confirm) {
-            " · Clic izq.: confirmar · Rueda: modo · Teclear: medida"
-        } else {
-            ""
-        };
         let badge = match mode {
-            LiveCornerMode::Fillet => format!("R {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}{confirm_tag}"),
-            LiveCornerMode::Chamfer => format!("Chaflán {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}{confirm_tag}"),
+            LiveCornerMode::Fillet => format!("R {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
+            LiveCornerMode::Chamfer => format!("Chaflán {eff_val:.1} mm{max_tag}{count_tag}{typed_tag}"),
             LiveCornerMode::ChamferAngle => {
-                format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}{confirm_tag}")
+                format!("Chaflán {eff_val:.1} mm · {angle_deg:.0}°{max_tag}{count_tag}{typed_tag}")
             }
         };
         // Offset badge away from the corner's edges (into the open quadrant of the handle)
@@ -11854,6 +11821,22 @@ impl eframe::App for CadApp {
                                     self.live_corner_input.clear();
                                     self.status = "Esquina viva deseleccionada.".into();
                                 }
+
+                                ui.separator();
+                                let tip_text = if self.live_corner_drag.as_ref().is_some_and(|d| d.awaiting_confirm) {
+                                    "Clic izq.: confirmar · Rueda: Radio/Chaflán/Ángulo · Teclear: medida"
+                                } else {
+                                    "1º clic: seleccionar · 2º clic+arrastrar: jalar · Rueda: Radio/Chaflán/Ángulo · Teclear: medida"
+                                };
+                                ui.label(
+                                    RichText::new(tip_text)
+                                        .size(12.0)
+                                        .color(if light {
+                                            Color32::from_rgb(0x47, 0x55, 0x69)
+                                        } else {
+                                            Color32::from_rgb(0x94, 0xa3, 0xb8)
+                                        }),
+                                );
                             } else {
                             let tool_title_col = if light { darken_for_light(self.tool.accent()) } else { self.tool.accent() };
                             ui.label(RichText::new(self.tool.label()).strong().size(15.0).color(tool_title_col));
