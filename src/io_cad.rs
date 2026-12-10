@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
@@ -312,7 +313,27 @@ fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
     if s.starts_with('#') {
         return parse_hex_color(&s);
     }
-    if let Some(inner) = s.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() >= 3 {
+            let parse_chan = |part: &str| -> Option<u8> {
+                let t = part.trim();
+                if let Some(pct) = t.strip_suffix('%') {
+                    let v = pct.trim().parse::<f64>().ok()?;
+                    Some((v * 2.55).clamp(0.0, 255.0).round() as u8)
+                } else {
+                    let v = t.parse::<f64>().ok()?;
+                    Some(v.clamp(0.0, 255.0).round() as u8)
+                }
+            };
+            if let (Some(r), Some(g), Some(b)) = (parse_chan(parts[0]), parse_chan(parts[1]), parse_chan(parts[2])) {
+                return Some([r, g, b]);
+            }
+        }
         let nums = parse_nums(inner);
         if nums.len() >= 3 {
             return Some([
@@ -339,25 +360,279 @@ fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn extract_svg_stroke_color(tag: &str, inherited: Option<[u8; 3]>) -> Option<[u8; 3]> {
-    if let Some(st) = extract_attr(tag, "stroke") {
-        if let Some(rgb) = parse_css_color(st) {
-            return Some(rgb);
+#[derive(Clone, Debug, Default)]
+struct CssClassStyle {
+    stroke: Option<[u8; 3]>,
+    is_dashed: bool,
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            return out;
         }
     }
-    if let Some(style) = extract_attr(tag, "style") {
-        for decl in style.split(';') {
-            let mut parts = decl.splitn(2, ':');
-            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                if k.trim().eq_ignore_ascii_case("stroke") {
-                    if let Some(rgb) = parse_css_color(v) {
-                        return Some(rgb);
+    out.push_str(rest);
+    out
+}
+
+/// Parses all `<style>...</style>` blocks in an SVG into a map of CSS class name -> stroke style.
+fn parse_svg_css_styles(svg_text: &str) -> HashMap<String, CssClassStyle> {
+    let mut map: HashMap<String, CssClassStyle> = HashMap::new();
+    let lower = svg_text.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel_start) = lower[search..].find("<style") {
+        let open_pos = search + rel_start;
+        let Some(gt_rel) = lower[open_pos..].find('>') else { break };
+        let body_start = open_pos + gt_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</style") else { break };
+        let body_end = body_start + close_rel;
+        search = body_end + 7;
+
+        let raw_css = &svg_text[body_start..body_end];
+        let raw_css = raw_css
+            .trim()
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+            .unwrap_or(raw_css);
+        let clean = strip_css_comments(raw_css);
+
+        let mut cur = clean.as_str();
+        while let Some(brace_open) = cur.find('{') {
+            let selectors = &cur[..brace_open];
+            let after_open = &cur[brace_open + 1..];
+            let Some(brace_close) = after_open.find('}') else { break };
+            let decls = &after_open[..brace_close];
+            cur = &after_open[brace_close + 1..];
+
+            let mut rule_stroke: Option<[u8; 3]> = None;
+            let mut rule_dashed: Option<bool> = None;
+            for decl in decls.split(';') {
+                let mut parts = decl.splitn(2, ':');
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    if key == "stroke" {
+                        if let Some(rgb) = parse_css_color(val) {
+                            rule_stroke = Some(rgb);
+                        }
+                    } else if key == "stroke-dasharray" {
+                        let lv = val.to_ascii_lowercase();
+                        rule_dashed = Some(!lv.is_empty() && lv != "none" && lv != "0");
+                    }
+                }
+            }
+            if rule_stroke.is_none() && rule_dashed.is_none() {
+                continue;
+            }
+            for sel in selectors.split(',') {
+                let sel = sel.trim();
+                // Extract `.classname` (supports `.st0`, `line.st0`, `g .st4`, etc.)
+                if let Some(dot) = sel.rfind('.') {
+                    let cls: String = sel[dot + 1..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect();
+                    if !cls.is_empty() {
+                        let entry = map.entry(cls).or_default();
+                        if let Some(rgb) = rule_stroke {
+                            entry.stroke = Some(rgb);
+                        }
+                        if let Some(d) = rule_dashed {
+                            entry.is_dashed = d;
+                        }
                     }
                 }
             }
         }
     }
-    inherited
+    map
+}
+
+/// True if an RGB stroke color represents a Fold / Crease line (red, crimson, magenta, fuchsia).
+fn is_fold_rgb([r, g, b]: [u8; 3]) -> bool {
+    let is_red = r >= 160 && g <= 95 && b <= 95 && (r as i32 - g as i32) >= 85;
+    let is_magenta = r >= 170 && g <= 90 && b >= 100;
+    is_red || is_magenta
+}
+
+/// True if an RGB stroke color represents a Cut line (blue / CAD cut blue).
+fn is_cut_blue_rgb([r, g, b]: [u8; 3]) -> bool {
+    b >= 140 && r <= 70 && (b as i32 - r as i32) >= 90 && g <= 175
+}
+
+fn resolve_svg_stroke(
+    tag: &str,
+    inherited_color: Option<[u8; 3]>,
+    inherited_fold: bool,
+    css_classes: &HashMap<String, CssClassStyle>,
+) -> (Option<[u8; 3]>, bool) {
+    let mut own_color: Option<[u8; 3]> = None;
+    let mut own_dashed = false;
+
+    // 1. CSS classes (`class="st0 st4"`)
+    if let Some(cls_attr) = extract_attr(tag, "class") {
+        for cls in cls_attr.split_whitespace() {
+            if let Some(st) = css_classes.get(cls) {
+                if let Some(rgb) = st.stroke {
+                    own_color = Some(rgb);
+                }
+                if st.is_dashed {
+                    own_dashed = true;
+                }
+            }
+        }
+    }
+
+    // 2. Direct XML presentation attributes (`stroke="..."`, `stroke-dasharray="..."`)
+    if let Some(st) = extract_attr(tag, "stroke") {
+        if let Some(rgb) = parse_css_color(st) {
+            own_color = Some(rgb);
+        }
+    }
+    if let Some(da) = extract_attr(tag, "stroke-dasharray") {
+        let lv = da.trim().to_ascii_lowercase();
+        if !lv.is_empty() && lv != "none" && lv != "0" {
+            own_dashed = true;
+        }
+    }
+
+    // 3. Inline `style="..."` (highest CSS specificity)
+    if let Some(style) = extract_attr(tag, "style") {
+        for decl in style.split(';') {
+            let mut parts = decl.splitn(2, ':');
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                let key = k.trim().to_ascii_lowercase();
+                if key == "stroke" {
+                    if let Some(rgb) = parse_css_color(v) {
+                        own_color = Some(rgb);
+                    }
+                } else if key == "stroke-dasharray" {
+                    let lv = v.trim().to_ascii_lowercase();
+                    own_dashed = !lv.is_empty() && lv != "none" && lv != "0";
+                }
+            }
+        }
+    }
+
+    let resolved_color = own_color.or(inherited_color);
+
+    // Priority: explicit stroke color on this element (red/magenta -> Fold, blue -> Cut),
+    // then stroke-dasharray, then tag/layer name hints, then inherited group state.
+    let is_fold = if own_dashed {
+        true
+    } else if let Some(rgb) = own_color {
+        if is_fold_rgb(rgb) {
+            true
+        } else if is_cut_blue_rgb(rgb) {
+            false
+        } else {
+            is_fold_hint(tag, inherited_fold)
+        }
+    } else if let Some(rgb) = resolved_color {
+        if is_fold_rgb(rgb) {
+            true
+        } else if is_cut_blue_rgb(rgb) {
+            false
+        } else {
+            is_fold_hint(tag, inherited_fold)
+        }
+    } else {
+        is_fold_hint(tag, inherited_fold)
+    };
+
+    (resolved_color, is_fold)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Affine2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+impl Affine2D {
+    const fn identity() -> Self {
+        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            e: self.a * rhs.e + self.c * rhs.f + self.e,
+            f: self.b * rhs.e + self.d * rhs.f + self.f,
+        }
+    }
+
+    fn apply(self, p: Vec2) -> Vec2 {
+        Vec2::new(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f)
+    }
+}
+
+fn parse_svg_transform(tag: &str) -> Affine2D {
+    let Some(attr) = extract_attr(tag, "transform") else {
+        return Affine2D::identity();
+    };
+    let mut cur = Affine2D::identity();
+    let mut rest = attr.trim();
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().trim_start_matches(',').trim().to_ascii_lowercase();
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(')') else { break };
+        let args = parse_nums(&after[..close]);
+        rest = &after[close + 1..];
+
+        let op = match name.as_str() {
+            "translate" if !args.is_empty() => Affine2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: args[0],
+                f: args.get(1).copied().unwrap_or(0.0),
+            },
+            "scale" if !args.is_empty() => {
+                let sx = args[0];
+                let sy = args.get(1).copied().unwrap_or(sx);
+                Affine2D { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+            }
+            "rotate" if !args.is_empty() => {
+                let rad = args[0].to_radians();
+                let (s, c) = (rad.sin(), rad.cos());
+                let rot = Affine2D { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 };
+                if args.len() >= 3 {
+                    let (cx, cy) = (args[1], args[2]);
+                    let t1 = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: cx, f: cy };
+                    let t2 = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: -cx, f: -cy };
+                    t1.mul(rot).mul(t2)
+                } else {
+                    rot
+                }
+            }
+            "matrix" if args.len() >= 6 => Affine2D {
+                a: args[0],
+                b: args[1],
+                c: args[2],
+                d: args[3],
+                e: args[4],
+                f: args[5],
+            },
+            _ => Affine2D::identity(),
+        };
+        cur = cur.mul(op);
+    }
+    cur
 }
 
 fn is_fold_hint(tag: &str, group_fold: bool) -> bool {
@@ -717,10 +992,12 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         }
     }
 
+    let css_classes = parse_svg_css_styles(svg_text);
     let mut raw_segs: Vec<(Vec2, Vec2, StrokeKind, Option<[u8; 3]>)> = Vec::new();
     let mut raw_beziers: Vec<(Vec<BezierNode>, bool, StrokeKind, Option<[u8; 3]>)> = Vec::new();
     let mut group_fold_stack: Vec<bool> = vec![false];
     let mut group_color_stack: Vec<Option<[u8; 3]>> = vec![None];
+    let mut group_xf_stack: Vec<Affine2D> = vec![Affine2D::identity()];
 
     let mut pos = 0usize;
     while let Some(lt) = svg_text[pos..].find('<') {
@@ -731,67 +1008,89 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         pos = tag_end;
 
         let trimmed = tag.trim();
-        if trimmed.starts_with("</g") {
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        if trimmed_lower.starts_with("<style") && !trimmed_lower.ends_with("/>") {
+            if let Some(end_rel) = svg_text[pos..].to_ascii_lowercase().find("</style>") {
+                pos += end_rel + 8;
+            }
+            continue;
+        }
+        if trimmed_lower.starts_with("</g") {
             if group_fold_stack.len() > 1 {
                 group_fold_stack.pop();
             }
             if group_color_stack.len() > 1 {
                 group_color_stack.pop();
             }
+            if group_xf_stack.len() > 1 {
+                group_xf_stack.pop();
+            }
             continue;
         }
-        if trimmed.starts_with("<g") && !trimmed.ends_with("/>") {
-            let parent = *group_fold_stack.last().unwrap_or(&false);
+        if trimmed_lower.starts_with("<g")
+            && (trimmed.len() == 2 || trimmed.as_bytes()[2].is_ascii_whitespace() || trimmed.as_bytes()[2] == b'>')
+            && !trimmed.ends_with("/>")
+        {
+            let parent_fold = *group_fold_stack.last().unwrap_or(&false);
             let parent_col = *group_color_stack.last().unwrap_or(&None);
-            group_fold_stack.push(is_fold_hint(trimmed, parent));
-            group_color_stack.push(extract_svg_stroke_color(trimmed, parent_col));
+            let parent_xf = *group_xf_stack.last().unwrap_or(&Affine2D::identity());
+            let (col, is_fold) = resolve_svg_stroke(trimmed, parent_col, parent_fold, &css_classes);
+            group_fold_stack.push(is_fold);
+            group_color_stack.push(col);
+            group_xf_stack.push(parent_xf.mul(parse_svg_transform(trimmed)));
             continue;
         }
 
         let group_fold = *group_fold_stack.last().unwrap_or(&false);
         let group_col = *group_color_stack.last().unwrap_or(&None);
-        let raw_stroke_col = extract_svg_stroke_color(trimmed, group_col);
-        let kind = if is_fold_hint(trimmed, group_fold) {
+        let group_xf = *group_xf_stack.last().unwrap_or(&Affine2D::identity());
+        let (raw_stroke_col, is_fold) = resolve_svg_stroke(trimmed, group_col, group_fold, &css_classes);
+        let kind = if is_fold {
             StrokeKind::Fold
         } else {
             StrokeKind::Cut
         };
         let stroke_col = match (kind, raw_stroke_col) {
             (StrokeKind::Cut, Some(rgb))
-                if rgb == StrokeKind::Cut.default_rgb() || rgb == [0x00, 0x9e, 0xe3] =>
+                if rgb == StrokeKind::Cut.default_rgb()
+                    || rgb == [0x00, 0x9e, 0xe3]
+                    || is_cut_blue_rgb(rgb) =>
             {
                 None
             }
             (StrokeKind::Fold, Some(rgb))
                 if rgb == StrokeKind::Fold.default_rgb()
                     || rgb == [0xe5, 0x00, 0x7d]
-                    || rgb == [0xff, 0x00, 0xff] =>
+                    || rgb == [0xff, 0x00, 0xff]
+                    || is_fold_rgb(rgb) =>
             {
                 None
             }
             (_, other) => other,
         };
+        let xf = group_xf.mul(parse_svg_transform(trimmed));
+        let to_mm = |p: Vec2| xf.apply(p) * mm_per_unit;
 
         if trimmed.starts_with("<line") {
             let x1 = extract_attr(trimmed, "x1").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
             let y1 = extract_attr(trimmed, "y1").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
             let x2 = extract_attr(trimmed, "x2").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
             let y2 = extract_attr(trimmed, "y2").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
-            let p1 = Vec2::new(x1 * mm_per_unit, y1 * mm_per_unit);
-            let p2 = Vec2::new(x2 * mm_per_unit, y2 * mm_per_unit);
+            let p1 = to_mm(Vec2::new(x1, y1));
+            let p2 = to_mm(Vec2::new(x2, y2));
             if p1.dist(p2) > 0.05 {
                 raw_segs.push((p1, p2, kind, stroke_col));
             }
         } else if trimmed.starts_with("<rect") {
-            let x = extract_attr(trimmed, "x").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            let y = extract_attr(trimmed, "y").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            let w = extract_attr(trimmed, "width").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            let h = extract_attr(trimmed, "height").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            if w > 0.05 && h > 0.05 {
-                let p0 = Vec2::new(x, y);
-                let p1 = Vec2::new(x + w, y);
-                let p2 = Vec2::new(x + w, y + h);
-                let p3 = Vec2::new(x, y + h);
+            let x = extract_attr(trimmed, "x").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let y = extract_attr(trimmed, "y").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let w = extract_attr(trimmed, "width").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let h = extract_attr(trimmed, "height").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let p0 = to_mm(Vec2::new(x, y));
+            let p1 = to_mm(Vec2::new(x + w, y));
+            let p2 = to_mm(Vec2::new(x + w, y + h));
+            let p3 = to_mm(Vec2::new(x, y + h));
+            if p0.dist(p1) > 0.05 && p1.dist(p2) > 0.05 {
                 raw_segs.push((p0, p1, kind, stroke_col));
                 raw_segs.push((p1, p2, kind, stroke_col));
                 raw_segs.push((p2, p3, kind, stroke_col));
@@ -803,7 +1102,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                 let nums = parse_nums(pts_str);
                 let pts: Vec<Vec2> = nums
                     .chunks_exact(2)
-                    .map(|c| Vec2::new(c[0] * mm_per_unit, c[1] * mm_per_unit))
+                    .map(|c| to_mm(Vec2::new(c[0], c[1])))
                     .collect();
                 for w in pts.windows(2) {
                     if w[0].dist(w[1]) > 0.05 {
@@ -815,20 +1114,19 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                 }
             }
         } else if trimmed.starts_with("<circle") {
-            let cx = extract_attr(trimmed, "cx").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            let cy = extract_attr(trimmed, "cy").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            let r = extract_attr(trimmed, "r").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) * mm_per_unit;
-            if r > 0.05 {
+            let cx = extract_attr(trimmed, "cx").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let cy = extract_attr(trimmed, "cy").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let r = extract_attr(trimmed, "r").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            if r > 0.0 {
                 let steps = 48usize;
                 for k in 0..steps {
                     let a0 = (k as f64) * 2.0 * PI / (steps as f64);
                     let a1 = ((k + 1) as f64) * 2.0 * PI / (steps as f64);
-                    raw_segs.push((
-                        Vec2::new(cx + r * a0.cos(), cy + r * a0.sin()),
-                        Vec2::new(cx + r * a1.cos(), cy + r * a1.sin()),
-                        kind,
-                        stroke_col,
-                    ));
+                    let p1 = to_mm(Vec2::new(cx + r * a0.cos(), cy + r * a0.sin()));
+                    let p2 = to_mm(Vec2::new(cx + r * a1.cos(), cy + r * a1.sin()));
+                    if p1.dist(p2) > 0.02 {
+                        raw_segs.push((p1, p2, kind, stroke_col));
+                    }
                 }
             }
         } else if trimmed.starts_with("<path") {
@@ -839,9 +1137,9 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                             .nodes
                             .into_iter()
                             .map(|n| BezierNode {
-                                anchor: n.anchor * mm_per_unit,
-                                handle_in: n.handle_in.map(|h| h * mm_per_unit),
-                                handle_out: n.handle_out.map(|h| h * mm_per_unit),
+                                anchor: to_mm(n.anchor),
+                                handle_in: n.handle_in.map(to_mm),
+                                handle_out: n.handle_out.map(to_mm),
                             })
                             .collect();
                         raw_beziers.push((scaled_nodes, sp.closed, kind, stroke_col));
@@ -849,8 +1147,8 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         let n = sp.nodes.len();
                         let spans = if sp.closed { n } else { n.saturating_sub(1) };
                         for k in 0..spans {
-                            let p1 = sp.nodes[k].anchor * mm_per_unit;
-                            let p2 = sp.nodes[(k + 1) % n].anchor * mm_per_unit;
+                            let p1 = to_mm(sp.nodes[k].anchor);
+                            let p2 = to_mm(sp.nodes[(k + 1) % n].anchor);
                             if p1.dist(p2) > 0.05 {
                                 raw_segs.push((p1, p2, kind, stroke_col));
                             }
@@ -1812,5 +2110,37 @@ mod tests {
         assert!(bp.nodes[1].handle_out.is_some());
         assert!(!doc.segments.is_empty());
         assert!(doc.segments.iter().all(|s| s.group_id == Some(bp.id)));
+    }
+
+    #[test]
+    fn test_svg_import_respects_css_style_colors_and_group_transforms() {
+        let svg = r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="385.0000mm" height="378.9993mm" viewBox="0 0 385.0000 378.9993">
+  <defs>
+    <style>
+      .st0 { stroke: blue; }
+      .st0, .st1, .st4 { fill: none; stroke-width: .71px; }
+      .st1 { stroke: #f0f; }
+      .st4 { stroke: red; }
+    </style>
+  </defs>
+  <g transform="translate(2.0, 2.0) scale(0.352777777778) translate(1000.0, 1000.0)">
+    <g id="LINE1"><line class="st0" x1="-1000" y1="-1000" x2="0" y2="-1000" /></g>
+    <g id="LINE2"><line class="st4" x1="-1000" y1="-800" x2="0" y2="-800" /></g>
+    <g id="LINE3"><line class="st1" x1="-1000" y1="-600" x2="0" y2="-600" /></g>
+  </g>
+</svg>"##;
+        let doc = import_svg(svg).expect("Illustrator CSS SVG should import");
+        assert_eq!(doc.segments.len(), 3);
+        let cuts = doc.segments.iter().filter(|s| s.kind == StrokeKind::Cut).count();
+        let folds = doc.segments.iter().filter(|s| s.kind == StrokeKind::Fold).count();
+        assert_eq!(cuts, 1, "Blue .st0 line must be Cut");
+        assert_eq!(folds, 2, "Red .st4 and magenta .st1 lines must be Fold");
+        // Verify 1000 pt * 0.352777777778 = 352.778 mm
+        let len = doc.segments[0].length();
+        assert!(
+            (len - 352.7778).abs() < 0.05,
+            "Expected ~352.78 mm after group scale transform, got {len:.3}"
+        );
     }
 }
