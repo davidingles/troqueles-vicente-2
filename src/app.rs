@@ -4792,25 +4792,25 @@ impl CadApp {
             Tool::Select | Tool::Align | Tool::Tecnico | Tool::Palletize => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
-                        if !self.selected.remove(&tid) {
-                            self.selected.insert(tid);
+                        if self.selected.remove(&tid) {
+                            self.status = format!("Texto deseleccionado ({} seleccionado(s)).", self.selected.len());
                         }
                     } else if shift {
                         self.selected.insert(tid);
+                        self.status = format!("Texto añadido a la selección ({} seleccionado(s)).", self.selected.len());
                     } else if self.selected.len() == 1 && self.selected.contains(&tid) {
                         self.selected.clear();
+                        self.status = "Selección limpiada.".into();
                     } else {
                         self.selected.clear();
                         self.selected.insert(tid);
+                        self.status = "Texto seleccionado (D/Supr: borrar · Herramienta Texto: editar).".into();
                     }
-                    self.status = "Texto seleccionado (D/Supr: borrar · Herramienta Texto: editar).".into();
                     return;
                 }
                 if let Some(did) = self.nearest_dimension(world_raw, hit_tol * 1.5) {
                     if ctrl {
-                        if !self.selected.remove(&did) {
-                            self.selected.insert(did);
-                        }
+                        self.selected.remove(&did);
                     } else if shift {
                         self.selected.insert(did);
                     } else if self.selected.len() == 1 && self.selected.contains(&did) {
@@ -4822,6 +4822,10 @@ impl CadApp {
                     self.last_anchor = None;
                     self.status = if self.selected.is_empty() {
                         "Selección limpiada.".into()
+                    } else if ctrl {
+                        format!("Cota deseleccionada ({} seleccionado(s)).", self.selected.len())
+                    } else if shift {
+                        format!("Cota añadida ({} seleccionado(s)).", self.selected.len())
                     } else {
                         "Cota seleccionada (D/Supr: borrar · Shift+N: mover número).".into()
                     };
@@ -4831,10 +4835,7 @@ impl CadApp {
                 if let Some((id, is_guide)) = hit {
                     if is_guide {
                         if ctrl {
-                            if !self.selected.remove(&id) {
-                                self.selected.insert(id);
-                                self.status = format!("Guía añadida ({} elemento(s) seleccionado(s)).", self.selected.len());
-                            } else {
+                            if self.selected.remove(&id) {
                                 self.status = format!("Guía deseleccionada ({} seleccionado(s)).", self.selected.len());
                             }
                         } else if shift {
@@ -4861,16 +4862,14 @@ impl CadApp {
                                 .map(|s| s.id)
                                 .collect();
                             if ctrl {
-                                let all_in = same_ids.iter().all(|sid| self.selected.contains(sid));
-                                if all_in {
-                                    for sid in &same_ids {
-                                        self.selected.remove(sid);
-                                    }
-                                    self.status = format!("Color deseleccionado ({} seleccionado(s)).", self.selected.len());
-                                } else {
-                                    self.selected.extend(same_ids);
-                                    self.status = format!("Mismo color añadido ({} trazo(s) seleccionado(s)).", self.selected.len());
+                                for sid in &same_ids {
+                                    self.selected.remove(sid);
                                 }
+                                self.status = format!("Color deseleccionado ({} seleccionado(s)).", self.selected.len());
+                            } else if shift {
+                                self.selected.extend(same_ids);
+                                self.last_anchor = Some(id);
+                                self.status = format!("Mismo color añadido ({} trazo(s) seleccionado(s)).", self.selected.len());
                             } else {
                                 self.selected.clear();
                                 self.selected.extend(same_ids);
@@ -4881,33 +4880,24 @@ impl CadApp {
                             self.select_same_color = false;
                         }
                     } else if ctrl {
-                        if !self.selected.remove(&id) {
-                            self.selected.insert(id);
-                            self.last_anchor = Some(id);
-                            self.status = format!("Trazo añadido ({} seleccionado(s)).", self.selected.len());
-                        } else {
+                        if self.selected.remove(&id) {
                             self.status = format!("Trazo deseleccionado ({} seleccionado(s)).", self.selected.len());
                         }
                     } else if shift {
-                        let added = geometry::select_progressive_connected(
-                            &self.doc,
-                            &self.selected,
-                            id,
-                            world_raw,
-                            0.5,
-                        );
-                        if added.is_empty() {
-                            self.status = format!(
-                                "Todos los trazos unidos ya están seleccionados ({}). Usa Ctrl+clic para trazos no unidos.",
-                                self.selected.len()
-                            );
-                        } else {
-                            if let Some(&last) = added.last() {
-                                self.last_anchor = Some(last);
+                        // Shift+clic: añadir este trazo (o su grupo explícito) sin deseleccionar los anteriores
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            if let Some(gid) = self.doc.segments[idx].group_id {
+                                for s in &self.doc.segments {
+                                    if s.group_id == Some(gid) {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                            } else {
+                                self.selected.insert(id);
                             }
-                            self.selected.extend(added);
-                            self.status = format!("{} trazo(s) unidos seleccionados (Shift+clic).", self.selected.len());
                         }
+                        self.last_anchor = Some(id);
+                        self.status = format!("{} trazo(s) seleccionado(s) (Shift+clic).", self.selected.len());
                     } else if self.selected.len() == 1 && self.selected.contains(&id) {
                         self.selected.clear();
                         self.last_anchor = None;
@@ -4929,7 +4919,7 @@ impl CadApp {
                         self.last_anchor = Some(id);
                         self.status = format!("{} trazo(s) seleccionado(s).", self.selected.len());
                     }
-                } else {
+                } else if !shift && !ctrl {
                     self.selected.clear();
                     self.last_anchor = None;
                     self.status = "No hay trazos ni guías en el lienzo.".into();
@@ -6130,12 +6120,19 @@ impl CadApp {
                 // Clicking outside the transform box selects a segment/group/circle so its transform box appears immediately
                 if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
                     if ctrl {
-                        if !self.selected.remove(&id) {
-                            self.selected.insert(id);
-                        }
+                        self.selected.remove(&id);
                     } else if shift {
-                        let added = geometry::select_progressive_connected(&self.doc, &self.selected, id, world_raw, 0.5);
-                        self.selected.extend(added);
+                        if let Some(idx) = self.doc.find_segment_index(id) {
+                            if let Some(gid) = self.doc.segments[idx].group_id {
+                                for s in &self.doc.segments {
+                                    if s.group_id == Some(gid) {
+                                        self.selected.insert(s.id);
+                                    }
+                                }
+                            } else {
+                                self.selected.insert(id);
+                            }
+                        }
                     } else {
                         self.selected.clear();
                         if let Some(idx) = self.doc.find_segment_index(id) {
@@ -6154,7 +6151,7 @@ impl CadApp {
                         "Transformar ({} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar.",
                         self.selected.len()
                     );
-                } else {
+                } else if !shift && !ctrl {
                     self.selected.clear();
                     self.status = "Transformar: selecciona trazos, grupos o círculos (clic o cuadro).".into();
                 }
@@ -11964,7 +11961,7 @@ impl eframe::App for CadApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let hint = match self.tool {
-                        Tool::Select => "Clic: trazo · Ctrl+A: todo · Ctrl+C/X: copiar/cortar con punto ref. · Ctrl+V: pegar · Tab: Azul/Rojo · D: borrar · Z: zoom · Q: encuadrar.",
+                        Tool::Select => "Clic: trazo · Shift: añadir a selección · Ctrl: deseleccionar trazo · Ctrl+A: todo · Ctrl+C/X/V: copiar/cortar/pegar · Tab: Azul/Rojo · D: borrar · Z: zoom · Q: encuadrar.",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
@@ -15027,11 +15024,25 @@ impl eframe::App for CadApp {
                                     let n_s = seg_ids.len();
                                     let n_g = guide_ids.len();
                                     let n_d = dim_ids.len();
-                                    self.selected = seg_ids.into_iter().chain(guide_ids).chain(dim_ids).collect();
+                                    let box_ids: Vec<u64> = seg_ids.into_iter().chain(guide_ids).chain(dim_ids).collect();
+                                    if shift {
+                                        self.selected.extend(box_ids);
+                                    } else if ctrl {
+                                        for id in &box_ids {
+                                            self.selected.remove(id);
+                                        }
+                                    } else {
+                                        self.selected = box_ids.into_iter().collect();
+                                    }
+                                    let total_sel = self.selected.len();
                                     self.status = if self.tool == Tool::Transform {
                                         format!(
-                                            "Transformar ({n_s} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar."
+                                            "Transformar ({total_sel} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar."
                                         )
+                                    } else if shift {
+                                        format!("{total_sel} elemento(s) seleccionados (Shift+cuadro).")
+                                    } else if ctrl {
+                                        format!("{total_sel} elemento(s) seleccionados tras deseleccionar (Ctrl+cuadro).")
                                     } else if n_d > 0 && n_s == 0 && n_g == 0 {
                                         format!("{n_d} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas.")
                                     } else if n_g > 0 || n_d > 0 {
