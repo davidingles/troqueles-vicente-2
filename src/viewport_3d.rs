@@ -329,13 +329,13 @@ fn shade_color(base: [u8; 3], normal: Vec3, view_dir: Vec3) -> Color32 {
     } else {
         normal
     };
-    let key_dir = Vec3::new(0.45, -0.55, 0.70).normalized();
-    let fill_dir = Vec3::new(-0.60, 0.45, 0.45).normalized();
+    let key_dir = Vec3::new(0.55, -0.58, 0.60).normalized();
+    let fill_dir = Vec3::new(-0.62, 0.48, 0.42).normalized();
 
     let key = n.dot(key_dir).max(0.0);
     let fill = n.dot(fill_dir).max(0.0);
-    let ambient = 0.34;
-    let light = (ambient + 0.62 * key + 0.24 * fill).clamp(0.18, 1.12);
+    let ambient = 0.30;
+    let light = (ambient + 0.68 * key + 0.22 * fill).clamp(0.18, 1.15);
 
     let r = ((base[0] as f64) * light).clamp(0.0, 255.0) as u8;
     let g = ((base[1] as f64) * light).clamp(0.0, 255.0) as u8;
@@ -416,6 +416,7 @@ pub fn show_3d_viewport(
     light_canvas: bool,
     wireframe: bool,
     exterior_texture: Option<(egui::TextureId, bool)>,
+    corrugated_edge_tex: Option<egui::TextureId>,
     pick_banner: Option<&str>,
     support_label: Option<&str>,
 ) -> Viewport3DResult {
@@ -560,6 +561,7 @@ pub fn show_3d_viewport(
             col: Color32,
             tex_tint: Color32,
             is_exterior: bool,
+            is_edge: bool,
             face_id: usize,
         }
 
@@ -592,6 +594,7 @@ pub fn show_3d_viewport(
                 col,
                 tex_tint,
                 is_exterior: tri.is_exterior,
+                is_edge: tri.is_edge,
                 face_id: tri.face_id,
             });
         }
@@ -691,7 +694,24 @@ pub fn show_3d_viewport(
                     }
                 };
 
-                // 1. Always render cardboard base triangle (visible behind transparent PNG / outside UV bounds)
+                // 1. Corrugated flute edge walls use the real corrugated edge texture (flutes ALWAYS along Y!)
+                if t.is_edge {
+                    if let Some(edge_tex) = corrugated_edge_tex {
+                        if edge_tex != cur_tex {
+                            flush(&painter, &mut gpu_mesh, edge_tex);
+                            cur_tex = edge_tex;
+                        }
+                        let edge_col = apply_hover(t.tex_tint);
+                        let eidx = gpu_mesh.vertices.len() as u32;
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pa, uv: t.uv_a, color: edge_col });
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pb, uv: t.uv_b, color: edge_col });
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pc, uv: t.uv_c, color: edge_col });
+                        gpu_mesh.add_triangle(eidx, eidx + 1, eidx + 2);
+                        continue;
+                    }
+                }
+
+                // 2. Render cardboard surface triangle (with crushed crease bevels & AO shading)
                 let base_tex = egui::TextureId::default();
                 if base_tex != cur_tex {
                     flush(&painter, &mut gpu_mesh, base_tex);
@@ -704,7 +724,7 @@ pub fn show_3d_viewport(
                 gpu_mesh.colored_vertex(t.pc, solid_col);
                 gpu_mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
 
-                // 2. If exterior & texture active, overlay textured triangle right on top!
+                // 3. If exterior & artwork texture active, overlay textured triangle right on top!
                 //    In multiply mode, tint by the cardboard's shaded color (`t.col`) for authentic overprint.
                 if t.is_exterior {
                     if let Some((tex_id, multiply)) = exterior_texture {
@@ -725,9 +745,9 @@ pub fn show_3d_viewport(
                 painter.add(egui::Shape::mesh(gpu_mesh));
             }
 
-            // 3. Crisp crease highlights
+            // 4. Subtle crease guide highlights (low alpha so the crushed crease groove shines through!)
             let [fr, fg, fb] = crate::model::StrokeKind::Fold.default_rgb();
-            let crease_stroke = Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(fr, fg, fb, 185));
+            let crease_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fr, fg, fb, 90));
             for &(a, b, is_fold) in &mesh_3d.outline_edges {
                 if !is_fold {
                     continue;

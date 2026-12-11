@@ -194,6 +194,7 @@ pub struct Tri3D {
     pub uv_c: [f32; 2],
     pub is_base: bool,
     pub is_exterior: bool,
+    pub is_edge: bool,
     pub face_id: usize,
 }
 
@@ -446,6 +447,98 @@ fn triangulate_ccw(poly: &[Vec2]) -> Vec<[usize; 3]> {
     out
 }
 
+/// Precomputed unit tangent and inward normal of a fold crease line belonging to a face.
+#[derive(Debug, Clone, Copy)]
+struct FaceHingeData {
+    p1: Vec2,
+    len: f64,
+    tx: f64,
+    ty: f64,
+    nx: f64,
+    ny: f64,
+}
+
+/// Sutherland-Hodgman clip of a 2D polygon against half-plane `(p - line_pt) · normal >= 0` (or `<= 0`).
+fn clip_polygon_half_plane(poly: &[Vec2], line_pt: Vec2, normal: Vec2, keep_ge: bool) -> Vec<Vec2> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let eps = 1e-6;
+    for i in 0..poly.len() {
+        let cur = poly[i];
+        let prev = poly[(i + poly.len() - 1) % poly.len()];
+        let d_cur = (cur.x - line_pt.x) * normal.x + (cur.y - line_pt.y) * normal.y;
+        let d_prev = (prev.x - line_pt.x) * normal.x + (prev.y - line_pt.y) * normal.y;
+        let cur_in = if keep_ge { d_cur >= -eps } else { d_cur <= eps };
+        let prev_in = if keep_ge { d_prev >= -eps } else { d_prev <= eps };
+        if cur_in != prev_in {
+            let denom = d_prev - d_cur;
+            let t = if denom.abs() > 1e-12 { d_prev / denom } else { 0.5 };
+            out.push(Vec2::new(
+                prev.x + t * (cur.x - prev.x),
+                prev.y + t * (cur.y - prev.y),
+            ));
+        }
+        if cur_in {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Evaluates the symmetrical die-cut crease crushing ("hendido chafado por ambas caras") field
+/// at any 2D point `p` inside a panel relative to all fold hinges touching that panel:
+/// - `scale_z` in `[1.0 - crush_depth, 1.0]` pinches BOTH `+half_t` and `-half_t` symmetrically toward `z = 0`.
+/// - `(grad_x, grad_y)` tilts surface normals smoothly into the crushed crease groove.
+/// - `shade` gently darkens pressed fibers inside the crease valley.
+fn evaluate_crease_crush_field(
+    p: Vec2,
+    hinges: &[FaceHingeData],
+    crease_w: f64,
+    crush_depth: f64,
+) -> (f64, f64, f64, f64) {
+    if crush_depth <= 0.001 || crease_w <= 0.05 || hinges.is_empty() {
+        return (1.0, 0.0, 0.0, 1.0);
+    }
+    let mut min_scale_z = 1.0_f64;
+    let mut grad_x = 0.0_f64;
+    let mut grad_y = 0.0_f64;
+    for hd in hinges {
+        let d_perp = (p.x - hd.p1.x) * hd.nx + (p.y - hd.p1.y) * hd.ny;
+        if d_perp < -0.25 || d_perp >= crease_w {
+            continue;
+        }
+        let along = (p.x - hd.p1.x) * hd.tx + (p.y - hd.p1.y) * hd.ty;
+        if along < -crease_w || along > hd.len + crease_w {
+            continue;
+        }
+        let s = (d_perp.max(0.0) / crease_w).clamp(0.0, 1.0);
+        // Smooth die-cut crease channel profile: s=0 -> 1-crush_depth, s=1 -> 1.0
+        let smooth = s * s * (3.0 - 2.0 * s);
+        let scale = (1.0 - crush_depth) + crush_depth * smooth;
+        let d_scale_d_perp = (crush_depth * 6.0 * s * (1.0 - s)) / crease_w;
+        if scale < min_scale_z {
+            min_scale_z = scale;
+        }
+        grad_x += d_scale_d_perp * hd.nx;
+        grad_y += d_scale_d_perp * hd.ny;
+    }
+    let compression = (1.0 - min_scale_z) / crush_depth.max(0.01);
+    let shade = 1.0 - 0.28 * compression;
+    (min_scale_z, grad_x, grad_y, shade)
+}
+
+#[inline]
+fn apply_shade_rgb(rgb: [u8; 3], shade: f64) -> [u8; 3] {
+    let s = shade.clamp(0.4, 1.0);
+    [
+        ((rgb[0] as f64) * s).round().clamp(0.0, 255.0) as u8,
+        ((rgb[1] as f64) * s).round().clamp(0.0, 255.0) as u8,
+        ((rgb[2] as f64) * s).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
 /// Builds a 3D folded solid mesh from the planar graph using BFS kinematics from `base_face_id`.
 /// `fold_progress`: 0.0 (flat) ..= 1.0 (90 deg) ..= 2.0 (180 deg).
 pub fn build_folded_mesh(
@@ -559,9 +652,31 @@ pub fn build_folded_mesh_with_options(
     }
 
     let (inner_col, outer_col, edge_col) = material.colors();
-    let half_t = (thickness_mm.clamp(0.2, 12.0)) * 0.5;
+    let eff_thickness = thickness_mm.clamp(0.2, 12.0);
+    let half_t = eff_thickness * 0.5;
     // Lift entire solid by +half_t so the support/root face underside rests flush on the Z = 0.0 3D surface.
     let z_lift = Vec3::new(0.0, 0.0, half_t);
+
+    // Authentic die-cut crease crushing parameters ("hendido chafado por ambas caras")
+    let crush_depth = 0.72_f64;
+    let crease_w = (eff_thickness * 1.25).max(0.8);
+
+    // Flute direction is ALWAYS vertical (along the 2D Y axis):
+    // Edge UVs sample global X divided by the flute texture's visual wave span so horizontal cut edges
+    // reveal the corrugated flutes while vertical cut edges (parallel to Y) stay smooth without fake waves!
+    // corrugado.png = 295x37 px (aspect ~7.973); double-wall boardedge_double.jpg (~4.737 aspect for C8 >= 5.5 mm).
+    let flute_aspect = if eff_thickness >= 5.5 { 4.737_f64 } else { 295.0_f64 / 37.0_f64 };
+    let flute_wave_span_mm = eff_thickness.max(0.2) * flute_aspect;
+    let global_min_x = planar
+        .bbox
+        .map(|(a, _)| a.x)
+        .unwrap_or_else(|| {
+            planar
+                .faces
+                .iter()
+                .flat_map(|f| f.polygon.iter().map(|p| p.x))
+                .fold(0.0_f64, f64::min)
+        });
 
     if let Some(root_face) = planar.faces.get(root) {
         mesh.support_footprint = root_face
@@ -603,6 +718,8 @@ pub fn build_folded_mesh_with_options(
         bmax.z = bmax.z.max(p.z);
     };
 
+    let step_ratios = [0.18_f64, 0.42, 0.72, 1.0];
+
     for face in &planar.faces {
         let xf = transforms[face.id].unwrap();
         let is_base = face.id == root;
@@ -611,97 +728,206 @@ pub fn build_folded_mesh_with_options(
             continue;
         }
 
-        let uvs: Vec<[f32; 2]> = face.polygon.iter().map(|&p| compute_uv(p)).collect();
-
-        let top_pts: Vec<Vec3> = face
-            .polygon
+        // Collect all fold hinges connected to this face with inward normals pointing toward centroid
+        let face_hinges: Vec<FaceHingeData> = planar
+            .hinges
             .iter()
-            .map(|&p| {
-                let v = xf.transform_point(Vec3::new(p.x, p.y, half_t)) + z_lift;
-                expand(v);
-                v
+            .filter(|h| h.face_a == face.id || h.face_b == face.id)
+            .filter_map(|h| {
+                let dx = h.p2.x - h.p1.x;
+                let dy = h.p2.y - h.p1.y;
+                let len = dx.hypot(dy);
+                if len < 1e-4 {
+                    return None;
+                }
+                let tx = dx / len;
+                let ty = dy / len;
+                let mut nx = -ty;
+                let mut ny = tx;
+                if nx * (face.centroid.x - h.p1.x) + ny * (face.centroid.y - h.p1.y) < 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                Some(FaceHingeData {
+                    p1: h.p1,
+                    len,
+                    tx,
+                    ty,
+                    nx,
+                    ny,
+                })
             })
             .collect();
-        let bot_pts: Vec<Vec3> = face
-            .polygon
-            .iter()
-            .map(|&p| {
-                let v = xf.transform_point(Vec3::new(p.x, p.y, -half_t)) + z_lift;
-                expand(v);
-                v
-            })
+
+        // 1. Subdivide triangulated face into parallel crease bands along every fold hinge
+        let mut sub_polys: Vec<Vec<Vec2>> = tris_2d
+            .into_iter()
+            .map(|[i0, i1, i2]| vec![face.polygon[i0], face.polygon[i1], face.polygon[i2]])
             .collect();
-
-        let n_top = xf.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
-        let n_bot = n_top * -1.0;
-
-        // Top (inner when folded up) and Bottom (outer / exterior when folded up) surfaces
-        for [i0, i1, i2] in tris_2d {
-            mesh.tris.push(Tri3D {
-                a: top_pts[i0],
-                b: top_pts[i1],
-                c: top_pts[i2],
-                normal: n_top,
-                color: inner_col,
-                uv_a: [0.0, 0.0],
-                uv_b: [0.0, 0.0],
-                uv_c: [0.0, 0.0],
-                is_base,
-                is_exterior: false,
-                face_id: face.id,
-            });
-            // Reversed winding for exterior bottom face (carries exterior print UV)
-            mesh.tris.push(Tri3D {
-                a: bot_pts[i0],
-                b: bot_pts[i2],
-                c: bot_pts[i1],
-                normal: n_bot,
-                color: outer_col,
-                uv_a: uvs[i0],
-                uv_b: uvs[i2],
-                uv_c: uvs[i1],
-                is_base,
-                is_exterior: true,
-                face_id: face.id,
-            });
+        for hd in &face_hinges {
+            let n_vec = Vec2::new(hd.nx, hd.ny);
+            for &ratio in &step_ratios {
+                let dist = crease_w * ratio;
+                let line_pt = Vec2::new(hd.p1.x + hd.nx * dist, hd.p1.y + hd.ny * dist);
+                let mut next_list = Vec::with_capacity(sub_polys.len() + 8);
+                for poly in &sub_polys {
+                    let p_near = clip_polygon_half_plane(poly, line_pt, n_vec, false);
+                    let p_far = clip_polygon_half_plane(poly, line_pt, n_vec, true);
+                    if p_near.len() >= 3 {
+                        next_list.push(p_near);
+                    }
+                    if p_far.len() >= 3 {
+                        next_list.push(p_far);
+                    }
+                }
+                sub_polys = next_list;
+            }
         }
 
-        // Extruded cardboard thickness side walls + crisp outline edges
+        // Helper to evaluate a 2D point on this face with symmetrical crease crushing on BOTH sides
+        let mut eval_pt = |p: Vec2| -> (Vec3, Vec3, Vec3, Vec3, [f32; 2], f64) {
+            let (scale_z, gx, gy, shade) =
+                evaluate_crease_crush_field(p, &face_hinges, crease_w, crush_depth);
+            let z_top = half_t * scale_z;
+            let z_bot = -half_t * scale_z;
+            let top_w = xf.transform_point(Vec3::new(p.x, p.y, z_top)) + z_lift;
+            let bot_w = xf.transform_point(Vec3::new(p.x, p.y, z_bot)) + z_lift;
+            expand(top_w);
+            expand(bot_w);
+            // Tilted local normals pointing into the crushed crease groove on BOTH sides!
+            let dz_dx = half_t * gx;
+            let dz_dy = half_t * gy;
+            let n_top_local = Vec3::new(-dz_dx, -dz_dy, 1.0).normalized();
+            let n_bot_local = Vec3::new(-dz_dx, -dz_dy, -1.0).normalized();
+            let n_top = xf.transform_dir(n_top_local).normalized();
+            let n_bot = xf.transform_dir(n_bot_local).normalized();
+            let uv = compute_uv(p);
+            (top_w, bot_w, n_top, n_bot, uv, shade)
+        };
+
+        // 2. Top (inner) and Bottom (exterior) surfaces with crushed bevels & AO crease shading
+        for poly in &sub_polys {
+            if poly.len() < 3 {
+                continue;
+            }
+            let verts: Vec<(Vec3, Vec3, Vec3, Vec3, [f32; 2], f64)> =
+                poly.iter().map(|&p| eval_pt(p)).collect();
+            let v0 = verts[0];
+            for i in 1..verts.len() - 1 {
+                let v1 = verts[i];
+                let v2 = verts[i + 1];
+                let tri_shade = (v0.5 + v1.5 + v2.5) / 3.0;
+                let n_t = (v0.2 + v1.2 + v2.2).normalized();
+                let n_b = (v0.3 + v1.3 + v2.3).normalized();
+                // Top (interior) surface
+                mesh.tris.push(Tri3D {
+                    a: v0.0,
+                    b: v1.0,
+                    c: v2.0,
+                    normal: n_t,
+                    color: apply_shade_rgb(inner_col, tri_shade),
+                    uv_a: [0.0, 0.0],
+                    uv_b: [0.0, 0.0],
+                    uv_c: [0.0, 0.0],
+                    is_base,
+                    is_exterior: false,
+                    is_edge: false,
+                    face_id: face.id,
+                });
+                // Bottom (exterior) surface with reversed winding + exterior print UV
+                mesh.tris.push(Tri3D {
+                    a: v0.1,
+                    b: v2.1,
+                    c: v1.1,
+                    normal: n_b,
+                    color: apply_shade_rgb(outer_col, tri_shade),
+                    uv_a: v0.4,
+                    uv_b: v2.4,
+                    uv_c: v1.4,
+                    is_base,
+                    is_exterior: true,
+                    is_edge: false,
+                    face_id: face.id,
+                });
+            }
+        }
+
+        // 3. Corrugated cardboard thickness side walls (subdivided near creases to follow pinched profile!)
+        //    Flutes ALWAYS run vertically along Y in 2D -> U = (p.x - global_min_x) / flute_wave_span_mm!
         let m = face.polygon.len();
         for i in 0..m {
-            let j = (i + 1) % m;
-            let t0 = top_pts[i];
-            let t1 = top_pts[j];
-            let b0 = bot_pts[i];
-            let b1 = bot_pts[j];
-            let side_n = (t1 - t0).cross(b0 - t0).normalized();
-            mesh.tris.push(Tri3D {
-                a: t0,
-                b: b0,
-                c: b1,
-                normal: side_n,
-                color: edge_col,
-                uv_a: [0.0, 0.0],
-                uv_b: [0.0, 0.0],
-                uv_c: [0.0, 0.0],
-                is_base,
-                is_exterior: false,
-                face_id: face.id,
-            });
-            mesh.tris.push(Tri3D {
-                a: t0,
-                b: b1,
-                c: t1,
-                normal: side_n,
-                color: edge_col,
-                uv_a: [0.0, 0.0],
-                uv_b: [0.0, 0.0],
-                uv_c: [0.0, 0.0],
-                is_base,
-                is_exterior: false,
-                face_id: face.id,
-            });
-            mesh.outline_edges.push((t0, t1, false));
+            let a = face.polygon[i];
+            let b = face.polygon[(i + 1) % m];
+            let seg_len = a.dist(b);
+            if seg_len < 1e-4 {
+                continue;
+            }
+            let min_dist_hinge = face_hinges
+                .iter()
+                .map(|hd| {
+                    let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                    let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                    da.min(db)
+                })
+                .fold(f64::INFINITY, f64::min);
+            let num_sub = if min_dist_hinge <= crease_w * 1.25 {
+                ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
+            } else {
+                1
+            };
+
+            // Outward horizontal edge normal in local panel space (CCW polygon -> outward is (dy, -dx))
+            let edge_n_local = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
+            let side_n = xf.transform_dir(edge_n_local).normalized();
+
+            let (t_start, _, _, _, _, _) = eval_pt(a);
+            let (t_end, _, _, _, _, _) = eval_pt(b);
+            mesh.outline_edges.push((t_start, t_end, false));
+
+            for k in 0..num_sub {
+                let f0 = (k as f64) / (num_sub as f64);
+                let f1 = ((k + 1) as f64) / (num_sub as f64);
+                let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+                let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+                let (t0, b0, _, _, _, sh0) = eval_pt(p0);
+                let (t1, b1, _, _, _, sh1) = eval_pt(p1);
+                let e_col = apply_shade_rgb(edge_col, 0.5 * (sh0 + sh1));
+
+                // Global vertical-flute UVs: horizontal edges show waves; vertical (Y) edges hold constant U!
+                let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
+                let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
+                let v_bot = 0.04_f32;
+                let v_top = 0.96_f32;
+
+                mesh.tris.push(Tri3D {
+                    a: t0,
+                    b: b0,
+                    c: b1,
+                    normal: side_n,
+                    color: e_col,
+                    uv_a: [u0, v_top],
+                    uv_b: [u0, v_bot],
+                    uv_c: [u1, v_bot],
+                    is_base,
+                    is_exterior: false,
+                    is_edge: true,
+                    face_id: face.id,
+                });
+                mesh.tris.push(Tri3D {
+                    a: t0,
+                    b: b1,
+                    c: t1,
+                    normal: side_n,
+                    color: e_col,
+                    uv_a: [u0, v_top],
+                    uv_b: [u1, v_bot],
+                    uv_c: [u1, v_top],
+                    is_base,
+                    is_exterior: false,
+                    is_edge: true,
+                    face_id: face.id,
+                });
+            }
         }
     }
 
@@ -1373,5 +1599,71 @@ mod tests {
         assert!((get_deg(&a3, flaps[1]) - 135.0).abs() < 1e-4);
         assert!((get_deg(&a3, flaps[2]) + 180.0).abs() < 1e-4);
         assert!((get_deg(&a3, flaps[3]) - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_crease_crushing_both_sides_and_vertical_y_flute_edge_uvs() {
+        let mut doc = Document::new();
+        // Base 100x80 with 1 horizontal fold hinge at y=80 and top flap 100x40
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 120.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 120.0), Vec2::new(100.0, 120.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 120.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        // Test C5 (4.5 mm) flat at 0° so we can directly inspect Z thickness and edge UVs
+        let thick = 4.5;
+        let mesh = build_folded_mesh(&graph, 0.0, thick, BoardMaterial::KraftKraft);
+
+        // 1. Verify symmetrical crease crushing at the y=80 fold line:
+        //    Away from hinge (y=20): Z spans full [0.0, 4.5].
+        //    Right at hinge (y=80): BOTH sides pinch inward toward center z=2.25 -> Z spans [~1.62, ~2.88] (~28% thickness)!
+        let mut z_at_hinge_min = f64::INFINITY;
+        let mut z_at_hinge_max = f64::NEG_INFINITY;
+        let mut z_away_min = f64::INFINITY;
+        let mut z_away_max = f64::NEG_INFINITY;
+        for tri in &mesh.tris {
+            for p in [tri.a, tri.b, tri.c] {
+                if (p.y - 80.0).abs() < 0.05 {
+                    z_at_hinge_min = z_at_hinge_min.min(p.z);
+                    z_at_hinge_max = z_at_hinge_max.max(p.z);
+                } else if p.y < 30.0 {
+                    z_away_min = z_away_min.min(p.z);
+                    z_away_max = z_away_max.max(p.z);
+                }
+            }
+        }
+        assert!(z_away_min.abs() < 1e-4 && (z_away_max - thick).abs() < 1e-4, "Full C5 thickness away from hinge");
+        let hinge_thickness = z_at_hinge_max - z_at_hinge_min;
+        assert!(
+            hinge_thickness < thick * 0.35 && z_at_hinge_min > 1.0 && z_at_hinge_max < thick - 1.0,
+            "Fold crease must be symmetrically crushed from BOTH sides (~28% thickness), got [{z_at_hinge_min:.2}, {z_at_hinge_max:.2}]"
+        );
+
+        // 2. Verify vertical Y-axis flute edge UVs:
+        //    - Horizontal edge at y=0 (x: 0..100) has large ΔU (corrugated waves visible!)
+        //    - Vertical edge at x=0 (y: 0..80) has ΔU == 0 (smooth liner parallel to Y flute!)
+        let mut horiz_max_du = 0.0_f32;
+        let mut vert_max_du = 0.0_f32;
+        for tri in &mesh.tris {
+            if !tri.is_edge {
+                continue;
+            }
+            let du = (tri.uv_a[0] - tri.uv_b[0])
+                .abs()
+                .max((tri.uv_b[0] - tri.uv_c[0]).abs())
+                .max((tri.uv_c[0] - tri.uv_a[0]).abs());
+            if tri.a.y.abs() < 0.1 && tri.b.y.abs() < 0.1 && tri.c.y.abs() < 0.1 {
+                horiz_max_du = horiz_max_du.max(du);
+            }
+            if tri.a.x.abs() < 0.1 && tri.b.x.abs() < 0.1 && tri.c.x.abs() < 0.1 {
+                vert_max_du = vert_max_du.max(du);
+            }
+        }
+        assert!(horiz_max_du > 1.5, "Horizontal edge must show multiple corrugated flute waves, got ΔU={horiz_max_du}");
+        assert!(vert_max_du < 1e-4, "Vertical edge along Y flute axis must have constant U (no fake waves), got ΔU={vert_max_du}");
     }
 }

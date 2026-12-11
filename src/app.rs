@@ -82,6 +82,9 @@ pub enum FoldPickMode {
     ManualFold,
 }
 
+const CORRUGADO_SINGLE_BYTES: &[u8] = include_bytes!("../assets/corrugado.png");
+const CORRUGADO_DOUBLE_BYTES: &[u8] = include_bytes!("../assets/boardedge_double.jpg");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintTool {
     Move,
@@ -795,6 +798,8 @@ pub struct CadApp {
     pub board_thickness_mm: f64,
     pub board_material: BoardMaterial,
     pub wireframe_3d: bool,
+    corrugated_edge_single_tex: Option<egui::TextureHandle>,
+    corrugated_edge_double_tex: Option<egui::TextureHandle>,
     pub fold_pick_mode: FoldPickMode,
     pub fold_order_pts: Vec<Vec2>,
     pub negative_fold_pts: Vec<Vec2>,
@@ -1022,9 +1027,11 @@ impl Default for CadApp {
             fold_anim_dir: 1.0,
             fold_auto_finish: false,
             fold_step_5deg: false,
-            board_thickness_mm: 2.0,
+            board_thickness_mm: BoardCode::C1.thickness_mm(),
             board_material: BoardMaterial::KraftKraft,
             wireframe_3d: false,
+            corrugated_edge_single_tex: None,
+            corrugated_edge_double_tex: None,
             fold_pick_mode: FoldPickMode::None,
             fold_order_pts: Vec::new(),
             negative_fold_pts: Vec::new(),
@@ -9694,6 +9701,37 @@ public class MapiHelper {{\n\
         }
     }
 
+    fn ensure_corrugated_edge_textures(&mut self, ctx: &egui::Context) {
+        if self.corrugated_edge_single_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(CORRUGADO_SINGLE_BYTES) {
+                let rgba = img.to_rgba8();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                self.corrugated_edge_single_tex = Some(ctx.load_texture(
+                    "corrugado_edge_single",
+                    color_img,
+                    egui::TextureOptions::LINEAR_REPEAT,
+                ));
+            }
+        }
+        if self.corrugated_edge_double_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(CORRUGADO_DOUBLE_BYTES) {
+                let rgba = img.to_rgba8();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                self.corrugated_edge_double_tex = Some(ctx.load_texture(
+                    "corrugado_edge_double",
+                    color_img,
+                    egui::TextureOptions::LINEAR_REPEAT,
+                ));
+            }
+        }
+    }
+
     fn ensure_mesh_3d(&mut self) {
         use std::hash::{Hash, Hasher};
 
@@ -15213,7 +15251,28 @@ impl eframe::App for CadApp {
 
                             ui.separator();
 
-                            // 5. Material (3 opciones: Blanco/Blanco, Blanco/Marrón, Marrón/Marrón)
+                            // 5. Canal / Espesor del cartón (C1 1,5mm · C3 3mm · C5 4,5mm · C8 7mm)
+                            ui.label(RichText::new("Canal:").size(11.5).strong().color(text_muted));
+                            for bc in BoardCode::ALL {
+                                let is_cur = (self.board_thickness_mm - bc.thickness_mm()).abs() < 0.05;
+                                let lbl = format!("{} ({})", bc.code(), bc.thickness_label());
+                                if opt_mode_btn(ui, &lbl, is_cur, Color32::from_rgb(0xb4, 0x53, 0x09)) {
+                                    self.board_thickness_mm = bc.thickness_mm();
+                                    self.library.active_board = bc;
+                                    if self.view_mode != ViewMode::Mode2D {
+                                        self.ensure_mesh_3d();
+                                    }
+                                    self.status = format!(
+                                        "Cartón {} ({}) aplicado en 3D con flauta vertical (eje Y) y hendido chafado.",
+                                        bc.code(),
+                                        bc.thickness_label()
+                                    );
+                                }
+                            }
+
+                            ui.separator();
+
+                            // 6. Material (3 opciones: Blanco/Blanco, Blanco/Marrón, Marrón/Marrón)
                             ui.label(RichText::new("Material:").size(11.5).strong().color(text_muted));
                             for (mat, lbl, col) in [
                                 (BoardMaterial::WhiteWhite, "Blanco / Blanco", Color32::from_rgb(0x47, 0x55, 0x69)),
@@ -15702,6 +15761,17 @@ impl eframe::App for CadApp {
             .and_then(|id| self.planar.faces.get(id))
             .map(|f| f.label.clone());
         let pick_banner_3d = self.current_3d_pick_banner();
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_corrugated_edge_textures(ctx);
+        }
+        let corrugated_edge_tex_3d = if self.board_thickness_mm >= 5.5 {
+            self.corrugated_edge_double_tex
+                .as_ref()
+                .or(self.corrugated_edge_single_tex.as_ref())
+                .map(|t| t.id())
+        } else {
+            self.corrugated_edge_single_tex.as_ref().map(|t| t.id())
+        };
         let exterior_tex_3d = self.artwork.as_ref().map(|a| (a.texture.id(), a.multiply));
         let max_anim_prog_3d = self.max_anim_progress();
         let fold_steps_ui_3d = self.build_fold_steps_ui();
@@ -15737,6 +15807,7 @@ impl eframe::App for CadApp {
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
+                        corrugated_edge_tex_3d,
                         pick_banner_3d,
                         support_label_3d.as_deref(),
                     );
@@ -15778,6 +15849,7 @@ impl eframe::App for CadApp {
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
+                        corrugated_edge_tex_3d,
                         pick_banner_3d,
                         support_label_3d.as_deref(),
                     );
