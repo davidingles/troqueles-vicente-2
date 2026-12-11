@@ -8973,7 +8973,6 @@ public class MapiHelper {{\n\
         match self.fold_pick_mode {
             FoldPickMode::None => {}
             FoldPickMode::FoldOrder => {
-                self.animation_cleared = false;
                 if let Some(pos) = self
                     .fold_order_pts
                     .iter()
@@ -8996,7 +8995,6 @@ public class MapiHelper {{\n\
                 }
             }
             FoldPickMode::NegativeFold => {
-                self.animation_cleared = false;
                 if let Some(pos) = self
                     .negative_fold_pts
                     .iter()
@@ -9013,7 +9011,6 @@ public class MapiHelper {{\n\
                 }
             }
             FoldPickMode::ManualFold => {
-                self.animation_cleared = false;
                 self.manual_fold_enabled = true;
                 if let Some(pos) = self
                     .manual_fold_pts
@@ -9071,7 +9068,17 @@ public class MapiHelper {{\n\
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
         let manual_ids_vec = if self.animation_cleared {
-            Some(Vec::new())
+            // Modo 100% controlado por el usuario tras "Reset animación":
+            // SOLO se doblan las áreas añadidas explícitamente en Orden de doblado o Doblado manual.
+            let mut allowed = fold_order_ids.clone();
+            if self.manual_fold_enabled {
+                for fid in self.resolve_face_pts(&self.manual_fold_pts) {
+                    if !allowed.contains(&fid) {
+                        allowed.push(fid);
+                    }
+                }
+            }
+            Some(allowed)
         } else if self.manual_fold_enabled {
             Some(self.resolve_face_pts(&self.manual_fold_pts))
         } else {
@@ -14182,6 +14189,7 @@ impl eframe::App for CadApp {
                             {
                                 self.manual_fold_enabled = false;
                                 self.manual_fold_pts.clear();
+                                self.animation_cleared = false;
                                 if self.fold_pick_mode == FoldPickMode::ManualFold {
                                     self.fold_pick_mode = FoldPickMode::None;
                                 }
