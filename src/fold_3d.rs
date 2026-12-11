@@ -216,10 +216,100 @@ pub struct FoldOptions<'a> {
     pub fold_order: &'a [usize],
     /// Face IDs that fold in the negative (opposite) direction.
     pub negative_faces: &'a [usize],
-    /// When `Some(list)`, ONLY faces in `list` fold; unselected faces stay flat (0°).
+    /// When `Some(list)`, ONLY faces in `list` fold; unselected faces stay at their base angle.
     pub manual_faces: Option<&'a [usize]>,
+    /// Frozen starting fold angles `(face_id, angle_rad)` used as the 0% pose of a new animation.
+    pub base_angles_rad: &'a [(usize, f64)],
     /// Optional 2D artwork transform for UV projection on exterior faces.
     pub artwork: Option<ArtworkTransform>,
+}
+
+/// Computes the exact current fold angle (in radians) for every face in `planar`
+/// given `fold_progress` and `opts`, so the current pose can be frozen as the 0% base
+/// of a new animation.
+pub fn compute_current_face_angles(
+    planar: &PlanarGraph,
+    fold_progress: f64,
+    opts: FoldOptions<'_>,
+) -> Vec<(usize, f64)> {
+    if planar.faces.is_empty() {
+        return Vec::new();
+    }
+    let n_faces = planar.faces.len();
+    let root = opts
+        .root_face_id
+        .or(planar.base_face_id)
+        .unwrap_or(0)
+        .min(n_faces - 1);
+    let global_p = fold_progress.clamp(0.0, 2.0);
+
+    let mut base_angle_map = vec![0.0_f64; n_faces];
+    for &(fid, ang) in opts.base_angles_rad {
+        if fid < n_faces && fid != root {
+            base_angle_map[fid] = ang;
+        }
+    }
+
+    let mut order_slot: Vec<Option<usize>> = vec![None; n_faces];
+    let mut ordered_count = 0usize;
+    for &fid in opts.fold_order {
+        if fid < n_faces && fid != root && order_slot[fid].is_none() {
+            order_slot[fid] = Some(ordered_count);
+            ordered_count += 1;
+        }
+    }
+    let has_unordered = ordered_count > 0
+        && (0..n_faces).any(|fid| {
+            fid != root
+                && order_slot[fid].is_none()
+                && opts.manual_faces.map_or(true, |m| m.contains(&fid))
+        });
+    let total_stages = if ordered_count > 0 {
+        ordered_count + usize::from(has_unordered)
+    } else {
+        1
+    };
+
+    let mut out = Vec::with_capacity(n_faces);
+    for fid in 0..n_faces {
+        if fid == root {
+            continue;
+        }
+        let base_rad = base_angle_map[fid];
+        let should_fold = opts
+            .manual_faces
+            .map_or(true, |selected| selected.contains(&fid));
+        let child_t = if !should_fold {
+            0.0
+        } else if ordered_count > 0 {
+            let stage = order_slot[fid].unwrap_or(ordered_count) as f64;
+            let n = total_stages as f64;
+            if global_p <= 1.0 {
+                (global_p * n - stage).clamp(0.0, 1.0)
+            } else {
+                global_p
+            }
+        } else {
+            global_p
+        };
+        let sign = if opts.negative_faces.contains(&fid) {
+            -1.0
+        } else {
+            1.0
+        };
+        let target_rad = sign * 90.0_f64.to_radians();
+        let local_rad = if !should_fold {
+            base_rad
+        } else if child_t <= 1.0 {
+            base_rad + (target_rad - base_rad) * child_t
+        } else {
+            sign * (child_t * 90.0).to_radians()
+        };
+        if local_rad.abs() > 1e-6 {
+            out.push((fid, local_rad));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,28 +434,13 @@ pub fn build_folded_mesh_with_options(
         .unwrap_or(0)
         .min(n_faces - 1);
     mesh.root_face_id = Some(root);
-    let global_p = fold_progress.clamp(0.0, 2.0);
 
-    // Precompute sequential stage slots if user defined a custom fold order (ignoring root).
-    let mut order_slot: Vec<Option<usize>> = vec![None; n_faces];
-    let mut ordered_count = 0usize;
-    for &fid in opts.fold_order {
-        if fid < n_faces && fid != root && order_slot[fid].is_none() {
-            order_slot[fid] = Some(ordered_count);
-            ordered_count += 1;
+    let mut face_angles = vec![0.0_f64; n_faces];
+    for (fid, ang) in compute_current_face_angles(planar, fold_progress, opts) {
+        if fid < n_faces {
+            face_angles[fid] = ang;
         }
     }
-    let has_unordered = ordered_count > 0
-        && (0..n_faces).any(|fid| {
-            fid != root
-                && order_slot[fid].is_none()
-                && opts.manual_faces.map_or(true, |m| m.contains(&fid))
-        });
-    let total_stages = if ordered_count > 0 {
-        ordered_count + usize::from(has_unordered)
-    } else {
-        1
-    };
 
     // Build adjacency list from fold hinges
     let mut adj: Vec<Vec<(usize, Vec2, Vec2)>> = vec![Vec::new(); n_faces];
@@ -389,31 +464,7 @@ pub fn build_folded_mesh_with_options(
             if transforms[child].is_some() {
                 continue;
             }
-            // Manual fold mode: only fold explicitly selected faces; others stay flat (0°)
-            let should_fold = opts
-                .manual_faces
-                .map_or(true, |selected| selected.contains(&child));
-
-            let child_t = if !should_fold {
-                0.0
-            } else if ordered_count > 0 {
-                let stage = order_slot[child].unwrap_or(ordered_count) as f64;
-                let n = total_stages as f64;
-                if global_p <= 1.0 {
-                    (global_p * n - stage).clamp(0.0, 1.0)
-                } else {
-                    global_p
-                }
-            } else {
-                global_p
-            };
-
-            let sign = if opts.negative_faces.contains(&child) {
-                -1.0
-            } else {
-                1.0
-            };
-            let local_rad = sign * (child_t * 90.0).to_radians();
+            let local_rad = face_angles[child];
 
             // Orient hinge vector u = (p2 - p1) so that u x (child_centroid - p1) > 0,
             // guaranteeing positive rotation folds the child UPWARDS (+Z)!
@@ -870,5 +921,41 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(ord0_max_z > 29.0, "First ordered flap should be fully folded at 25%, got {ord0_max_z}");
         assert!((ord1_max_z - 2.0).abs() < 1e-6, "Second ordered flap should still be flat at 25%, got {ord1_max_z}");
+
+        // Verify freezing current pose as base_angles_rad preserves it at progress=0.0
+        let frozen = compute_current_face_angles(
+            &graph,
+            1.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                ..Default::default()
+            },
+        );
+        let mesh_frozen_0 = build_folded_mesh_with_options(
+            &graph,
+            0.0,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                base_angles_rad: &frozen,
+                ..Default::default()
+            },
+        );
+        let frozen_f0_max_z = mesh_frozen_0
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let frozen_f1_max_z = mesh_frozen_0
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[1])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(frozen_f0_max_z > 29.0, "Frozen flap[0] should stay at 90° at progress=0.0, got {frozen_f0_max_z}");
+        assert!((frozen_f1_max_z - 2.0).abs() < 1e-6, "Unfolded flap[1] should stay flat at progress=0.0, got {frozen_f1_max_z}");
     }
 }
