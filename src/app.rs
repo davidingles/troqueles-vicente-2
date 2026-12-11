@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2 as EguiVec2};
@@ -17,6 +18,7 @@ use crate::palletize::{self, PalletKind, PalletSolution, PinnedPallet};
 use crate::parametric::{self, BoxTopology, ParametricSource};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
+use crate::publish::{self, PublishResult};
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
 use crate::spatial::{SmartGuidesResult, SnapKind, SnapResult, SpatialIndex};
 use crate::templates::{
@@ -81,9 +83,6 @@ pub enum FoldPickMode {
     NegativeFold,
     ManualFold,
 }
-
-const CORRUGADO_SINGLE_BYTES: &[u8] = include_bytes!("../assets/corrugado.png");
-const CORRUGADO_DOUBLE_BYTES: &[u8] = include_bytes!("../assets/boardedge_double.jpg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintTool {
@@ -900,6 +899,15 @@ pub struct CadApp {
     pub recent_files: Vec<PathBuf>,
     pub show_pdf_modal: bool,
     pub pdf_page_mode: io_cad::PdfPageMode,
+    pub show_publish_modal: bool,
+    pub publish_key_input: String,
+    pub publish_token_input: String,
+    pub publish_token_expanded: bool,
+    pub publish_token_saved: bool,
+    pub publish_result: Option<PublishResult>,
+    pub publish_error: Option<String>,
+    publish_rx: Option<mpsc::Receiver<Result<PublishResult, String>>>,
+    blend_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     pub show_help_modal: bool,
     // Top-left Parametric Dimensions HUD (Ancho / Largo / Alto)
     pub param_w_buf: String,
@@ -1129,6 +1137,15 @@ impl Default for CadApp {
             recent_files: templates::load_recent_files(),
             show_pdf_modal: false,
             pdf_page_mode: io_cad::PdfPageMode::Scale1to1,
+            show_publish_modal: false,
+            publish_key_input: String::new(),
+            publish_token_input: String::new(),
+            publish_token_expanded: false,
+            publish_token_saved: publish::load_github_token().is_some(),
+            publish_result: None,
+            publish_error: None,
+            publish_rx: None,
+            blend_rx: None,
             show_help_modal: false,
             param_w_buf: String::new(),
             param_l_buf: String::new(),
@@ -9703,7 +9720,7 @@ public class MapiHelper {{\n\
 
     fn ensure_corrugated_edge_textures(&mut self, ctx: &egui::Context) {
         if self.corrugated_edge_single_tex.is_none() {
-            if let Ok(img) = image::load_from_memory(CORRUGADO_SINGLE_BYTES) {
+            if let Ok(img) = image::load_from_memory(fold_3d::CORRUGADO_SINGLE_BYTES) {
                 let rgba = img.to_rgba8();
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
@@ -9717,7 +9734,7 @@ public class MapiHelper {{\n\
             }
         }
         if self.corrugated_edge_double_tex.is_none() {
-            if let Ok(img) = image::load_from_memory(CORRUGADO_DOUBLE_BYTES) {
+            if let Ok(img) = image::load_from_memory(fold_3d::CORRUGADO_DOUBLE_BYTES) {
                 let rgba = img.to_rgba8();
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
@@ -9829,28 +9846,194 @@ public class MapiHelper {{\n\
         }
     }
 
-    fn action_export_glb(&mut self) {
-        self.ensure_mesh_3d();
-        if self.cached_mesh_3d.tris.is_empty() {
-            self.status = "No hay caras cerradas para exportar en 3D.".into();
-            return;
+    fn build_animated_glb_bytes(&mut self) -> Result<Vec<u8>, String> {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
+        if self.planar.faces.is_empty() {
+            return Err("No hay caras cerradas para exportar en 3D.".into());
         }
+        let support_root = self.effective_support_face_id();
+        let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
+        let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
+        let manual_ids_vec = if self.animation_cleared {
+            let mut allowed = fold_order_ids.clone();
+            if self.manual_fold_enabled {
+                for fid in self.resolve_face_pts(&self.manual_fold_pts) {
+                    if !allowed.contains(&fid) {
+                        allowed.push(fid);
+                    }
+                }
+            }
+            Some(allowed)
+        } else if self.manual_fold_enabled {
+            Some(self.resolve_face_pts(&self.manual_fold_pts))
+        } else {
+            None
+        };
+        let base_angles = self.resolve_base_fold_angles();
+        let resolved_tracks = self.resolve_fold_tracks();
+        let max_caps = self.resolve_max_caps();
+        let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
+            center: a.center,
+            width_mm: a.width_mm,
+            height_mm: a.height_mm,
+            rotation_deg: a.rotation_deg,
+            flip_x: a.flip_x,
+            flip_y: a.flip_y,
+        });
+        let artwork_img = self.artwork.as_ref().map(|a| fold_3d::GlbArtworkInput {
+            width: a.tex_w,
+            height: a.tex_h,
+            rgba: &a.pixels,
+            multiply: a.multiply,
+        });
+        let final_prog = if !resolved_tracks.is_empty() {
+            2.0
+        } else if self.fold_progress > 0.01 {
+            self.fold_progress
+        } else {
+            self.max_anim_progress()
+        };
+        Ok(fold_3d::export_animated_glb(
+            &self.planar,
+            self.board_thickness_mm,
+            self.board_material,
+            fold_3d::FoldOptions {
+                root_face_id: support_root,
+                fold_order: &fold_order_ids,
+                negative_faces: &negative_ids,
+                manual_faces: manual_ids_vec.as_deref(),
+                base_angles_rad: &base_angles,
+                fold_tracks: &resolved_tracks,
+                max_caps_deg: &max_caps,
+                artwork: artwork_xf,
+            },
+            final_prog,
+            artwork_img,
+        ))
+    }
+
+    fn action_export_glb(&mut self) {
+        let bytes = match self.build_animated_glb_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let default_name = self
+            .last_project_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}.glb"))
+            .unwrap_or_else(|| "troquel_3d.glb".into());
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Exportar modelo 3D glTF Binary (.glb)")
-            .set_file_name("troquel_3d.glb")
+            .set_title("Exportar modelo 3D glTF Binary (.glb) con texturas y animación")
+            .set_file_name(&default_name)
             .add_filter("glTF 2.0 Binary", &["glb"])
             .save_file()
         else {
             return;
         };
-        let bytes = fold_3d::export_glb(&self.cached_mesh_3d, self.board_material);
-        match std::fs::write(&path, bytes) {
+        match std::fs::write(&path, &bytes) {
             Ok(_) => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("troquel_3d.glb");
-                self.status = format!("Modelo 3D GLB exportado: '{name}'.");
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("troquel_3d.glb");
+                self.status = format!(
+                    "GLB exportado: '{name}' ({:.0} KB · texturas + animación + posición final).",
+                    bytes.len() as f64 / 1024.0
+                );
             }
             Err(e) => self.status = format!("Error exportando GLB: {e}"),
         }
+    }
+
+    fn action_export_blend(&mut self) {
+        if self.blend_rx.is_some() {
+            self.status = "Ya se está generando un archivo .blend en segundo plano...".into();
+            return;
+        }
+        let bytes = match self.build_animated_glb_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let default_name = self
+            .last_project_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}.blend"))
+            .unwrap_or_else(|| "troquel_3d.blend".into());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Guardar escena de Blender (.blend)")
+            .set_file_name(&default_name)
+            .add_filter("Blender Scene", &["blend"])
+            .save_file()
+        else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.blend_rx = Some(rx);
+        self.status = "Generando escena Blender (.blend) con malla animada, luces y texturas...".into();
+        std::thread::spawn(move || {
+            let res = publish::create_blend_file(&bytes, &path);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn open_publish_modal(&mut self) {
+        if self.publish_key_input.trim().is_empty() {
+            let base = self
+                .last_project_path
+                .as_deref()
+                .and_then(|p| p.to_str());
+            self.publish_key_input = publish::generate_client_key(base);
+        }
+        self.publish_token_saved = publish::load_github_token().is_some();
+        self.publish_error = None;
+        self.show_publish_modal = true;
+    }
+
+    fn start_publish_to_github(&mut self) {
+        if self.publish_rx.is_some() {
+            return;
+        }
+        let key_input = self.publish_key_input.trim().to_string();
+        if let Err(e) = publish::validate_client_key(&key_input) {
+            self.publish_error = Some(e);
+            return;
+        }
+        let glb_bytes = match self.build_animated_glb_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.publish_error = Some(e);
+                return;
+            }
+        };
+        let token_override = if !self.publish_token_input.trim().is_empty() {
+            Some(self.publish_token_input.trim().to_string())
+        } else {
+            None
+        };
+        self.publish_error = None;
+        self.publish_result = None;
+        self.status = format!("Subiendo '{key_input}.glb' a GitHub (cajas_threejs-01/modelos)...");
+        let (tx, rx) = mpsc::channel();
+        self.publish_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = publish::publish_glb_to_github(
+                &key_input,
+                &glb_bytes,
+                token_override.as_deref(),
+            );
+            let _ = tx.send(res);
+        });
     }
 
     fn action_export_obj(&mut self) {
@@ -11316,6 +11499,246 @@ public class MapiHelper {{\n\
             self.show_pdf_modal = open;
         }
 
+        // --- MODAL: SUBIR MODELO .GLB AL VISOR WEB (GitHub cajas_threejs-01/modelos) ---
+        if self.show_publish_modal {
+            let mut open = self.show_publish_modal;
+            let mut trigger_upload = false;
+            let mut trigger_gen_key = false;
+            let mut trigger_save_token = false;
+            let mut trigger_clear_token = false;
+            let mut copy_text_now: Option<String> = None;
+            let mut open_url_now: Option<String> = None;
+            let is_uploading = self.publish_rx.is_some();
+
+            egui::Window::new("Subir 3D al Visor Web (cajas_threejs-01)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .min_width(470.0)
+                .max_width(470.0)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.0;
+                    ui.label(
+                        RichText::new(
+                            "Publica el modelo .glb (con texturas, animación y posición final) en:\n\
+                             github.com/davidingles/cajas_threejs-01/tree/main/modelos",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                    );
+                    ui.separator();
+
+                    ui.label(RichText::new("Clave para el cliente (nombre del archivo .glb):").strong().size(13.0));
+                    ui.horizontal(|ui| {
+                        let resp = ui.add_enabled(
+                            !is_uploading,
+                            egui::TextEdit::singleline(&mut self.publish_key_input)
+                                .desired_width(295.0)
+                                .hint_text("ejemplo: cliente_01"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            trigger_upload = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !is_uploading,
+                                egui::Button::new("Generar clave").min_size(EguiVec2::new(118.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            trigger_gen_key = true;
+                        }
+                    });
+
+                    let preview_key = self
+                        .publish_key_input
+                        .trim()
+                        .trim_end_matches(".glb")
+                        .trim_end_matches(".GLB");
+                    if !preview_key.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Enlace cliente: {}?caja={}",
+                                publish::VIEWER_BASE_URL,
+                                preview_key
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let upload_label = if is_uploading {
+                            "Subiendo .glb a GitHub..."
+                        } else {
+                            "Subir .glb y generar clave"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(upload_label).strong().size(13.5).color(Color32::WHITE),
+                        )
+                        .fill(if is_uploading {
+                            Color32::from_rgb(0x47, 0x55, 0x69)
+                        } else {
+                            Color32::from_rgb(0x05, 0x96, 0x69)
+                        })
+                        .min_size(EguiVec2::new(230.0, 34.0));
+                        if ui.add_enabled(!is_uploading, btn).clicked() {
+                            trigger_upload = true;
+                        }
+                        if is_uploading {
+                            ui.spinner();
+                        }
+                    });
+
+                    if let Some(ref res) = self.publish_result {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(0x06, 0x5f, 0x46, 55))
+                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(0x10, 0xb9, 0x81)))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "✓ Publicado correctamente ({})",
+                                        res.method
+                                    ))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(0x34, 0xd3, 0x99)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Clave: {}", res.key))
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Visor: {}", res.viewer_url))
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(0x7d, 0xd3, 0xfc)),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Copiar enlace y clave")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                                            .min_size(EguiVec2::new(175.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        copy_text_now = Some(res.share_text());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Abrir visor web")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(0x7c, 0x3a, 0xed))
+                                            .min_size(EguiVec2::new(145.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_url_now = Some(res.viewer_url.clone());
+                                    }
+                                });
+                            });
+                    }
+
+                    if let Some(ref err) = self.publish_error {
+                        ui.add_space(4.0);
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(0x7f, 0x1d, 0x1d, 55))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xf8, 0x71, 0x71)))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.8)
+                                        .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
+                                );
+                            });
+                    }
+
+                    ui.separator();
+                    let tok_header = if self.publish_token_saved {
+                        "Configurar acceso GitHub (Token guardado ✓ · listo para otros equipos)"
+                    } else {
+                        "Configurar acceso GitHub (opcional para otros equipos sin Git)"
+                    };
+                    egui::CollapsingHeader::new(RichText::new(tok_header).size(12.0))
+                        .default_open(self.publish_token_expanded)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "En este equipo se usa Git automáticamente. Para que la app funcione en otros PCs sin instalar Git, pega aquí un Token de GitHub (Fine-Grained PAT con permiso 'Contents: Read and write' sobre davidingles/cajas_threejs-01):",
+                                )
+                                .size(11.0)
+                                .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.publish_token_input)
+                                        .password(true)
+                                        .desired_width(250.0)
+                                        .hint_text("github_pat_..."),
+                                );
+                                if ui.button("Guardar token").clicked() {
+                                    trigger_save_token = true;
+                                }
+                                if self.publish_token_saved && ui.button("Borrar").clicked() {
+                                    trigger_clear_token = true;
+                                }
+                            });
+                        });
+                });
+
+            if trigger_gen_key {
+                let base = self.last_project_path.as_deref().and_then(|p| p.to_str());
+                self.publish_key_input = publish::generate_client_key(base);
+                self.publish_error = None;
+            }
+            if trigger_save_token {
+                match publish::save_github_token(&self.publish_token_input) {
+                    Ok(_) => {
+                        self.publish_token_saved = publish::load_github_token().is_some();
+                        self.publish_token_input.clear();
+                        self.publish_error = None;
+                        self.status = "Token de GitHub guardado de forma segura en %APPDATA%\\TroquelesVicente.".into();
+                    }
+                    Err(e) => self.publish_error = Some(e),
+                }
+            }
+            if trigger_clear_token {
+                let _ = publish::save_github_token("");
+                self.publish_token_saved = publish::load_github_token().is_some();
+                self.publish_token_input.clear();
+                self.status = "Token de GitHub eliminado.".into();
+            }
+            if trigger_upload {
+                self.start_publish_to_github();
+            }
+            if let Some(text) = copy_text_now {
+                ctx.copy_text(text);
+                self.status = "Enlace y clave copiados al portapapeles.".into();
+            }
+            if let Some(url) = open_url_now {
+                if let Err(e) = publish::open_url_in_browser(&url) {
+                    self.publish_error = Some(e);
+                }
+            }
+            self.show_publish_modal = open;
+        }
+
         if self.show_help_modal {
             let mut open = self.show_help_modal;
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -11768,6 +12191,58 @@ impl eframe::App for CadApp {
             self.fps_smooth = self.fps_smooth * 0.85 + (1000.0 / dt_ms) * 0.15;
         }
 
+        // Poll background Blender (.blend) export job
+        if let Some(ref rx) = self.blend_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("troquel_3d.blend");
+                    self.status = format!(
+                        "Escena Blender exportada: '{name}' (malla animada + texturas empaquetadas + luces + cámara)."
+                    );
+                    self.blend_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.status = err;
+                    self.blend_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.blend_rx = None;
+                }
+            }
+        }
+
+        // Poll background GitHub publishing job (cajas_threejs-01/modelos)
+        if let Some(ref rx) = self.publish_rx {
+            match rx.try_recv() {
+                Ok(Ok(res)) => {
+                    self.status = format!(
+                        "Caja publicada en Visor Web · Clave: {} ({})",
+                        res.key, res.viewer_url
+                    );
+                    self.publish_result = Some(res);
+                    self.publish_error = None;
+                    self.publish_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.status = "Error al subir el modelo 3D a GitHub.".into();
+                    self.publish_error = Some(err);
+                    self.publish_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.publish_rx = None;
+                }
+            }
+        }
+
         // Smooth 3D fold animation when active (supports full 0°..180° range for tracks & manual caps!)
         if self.fold_animating {
             let dt_s = (dt_ms as f64 / 1000.0).clamp(0.001, 0.05);
@@ -12197,7 +12672,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if is_open || hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
-                        let resp = resp.on_hover_text("Guardar / Exportar (SVG, DXF, PDF)");
+                        let resp = resp.on_hover_text("Guardar / Exportar (SVG, DXF, PDF, GLB, Blender, Visor Web)");
                         if resp.clicked() {
                             ui.data_mut(|d| d.insert_temp(save_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(save_popup_id));
@@ -12209,7 +12684,7 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                let save_items: [(&str, &str, &str, Color32); 4] = [
+                                let save_items: [(&str, &str, &str, Color32); 7] = [
                                     (
                                         "SVG",
                                         "Guardar SVG (1:1 mm)",
@@ -12227,6 +12702,24 @@ impl eframe::App for CadApp {
                                         "Guardar / Enviar PDF...",
                                         "Escala 1:1 o folio A4 · Enviar por correo",
                                         Color32::from_rgb(0xe1, 0x1d, 0x48),
+                                    ),
+                                    (
+                                        "GLB",
+                                        "Guardar 3D (.glb)",
+                                        "Texturas, animación y posición final",
+                                        Color32::from_rgb(0x0d, 0x94, 0x88),
+                                    ),
+                                    (
+                                        "BLD",
+                                        "Guardar Blender (.blend)",
+                                        "Malla animada, texturas, cámara y luces",
+                                        Color32::from_rgb(0xea, 0x58, 0x0c),
+                                    ),
+                                    (
+                                        "WEB",
+                                        "Subir a Visor Web (GitHub)...",
+                                        "Publicar .glb en cajas_threejs-01 con clave",
+                                        Color32::from_rgb(0x16, 0xa3, 0x4a),
                                     ),
                                     (
                                         "IMG",
@@ -12264,7 +12757,7 @@ impl eframe::App for CadApp {
                                     ui.memory_mut(|m| m.close_popup());
                                 }
 
-                                ui.set_min_width(310.0);
+                                ui.set_min_width(340.0);
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin::symmetric(6, 6))
                                     .show(ui, |ui| {
@@ -12303,7 +12796,7 @@ impl eframe::App for CadApp {
                                         };
 
                                         for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
-                                            if idx == 3 {
+                                            if idx == 3 || idx == 6 {
                                                 ui.separator();
                                             }
                                             let is_sel = idx == sel_idx;
@@ -12394,7 +12887,10 @@ impl eframe::App for CadApp {
                             Some(0) => self.action_export_svg(),
                             Some(1) => self.action_export_dxf(),
                             Some(2) => self.show_pdf_modal = true,
-                            Some(3) => self.action_load_artwork(ctx),
+                            Some(3) => self.action_export_glb(),
+                            Some(4) => self.action_export_blend(),
+                            Some(5) => self.open_publish_modal(),
+                            Some(6) => self.action_load_artwork(ctx),
                             _ => {}
                         }
                     }

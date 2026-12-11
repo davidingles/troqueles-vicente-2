@@ -1,7 +1,14 @@
 use std::collections::VecDeque;
+use std::io::Cursor;
+
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder};
 
 use crate::model::Vec2;
 use crate::planar::PlanarGraph;
+
+pub const CORRUGADO_SINGLE_BYTES: &[u8] = include_bytes!("../assets/corrugado.png");
+pub const CORRUGADO_DOUBLE_BYTES: &[u8] = include_bytes!("../assets/boardedge_double.jpg");
 
 /// 3D vector in millimeters (f64 precision). +X right, +Y back/up in 2D plan, +Z up off table.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -149,6 +156,100 @@ impl Transform3D {
         );
         Self { r, t: origin - ro }
     }
+
+    /// Exact rigid inverse: since R is orthonormal, R^-1 = R^T and t^-1 = -R^T * t.
+    #[inline]
+    pub fn inverse(&self) -> Self {
+        let rt = [
+            [self.r[0][0], self.r[1][0], self.r[2][0]],
+            [self.r[0][1], self.r[1][1], self.r[2][1]],
+            [self.r[0][2], self.r[1][2], self.r[2][2]],
+        ];
+        let inv_t = Vec3::new(
+            -(rt[0][0] * self.t.x + rt[0][1] * self.t.y + rt[0][2] * self.t.z),
+            -(rt[1][0] * self.t.x + rt[1][1] * self.t.y + rt[1][2] * self.t.z),
+            -(rt[2][0] * self.t.x + rt[2][1] * self.t.y + rt[2][2] * self.t.z),
+        );
+        Self { r: rt, t: inv_t }
+    }
+}
+
+/// Converts a proper 3x3 rotation matrix (row-major) into a unit quaternion `[x, y, z, w]`.
+fn mat3_to_quat(m: [[f64; 3]; 3]) -> [f32; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            0.25 * s,
+        )
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        (
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[2][1] - m[1][2]) / s,
+        )
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        (
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+            (m[0][2] - m[2][0]) / s,
+        )
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        (
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+            (m[1][0] - m[0][1]) / s,
+        )
+    };
+    let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-12);
+    [
+        (x / len) as f32,
+        (y / len) as f32,
+        (z / len) as f32,
+        (w / len) as f32,
+    ]
+}
+
+/// Converts a CAD (Z-up) rotation matrix into a glTF (Y-up) rotation matrix via `C * R * C^T`,
+/// where `C(x, y, z) = (x, z, -y)` has `det(C) = +1`.
+fn cad_rot_to_gltf_mat3(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [r[0][0], r[0][2], -r[0][1]],
+        [r[2][0], r[2][2], -r[2][1]],
+        [-r[1][0], -r[1][2], r[1][1]],
+    ]
+}
+
+/// Converts a CAD (Z-up, mm) vector/point into glTF (Y-up, meters): `(x, z, -y) * scale`.
+#[inline]
+fn cad_vec_to_gltf(v: Vec3, scale: f64) -> [f32; 3] {
+    [(v.x * scale) as f32, (v.z * scale) as f32, (-v.y * scale) as f32]
+}
+
+/// Unit quaternion `[x, y, z, w]` rotating around glTF unit axis `axis` by `angle_rad`.
+#[inline]
+fn axis_angle_quat(axis: [f64; 3], angle_rad: f64) -> [f32; 4] {
+    let half = angle_rad * 0.5;
+    let (s, c) = half.sin_cos();
+    let q = [
+        (axis[0] * s) as f32,
+        (axis[1] * s) as f32,
+        (axis[2] * s) as f32,
+        c as f32,
+    ];
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        .sqrt()
+        .max(1e-12);
+    [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,7 +353,10 @@ pub fn compute_current_face_angles(
         return Vec::new();
     }
     let n_faces = planar.faces.len();
-    let root = opts
+    // Always use the canonical geometric base face as the kinematic fold-angle root so changing
+    // `Apoyo` (`opts.root_face_id`) NEVER alters or discards existing fold tracks / angles!
+    let fold_root = planar.base_face_id.unwrap_or(0).min(n_faces - 1);
+    let support_root = opts
         .root_face_id
         .or(planar.base_face_id)
         .unwrap_or(0)
@@ -262,14 +366,14 @@ pub fn compute_current_face_angles(
 
     let mut base_angle_map = vec![0.0_f64; n_faces];
     for &(fid, ang) in opts.base_angles_rad {
-        if fid < n_faces && fid != root {
+        if fid < n_faces {
             base_angle_map[fid] = ang;
         }
     }
 
     let mut cap_map: Vec<Option<f64>> = vec![None; n_faces];
     for &(fid, cap) in opts.max_caps_deg {
-        if fid < n_faces && fid != root {
+        if fid < n_faces {
             cap_map[fid] = Some(cap.abs().clamp(0.0, 180.0));
         }
     }
@@ -277,14 +381,14 @@ pub fn compute_current_face_angles(
     let mut order_slot: Vec<Option<usize>> = vec![None; n_faces];
     let mut ordered_count = 0usize;
     for &fid in opts.fold_order {
-        if fid < n_faces && fid != root && order_slot[fid].is_none() {
+        if fid < n_faces && fid != fold_root && order_slot[fid].is_none() {
             order_slot[fid] = Some(ordered_count);
             ordered_count += 1;
         }
     }
     let has_unordered = ordered_count > 0
         && (0..n_faces).any(|fid| {
-            fid != root
+            fid != fold_root
                 && order_slot[fid].is_none()
                 && opts.manual_faces.map_or(true, |m| m.contains(&fid))
         });
@@ -294,9 +398,16 @@ pub fn compute_current_face_angles(
         1
     };
 
-    let mut out = Vec::with_capacity(n_faces);
+    let mut raw_angles = vec![0.0_f64; n_faces];
     for fid in 0..n_faces {
-        if fid == root {
+        // Skip fold_root unless the user explicitly chose a different Apoyo AND explicitly
+        // targeted fold_root (e.g. set Apoyo first, then clicked canonical base to fold it).
+        let explicit_on_root = fid == fold_root
+            && support_root != fold_root
+            && (opts.fold_tracks.iter().any(|t| t.face_id == fid)
+                || opts.fold_order.contains(&fid)
+                || opts.manual_faces.is_some_and(|m| m.contains(&fid)));
+        if fid == fold_root && !explicit_on_root {
             continue;
         }
         // 1. Explicit per-fold keyframe track (start/end % on 0..1 timeline, start/end ° up to ±180°)
@@ -317,10 +428,7 @@ pub fn compute_current_face_angles(
                     deg = deg.max((-cap).min(tr.start_deg));
                 }
             }
-            let rad = deg.to_radians();
-            if rad.abs() > 1e-6 {
-                out.push((fid, rad));
-            }
+            raw_angles[fid] = deg.to_radians();
             continue;
         }
 
@@ -330,10 +438,7 @@ pub fn compute_current_face_angles(
             .manual_faces
             .map_or(true, |selected| selected.contains(&fid));
         if !should_fold {
-            let rad = base_deg.to_radians();
-            if rad.abs() > 1e-6 {
-                out.push((fid, rad));
-            }
+            raw_angles[fid] = base_deg.to_radians();
             continue;
         }
 
@@ -370,8 +475,54 @@ pub fn compute_current_face_angles(
             }
         }
 
-        let rad = deg.to_radians();
-        if rad.abs() > 1e-6 {
+        raw_angles[fid] = deg.to_radians();
+    }
+
+    // If user set Apoyo != fold_root first and then folded `fold_root` itself, transfer that angle
+    // onto the hinge child on the path from `fold_root` to `support_root` if not already folded.
+    if support_root != fold_root && raw_angles[fold_root].abs() > 1e-6 {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+        for h in &planar.hinges {
+            if h.face_a < n_faces && h.face_b < n_faces {
+                adj[h.face_a].push(h.face_b);
+                adj[h.face_b].push(h.face_a);
+            }
+        }
+        let mut parent = vec![None; n_faces];
+        let mut visited = vec![false; n_faces];
+        let mut q = VecDeque::new();
+        visited[fold_root] = true;
+        q.push_back(fold_root);
+        while let Some(u) = q.pop_front() {
+            if u == support_root {
+                break;
+            }
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    parent[v] = Some(u);
+                    q.push_back(v);
+                }
+            }
+        }
+        if visited[support_root] {
+            let mut cur = support_root;
+            while let Some(p) = parent[cur] {
+                if p == fold_root {
+                    if raw_angles[cur].abs() < 1e-6 {
+                        raw_angles[cur] = raw_angles[fold_root];
+                    }
+                    break;
+                }
+                cur = p;
+            }
+        }
+        raw_angles[fold_root] = 0.0;
+    }
+
+    let mut out = Vec::with_capacity(n_faces);
+    for (fid, &rad) in raw_angles.iter().enumerate() {
+        if fid != fold_root && rad.abs() > 1e-6 {
             out.push((fid, rad));
         }
     }
@@ -586,12 +737,15 @@ pub fn build_folded_mesh_with_options(
     }
 
     let n_faces = planar.faces.len();
-    let root = opts
+    // Canonical kinematic fold root: ALWAYS planar.base_face_id so changing Apoyo NEVER breaks
+    // any already-folded panels or animation tracks!
+    let fold_root = planar.base_face_id.unwrap_or(0).min(n_faces - 1);
+    let support_root = opts
         .root_face_id
         .or(planar.base_face_id)
         .unwrap_or(0)
         .min(n_faces - 1);
-    mesh.root_face_id = Some(root);
+    mesh.root_face_id = Some(support_root);
 
     let mut face_angles = vec![0.0_f64; n_faces];
     for (fid, ang) in compute_current_face_angles(planar, fold_progress, opts) {
@@ -609,11 +763,11 @@ pub fn build_folded_mesh_with_options(
         }
     }
 
-    // BFS kinematic tree from root (APOYO / BASE)
+    // BFS kinematic tree from canonical fold_root
     let mut transforms: Vec<Option<Transform3D>> = vec![None; n_faces];
-    transforms[root] = Some(Transform3D::IDENTITY);
+    transforms[fold_root] = Some(Transform3D::IDENTITY);
     let mut queue = VecDeque::new();
-    queue.push_back(root);
+    queue.push_back(fold_root);
     let mut folded_count = 1usize;
 
     while let Some(parent) = queue.pop_front() {
@@ -651,6 +805,20 @@ pub fn build_folded_mesh_with_options(
         }
     }
 
+    // Rigid Re-Grounding: if user chose a different `Apoyo` (`support_root`), apply
+    // `inv(transforms[support_root])` globally so `support_root` rests 100% flat on Z = 0.0
+    // while EVERY dihedral fold angle and animation step stays mathematically intact!
+    if support_root != fold_root {
+        if let Some(s_xf) = transforms[support_root] {
+            let inv_s = s_xf.inverse();
+            for t in &mut transforms {
+                if let Some(cur) = *t {
+                    *t = Some(inv_s.compose(&cur));
+                }
+            }
+        }
+    }
+
     let (inner_col, outer_col, edge_col) = material.colors();
     let eff_thickness = thickness_mm.clamp(0.2, 12.0);
     let half_t = eff_thickness * 0.5;
@@ -678,7 +846,7 @@ pub fn build_folded_mesh_with_options(
                 .fold(0.0_f64, f64::min)
         });
 
-    if let Some(root_face) = planar.faces.get(root) {
+    if let Some(root_face) = planar.faces.get(support_root) {
         mesh.support_footprint = root_face
             .polygon
             .iter()
@@ -722,7 +890,7 @@ pub fn build_folded_mesh_with_options(
 
     for face in &planar.faces {
         let xf = transforms[face.id].unwrap();
-        let is_base = face.id == root;
+        let is_base = face.id == support_root;
         let tris_2d = triangulate_ccw(&face.polygon);
         if tris_2d.is_empty() {
             continue;
@@ -1060,6 +1228,1011 @@ pub fn export_glb(mesh: &FoldedMesh3D, material: BoardMaterial) -> Vec<u8> {
     // BIN Chunk
     glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+/// Optional exterior artwork image to bake & embed inside the exported `.glb`.
+#[derive(Debug, Clone, Copy)]
+pub struct GlbArtworkInput<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: &'a [u8],
+    pub multiply: bool,
+}
+
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Composites `art.rgba` onto the exterior cardboard base color `outer_rgb` (handling alpha and
+/// multiply overprint) and encodes the result as an opaque RGB/RGBA PNG ready for glTF embedding.
+fn encode_exterior_artwork_png(art: GlbArtworkInput<'_>, outer_rgb: [u8; 3]) -> Option<Vec<u8>> {
+    if art.width == 0 || art.height == 0 || art.rgba.len() < art.width * art.height * 4 {
+        return None;
+    }
+    let px_count = art.width * art.height;
+    let mut out_rgb = Vec::with_capacity(px_count * 3);
+    let br = outer_rgb[0] as f32;
+    let bg = outer_rgb[1] as f32;
+    let bb = outer_rgb[2] as f32;
+    for i in 0..px_count {
+        let off = i * 4;
+        let r = art.rgba[off] as f32;
+        let g = art.rgba[off + 1] as f32;
+        let b = art.rgba[off + 2] as f32;
+        let a = (art.rgba[off + 3] as f32) / 255.0;
+        let (sr, sg, sb) = if art.multiply {
+            (r * br / 255.0, g * bg / 255.0, b * bb / 255.0)
+        } else {
+            (r, g, b)
+        };
+        let fr = (br * (1.0 - a) + sr * a).round().clamp(0.0, 255.0) as u8;
+        let fg = (bg * (1.0 - a) + sg * a).round().clamp(0.0, 255.0) as u8;
+        let fb = (bb * (1.0 - a) + sb * a).round().clamp(0.0, 255.0) as u8;
+        out_rgb.push(fr);
+        out_rgb.push(fg);
+        out_rgb.push(fb);
+    }
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut png_bytes));
+    encoder
+        .write_image(&out_rgb, art.width as u32, art.height as u32, ColorType::Rgb8.into())
+        .ok()?;
+    Some(png_bytes)
+}
+
+/// Exports a full-featured, self-contained glTF 2.0 Binary (`.glb`) containing:
+/// - Authentic cardboard thickness, symmetrical crease crushing, and vertical-Y flute edge UVs
+/// - Embedded textures (`Carton_Cara_Exterior` with artwork if present, `Carton_Cara_Interior`,
+///   and `Canto_Corrugado` with embedded corrugated edge texture)
+/// - Single SkinnedMesh + skeletal rig (`Root_Apoyo` + per-panel joints) compatible with Three.js & Blender
+/// - Default node pose set to the **final folded position** resting flat on the chosen `Apoyo` face
+/// - Two animation clips: `01_Plegado_Caja_Por_Fases` (0..4s) and `02_Ciclo_Plegado_Y_Desplegado` (0..9s, 270f @ 30fps)
+pub fn export_animated_glb(
+    planar: &PlanarGraph,
+    thickness_mm: f64,
+    material: BoardMaterial,
+    opts: FoldOptions<'_>,
+    final_fold_progress: f64,
+    artwork_img: Option<GlbArtworkInput<'_>>,
+) -> Vec<u8> {
+    if planar.faces.is_empty() {
+        return export_glb(&FoldedMesh3D::default(), material);
+    }
+
+    let n_faces = planar.faces.len();
+    let fold_root = planar.base_face_id.unwrap_or(0).min(n_faces - 1);
+    let support_root = opts
+        .root_face_id
+        .or(planar.base_face_id)
+        .unwrap_or(0)
+        .min(n_faces - 1);
+
+    // If the box has no custom fold steps and is still completely flat/cleared, default to a
+    // standard 90° assembly fold so the client viewer & Blender always receive a real 3D folding box.
+    let is_untouched_flat = opts.fold_tracks.is_empty()
+        && opts.fold_order.is_empty()
+        && opts.base_angles_rad.is_empty()
+        && opts.manual_faces.is_some_and(|m| m.is_empty());
+    let eff_opts = if is_untouched_flat {
+        FoldOptions {
+            manual_faces: None,
+            ..opts
+        }
+    } else {
+        opts
+    };
+    let max_progress = if is_untouched_flat {
+        1.0
+    } else if !eff_opts.fold_tracks.is_empty() {
+        2.0
+    } else if final_fold_progress > 0.01 {
+        final_fold_progress.clamp(0.05, 2.0)
+    } else {
+        1.0
+    };
+
+    // Build canonical BFS tree from `fold_root`
+    let mut adj: Vec<Vec<(usize, Vec2, Vec2)>> = vec![Vec::new(); n_faces];
+    for h in &planar.hinges {
+        if h.face_a < n_faces && h.face_b < n_faces {
+            adj[h.face_a].push((h.face_b, h.p1, h.p2));
+            adj[h.face_b].push((h.face_a, h.p1, h.p2));
+        }
+    }
+
+    let scale = 0.001_f64; // mm -> meters
+    let support_centroid = planar.faces[support_root].centroid;
+    let origin_cad = Vec3::new(support_centroid.x, support_centroid.y, 0.0);
+
+    let mut parent_face: Vec<Option<usize>> = vec![None; n_faces];
+    let mut children_faces: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+    let mut visited = vec![false; n_faces];
+    let mut hinge_origin_cad: Vec<Vec3> = vec![origin_cad; n_faces];
+    let mut hinge_axis_cad: Vec<Vec3> = vec![Vec3::new(1.0, 0.0, 0.0); n_faces];
+    let mut hinge_axis_gltf: Vec<[f64; 3]> = vec![[1.0, 0.0, 0.0]; n_faces];
+    let mut bfs_order: Vec<usize> = Vec::with_capacity(n_faces);
+
+    visited[fold_root] = true;
+    let mut queue = VecDeque::new();
+    queue.push_back(fold_root);
+    while let Some(parent) = queue.pop_front() {
+        bfs_order.push(parent);
+        for &(child, hp1, hp2) in &adj[parent] {
+            if visited[child] {
+                continue;
+            }
+            visited[child] = true;
+            parent_face[child] = Some(parent);
+            children_faces[parent].push(child);
+
+            let child_c = planar.faces[child].centroid;
+            let u2 = hp2 - hp1;
+            let d2 = child_c - hp1;
+            let (a, b) = if u2.cross(d2) >= 0.0 {
+                (hp1, hp2)
+            } else {
+                (hp2, hp1)
+            };
+            let orig = Vec3::new(a.x, a.y, 0.0);
+            let axis = Vec3::new(b.x - a.x, b.y - a.y, 0.0).normalized();
+            hinge_origin_cad[child] = orig;
+            hinge_axis_cad[child] = axis;
+            hinge_axis_gltf[child] = [axis.x, axis.z, -axis.y];
+            queue.push_back(child);
+        }
+    }
+
+    let mut root_children_faces: Vec<usize> = vec![fold_root];
+    for fid in 0..n_faces {
+        if !visited[fid] {
+            root_children_faces.push(fid);
+            bfs_order.push(fid);
+        }
+    }
+
+    let pivot_gltf: Vec<[f64; 3]> = (0..n_faces)
+        .map(|fid| {
+            let d = hinge_origin_cad[fid] - origin_cad;
+            [d.x * scale, d.z * scale, -d.y * scale]
+        })
+        .collect();
+
+    let eff_thickness = thickness_mm.clamp(0.2, 12.0);
+    let half_t = eff_thickness * 0.5;
+    let crush_depth = 0.72_f64;
+    let crease_w = (eff_thickness * 1.25).max(0.8);
+    let flute_aspect = if eff_thickness >= 5.5 {
+        4.737_f64
+    } else {
+        295.0_f64 / 37.0_f64
+    };
+    let flute_wave_span_mm = eff_thickness.max(0.2) * flute_aspect;
+    let global_min_x = planar
+        .bbox
+        .map(|(a, _)| a.x)
+        .unwrap_or_else(|| {
+            planar
+                .faces
+                .iter()
+                .flat_map(|f| f.polygon.iter().map(|p| p.x))
+                .fold(0.0_f64, f64::min)
+        });
+
+    let compute_uv = |p: Vec2| -> [f32; 2] {
+        if let Some(art) = eff_opts.artwork {
+            if art.width_mm > 1e-6 && art.height_mm > 1e-6 {
+                let d = p - art.center;
+                let (s, c) = (-art.rotation_deg).to_radians().sin_cos();
+                let lx = d.x * c - d.y * s;
+                let ly = d.x * s + d.y * c;
+                let mut u = (lx / art.width_mm + 0.5) as f32;
+                let mut v = (0.5 - ly / art.height_mm) as f32;
+                if art.flip_x {
+                    u = 1.0 - u;
+                }
+                if art.flip_y {
+                    v = 1.0 - v;
+                }
+                return [u, v];
+            }
+        }
+        // Fallback normalized planar UV in [0..1] when no custom artwork transform exists
+        if let Some((bmin, bmax)) = planar.bbox {
+            let w = (bmax.x - bmin.x).max(1.0);
+            let h = (bmax.y - bmin.y).max(1.0);
+            return [((p.x - bmin.x) / w) as f32, ((bmax.y - p.y) / h) as f32];
+        }
+        [0.0, 0.0]
+    };
+
+    // 3 primitive buckets on the single SkinnedMesh: 0 = Exterior, 1 = Interior, 2 = Canto_Corrugado
+    #[derive(Default)]
+    struct PrimBuf {
+        pos: Vec<[f32; 3]>,
+        norm: Vec<[f32; 3]>,
+        uv: Vec<[f32; 2]>,
+        col: Vec<[f32; 4]>,
+        joints: Vec<[u16; 4]>,
+        weights: Vec<[f32; 4]>,
+    }
+    impl PrimBuf {
+        fn push_vert(
+            &mut self,
+            pos: [f32; 3],
+            norm: [f32; 3],
+            uv: [f32; 2],
+            shade: f32,
+            joint_idx: u16,
+        ) {
+            self.pos.push(pos);
+            self.norm.push(norm);
+            self.uv.push(uv);
+            let s = shade.clamp(0.4, 1.0);
+            self.col.push([s, s, s, 1.0]);
+            self.joints.push([joint_idx, 0, 0, 0]);
+            self.weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+    }
+
+    let mut prim_ext = PrimBuf::default();
+    let mut prim_int = PrimBuf::default();
+    let mut prim_edge = PrimBuf::default();
+
+    let step_ratios = [0.18_f64, 0.42, 0.72, 1.0];
+
+    // Build FLAT BIND-POSE geometry (centered around origin_cad) with symmetrical crease crushing
+    for face in &planar.faces {
+        let tris_2d = triangulate_ccw(&face.polygon);
+        if tris_2d.is_empty() {
+            continue;
+        }
+        let joint_idx = (1 + face.id) as u16; // Joint 0 = Root_Apoyo, Joint 1+f = Panel_f
+
+        let face_hinges: Vec<FaceHingeData> = planar
+            .hinges
+            .iter()
+            .filter(|h| h.face_a == face.id || h.face_b == face.id)
+            .filter_map(|h| {
+                let dx = h.p2.x - h.p1.x;
+                let dy = h.p2.y - h.p1.y;
+                let len = dx.hypot(dy);
+                if len < 1e-4 {
+                    return None;
+                }
+                let tx = dx / len;
+                let ty = dy / len;
+                let mut nx = -ty;
+                let mut ny = tx;
+                if nx * (face.centroid.x - h.p1.x) + ny * (face.centroid.y - h.p1.y) < 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                Some(FaceHingeData {
+                    p1: h.p1,
+                    len,
+                    tx,
+                    ty,
+                    nx,
+                    ny,
+                })
+            })
+            .collect();
+
+        let mut sub_polys: Vec<Vec<Vec2>> = tris_2d
+            .into_iter()
+            .map(|[i0, i1, i2]| vec![face.polygon[i0], face.polygon[i1], face.polygon[i2]])
+            .collect();
+        for hd in &face_hinges {
+            let n_vec = Vec2::new(hd.nx, hd.ny);
+            for &ratio in &step_ratios {
+                let dist = crease_w * ratio;
+                let line_pt = Vec2::new(hd.p1.x + hd.nx * dist, hd.p1.y + hd.ny * dist);
+                let mut next_list = Vec::with_capacity(sub_polys.len() + 8);
+                for poly in &sub_polys {
+                    let p_near = clip_polygon_half_plane(poly, line_pt, n_vec, false);
+                    let p_far = clip_polygon_half_plane(poly, line_pt, n_vec, true);
+                    if p_near.len() >= 3 {
+                        next_list.push(p_near);
+                    }
+                    if p_far.len() >= 3 {
+                        next_list.push(p_far);
+                    }
+                }
+                sub_polys = next_list;
+            }
+        }
+
+        let eval_bind = |p: Vec2| -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 2], f32) {
+            let (scale_z, gx, gy, shade) =
+                evaluate_crease_crush_field(p, &face_hinges, crease_w, crush_depth);
+            let z_top = half_t * scale_z;
+            let z_bot = -half_t * scale_z;
+            let top_g = cad_vec_to_gltf(Vec3::new(p.x, p.y, z_top) - origin_cad, scale);
+            let bot_g = cad_vec_to_gltf(Vec3::new(p.x, p.y, z_bot) - origin_cad, scale);
+            let dz_dx = half_t * gx;
+            let dz_dy = half_t * gy;
+            let nt_c = Vec3::new(-dz_dx, -dz_dy, 1.0).normalized();
+            let nb_c = Vec3::new(-dz_dx, -dz_dy, -1.0).normalized();
+            let nt_g = cad_vec_to_gltf(nt_c, 1.0);
+            let nb_g = cad_vec_to_gltf(nb_c, 1.0);
+            let uv = compute_uv(p);
+            (top_g, bot_g, nt_g, nb_g, uv, shade as f32)
+        };
+
+        for poly in &sub_polys {
+            if poly.len() < 3 {
+                continue;
+            }
+            let verts: Vec<_> = poly.iter().map(|&p| eval_bind(p)).collect();
+            let v0 = verts[0];
+            for i in 1..verts.len() - 1 {
+                let v1 = verts[i];
+                let v2 = verts[i + 1];
+                // Interior (top +Z_cad -> +Y_gltf)
+                prim_int.push_vert(v0.0, v0.2, v0.4, v0.5, joint_idx);
+                prim_int.push_vert(v1.0, v1.2, v1.4, v1.5, joint_idx);
+                prim_int.push_vert(v2.0, v2.2, v2.4, v2.5, joint_idx);
+                // Exterior (bottom -Z_cad -> -Y_gltf, reversed winding)
+                prim_ext.push_vert(v0.1, v0.3, v0.4, v0.5, joint_idx);
+                prim_ext.push_vert(v2.1, v2.3, v2.4, v2.5, joint_idx);
+                prim_ext.push_vert(v1.1, v1.3, v1.4, v1.5, joint_idx);
+            }
+        }
+
+        // Corrugated cardboard thickness walls (vertical Y flute UVs)
+        let m = face.polygon.len();
+        for i in 0..m {
+            let a = face.polygon[i];
+            let b = face.polygon[(i + 1) % m];
+            let seg_len = a.dist(b);
+            if seg_len < 1e-4 {
+                continue;
+            }
+            let min_dist_hinge = face_hinges
+                .iter()
+                .map(|hd| {
+                    let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                    let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                    da.min(db)
+                })
+                .fold(f64::INFINITY, f64::min);
+            let num_sub = if min_dist_hinge <= crease_w * 1.25 {
+                ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
+            } else {
+                1
+            };
+            let edge_n_cad = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
+            let edge_n_g = cad_vec_to_gltf(edge_n_cad, 1.0);
+            for k in 0..num_sub {
+                let f0 = (k as f64) / (num_sub as f64);
+                let f1 = ((k + 1) as f64) / (num_sub as f64);
+                let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+                let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+                let (t0, b0, _, _, _, sh0) = eval_bind(p0);
+                let (t1, b1, _, _, _, sh1) = eval_bind(p1);
+                let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
+                let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
+                let v_bot = 0.04_f32;
+                let v_top = 0.96_f32;
+                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, joint_idx);
+                prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, joint_idx);
+                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, joint_idx);
+
+                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, joint_idx);
+                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, joint_idx);
+                prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, joint_idx);
+            }
+        }
+    }
+
+    // Helper: evaluate joint angles + Root_Apoyo re-grounding transform at any `progress`
+    let eval_pose = |progress: f64| -> (Vec<f64>, [f32; 3], [f32; 4]) {
+        let mut angles = vec![0.0_f64; n_faces];
+        for (fid, ang) in compute_current_face_angles(planar, progress, eff_opts) {
+            if fid < n_faces {
+                angles[fid] = ang;
+            }
+        }
+        let mut xfs = vec![Transform3D::IDENTITY; n_faces];
+        for &fid in &bfs_order {
+            if let Some(p) = parent_face[fid] {
+                let local_rot = Transform3D::rotation_around_axis(
+                    hinge_origin_cad[fid],
+                    hinge_axis_cad[fid],
+                    angles[fid],
+                );
+                xfs[fid] = xfs[p].compose(&local_rot);
+            }
+        }
+        // Compute Root_Apoyo transform in centered glTF coordinates so `support_root` rests flat on Y=0
+        let inv_s = xfs[support_root].inverse();
+        let r_root_gltf = cad_rot_to_gltf_mat3(inv_s.r);
+        let q_root = mat3_to_quat(r_root_gltf);
+        let t_cad_centered = inv_s.transform_point(origin_cad) - origin_cad;
+        let mut t_root = cad_vec_to_gltf(t_cad_centered, scale);
+        t_root[1] += (half_t * scale) as f32;
+        (angles, t_root, q_root)
+    };
+
+    // Final folded pose (used as the default node pose so static viewers & initial load show the folded box!)
+    let (final_angles, final_root_t, final_root_q) = eval_pose(max_progress);
+
+    // Build glTF binary buffer + views + accessors
+    let mut bin: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut buffer_views: Vec<serde_json::Value> = Vec::new();
+    let mut accessors: Vec<serde_json::Value> = Vec::new();
+
+    let align4 = |b: &mut Vec<u8>| {
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+    };
+
+    let push_raw_bv = |bin: &mut Vec<u8>,
+                       bvs: &mut Vec<serde_json::Value>,
+                       data: &[u8],
+                       target: Option<u32>|
+     -> usize {
+        align4(bin);
+        let offset = bin.len();
+        bin.extend_from_slice(data);
+        let len = data.len();
+        align4(bin);
+        let idx = bvs.len();
+        let mut obj = serde_json::json!({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": len,
+        });
+        if let Some(t) = target {
+            obj["target"] = serde_json::json!(t);
+        }
+        bvs.push(obj);
+        idx
+    };
+
+    let push_vec3_accessor = |bin: &mut Vec<u8>,
+                              bvs: &mut Vec<serde_json::Value>,
+                              accs: &mut Vec<serde_json::Value>,
+                              vals: &[[f32; 3]],
+                              target: Option<u32>,
+                              with_minmax: bool|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 12);
+        let mut vmin = [f32::INFINITY; 3];
+        let mut vmax = [f32::NEG_INFINITY; 3];
+        for v in vals {
+            for k in 0..3 {
+                vmin[k] = vmin[k].min(v[k]);
+                vmax[k] = vmax[k].max(v[k]);
+                raw.extend_from_slice(&v[k].to_le_bytes());
+            }
+        }
+        if vals.is_empty() {
+            vmin = [0.0; 3];
+            vmax = [0.0; 3];
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, target);
+        let acc_idx = accs.len();
+        let mut acc = serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": vals.len(),
+            "type": "VEC3",
+        });
+        if with_minmax {
+            acc["min"] = serde_json::json!(vmin);
+            acc["max"] = serde_json::json!(vmax);
+        }
+        accs.push(acc);
+        acc_idx
+    };
+
+    let push_vec2_accessor = |bin: &mut Vec<u8>,
+                              bvs: &mut Vec<serde_json::Value>,
+                              accs: &mut Vec<serde_json::Value>,
+                              vals: &[[f32; 2]],
+                              target: Option<u32>|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for v in vals {
+            raw.extend_from_slice(&v[0].to_le_bytes());
+            raw.extend_from_slice(&v[1].to_le_bytes());
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, target);
+        let acc_idx = accs.len();
+        accs.push(serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": vals.len(),
+            "type": "VEC2",
+        }));
+        acc_idx
+    };
+
+    let push_vec4_f32_accessor = |bin: &mut Vec<u8>,
+                                  bvs: &mut Vec<serde_json::Value>,
+                                  accs: &mut Vec<serde_json::Value>,
+                                  vals: &[[f32; 4]],
+                                  target: Option<u32>|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 16);
+        for v in vals {
+            for k in 0..4 {
+                raw.extend_from_slice(&v[k].to_le_bytes());
+            }
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, target);
+        let acc_idx = accs.len();
+        accs.push(serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": vals.len(),
+            "type": "VEC4",
+        }));
+        acc_idx
+    };
+
+    let push_vec4_u16_accessor = |bin: &mut Vec<u8>,
+                                  bvs: &mut Vec<serde_json::Value>,
+                                  accs: &mut Vec<serde_json::Value>,
+                                  vals: &[[u16; 4]],
+                                  target: Option<u32>|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for v in vals {
+            for k in 0..4 {
+                raw.extend_from_slice(&v[k].to_le_bytes());
+            }
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, target);
+        let acc_idx = accs.len();
+        accs.push(serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5123,
+            "count": vals.len(),
+            "type": "VEC4",
+        }));
+        acc_idx
+    };
+
+    let push_scalar_f32_accessor = |bin: &mut Vec<u8>,
+                                    bvs: &mut Vec<serde_json::Value>,
+                                    accs: &mut Vec<serde_json::Value>,
+                                    vals: &[f32]|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        for &v in vals {
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        if vals.is_empty() {
+            vmin = 0.0;
+            vmax = 0.0;
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, None);
+        let acc_idx = accs.len();
+        accs.push(serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": vals.len(),
+            "type": "SCALAR",
+            "min": [vmin],
+            "max": [vmax],
+        }));
+        acc_idx
+    };
+
+    // Write mesh primitives (0: Exterior, 1: Interior, 2: Canto_Corrugado)
+    let mut primitives: Vec<serde_json::Value> = Vec::new();
+    for (mat_idx, prim) in [(0usize, &prim_ext), (1usize, &prim_int), (2usize, &prim_edge)] {
+        if prim.pos.is_empty() {
+            continue;
+        }
+        let pos_acc = push_vec3_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.pos, Some(34962), true);
+        let norm_acc = push_vec3_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.norm, Some(34962), false);
+        let uv_acc = push_vec2_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.uv, Some(34962));
+        let col_acc = push_vec4_f32_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.col, Some(34962));
+        let j_acc = push_vec4_u16_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.joints, Some(34962));
+        let w_acc = push_vec4_f32_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.weights, Some(34962));
+        primitives.push(serde_json::json!({
+            "attributes": {
+                "POSITION": pos_acc,
+                "NORMAL": norm_acc,
+                "TEXCOORD_0": uv_acc,
+                "COLOR_0": col_acc,
+                "JOINTS_0": j_acc,
+                "WEIGHTS_0": w_acc,
+            },
+            "material": mat_idx,
+        }));
+    }
+
+    // Write Inverse Bind Matrices (MAT4 column-major): 1 (Root_Apoyo) + n_faces (Panel_f)
+    let mut ibm_raw = Vec::with_capacity((1 + n_faces) * 64);
+    let push_mat4_translate = |raw: &mut Vec<u8>, tx: f32, ty: f32, tz: f32| {
+        let m: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            tx, ty, tz, 1.0,
+        ];
+        for v in m {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    push_mat4_translate(&mut ibm_raw, 0.0, 0.0, 0.0); // Joint 0: Root_Apoyo
+    for fid in 0..n_faces {
+        let p = pivot_gltf[fid];
+        push_mat4_translate(&mut ibm_raw, -p[0] as f32, -p[1] as f32, -p[2] as f32);
+    }
+    let ibm_bv = push_raw_bv(&mut bin, &mut buffer_views, &ibm_raw, None);
+    let ibm_acc = accessors.len();
+    accessors.push(serde_json::json!({
+        "bufferView": ibm_bv,
+        "componentType": 5126,
+        "count": 1 + n_faces,
+        "type": "MAT4",
+    }));
+
+    // Embed Textures & Materials
+    let (inner_rgb, outer_rgb, edge_rgb) = material.colors();
+    let mut images_json: Vec<serde_json::Value> = Vec::new();
+    let mut samplers_json: Vec<serde_json::Value> = Vec::new();
+    let mut textures_json: Vec<serde_json::Value> = Vec::new();
+
+    // Image 0 / Texture 0: Corrugated cardboard edge texture
+    let (edge_bytes, edge_mime) = if eff_thickness >= 5.5 {
+        (CORRUGADO_DOUBLE_BYTES, "image/jpeg")
+    } else {
+        (CORRUGADO_SINGLE_BYTES, "image/png")
+    };
+    let edge_img_bv = push_raw_bv(&mut bin, &mut buffer_views, edge_bytes, None);
+    images_json.push(serde_json::json!({
+        "name": "Textura_Corrugado",
+        "bufferView": edge_img_bv,
+        "mimeType": edge_mime,
+    }));
+    samplers_json.push(serde_json::json!({
+        "magFilter": 9729,
+        "minFilter": 9987,
+        "wrapS": 10497,
+        "wrapT": 33071,
+    }));
+    textures_json.push(serde_json::json!({
+        "sampler": 0,
+        "source": 0,
+    }));
+
+    // Optional Image 1 / Texture 1: Exterior printed artwork PNG (composited over outer cardboard)
+    let ext_tex_idx: Option<usize> = artwork_img
+        .and_then(|art| encode_exterior_artwork_png(art, outer_rgb))
+        .map(|png_bytes| {
+            let bv = push_raw_bv(&mut bin, &mut buffer_views, &png_bytes, None);
+            let img_idx = images_json.len();
+            images_json.push(serde_json::json!({
+                "name": "Textura_Exterior",
+                "bufferView": bv,
+                "mimeType": "image/png",
+            }));
+            let samp_idx = samplers_json.len();
+            samplers_json.push(serde_json::json!({
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": 33071,
+                "wrapT": 33071,
+            }));
+            let tex_idx = textures_json.len();
+            textures_json.push(serde_json::json!({
+                "sampler": samp_idx,
+                "source": img_idx,
+            }));
+            tex_idx
+        });
+
+    let mut ext_pbr = serde_json::json!({
+        "baseColorFactor": if ext_tex_idx.is_some() {
+            [1.0_f32, 1.0, 1.0, 1.0]
+        } else {
+            [
+                srgb_u8_to_linear(outer_rgb[0]),
+                srgb_u8_to_linear(outer_rgb[1]),
+                srgb_u8_to_linear(outer_rgb[2]),
+                1.0,
+            ]
+        },
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.86,
+    });
+    if let Some(ti) = ext_tex_idx {
+        ext_pbr["baseColorTexture"] = serde_json::json!({ "index": ti });
+    }
+
+    let materials_json = serde_json::json!([
+        {
+            "name": "Carton_Cara_Exterior",
+            "pbrMetallicRoughness": ext_pbr,
+            "doubleSided": false,
+        },
+        {
+            "name": "Carton_Cara_Interior",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [
+                    srgb_u8_to_linear(inner_rgb[0]),
+                    srgb_u8_to_linear(inner_rgb[1]),
+                    srgb_u8_to_linear(inner_rgb[2]),
+                    1.0,
+                ],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.90,
+            },
+            "doubleSided": false,
+        },
+        {
+            "name": "Canto_Corrugado",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [
+                    srgb_u8_to_linear(edge_rgb[0]).max(0.75),
+                    srgb_u8_to_linear(edge_rgb[1]).max(0.72),
+                    srgb_u8_to_linear(edge_rgb[2]).max(0.68),
+                    1.0,
+                ],
+                "baseColorTexture": { "index": 0 },
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.94,
+            },
+            "doubleSided": false,
+        },
+    ]);
+
+    // Build Nodes: Node 0 = SkinnedMesh, Node 1 = Root_Apoyo (joint 0), Nodes 2..2+n = Panel_f
+    let mut nodes_json: Vec<serde_json::Value> = Vec::with_capacity(2 + n_faces);
+    nodes_json.push(serde_json::json!({
+        "name": "Troquel_Malla_Unica",
+        "mesh": 0,
+        "skin": 0,
+    }));
+    let root_child_nodes: Vec<usize> = root_children_faces.iter().map(|&f| 2 + f).collect();
+    nodes_json.push(serde_json::json!({
+        "name": "Root_Apoyo",
+        "translation": final_root_t,
+        "rotation": final_root_q,
+        "children": root_child_nodes,
+    }));
+    for fid in 0..n_faces {
+        let local_t = if let Some(p) = parent_face[fid] {
+            [
+                (pivot_gltf[fid][0] - pivot_gltf[p][0]) as f32,
+                (pivot_gltf[fid][1] - pivot_gltf[p][1]) as f32,
+                (pivot_gltf[fid][2] - pivot_gltf[p][2]) as f32,
+            ]
+        } else {
+            [
+                pivot_gltf[fid][0] as f32,
+                pivot_gltf[fid][1] as f32,
+                pivot_gltf[fid][2] as f32,
+            ]
+        };
+        let local_q = if parent_face[fid].is_some() {
+            axis_angle_quat(hinge_axis_gltf[fid], final_angles[fid])
+        } else {
+            [0.0_f32, 0.0, 0.0, 1.0]
+        };
+        let mut node = serde_json::json!({
+            "name": format!("Panel_{fid}"),
+            "translation": local_t,
+            "rotation": local_q,
+        });
+        if !children_faces[fid].is_empty() {
+            let ch: Vec<usize> = children_faces[fid].iter().map(|&c| 2 + c).collect();
+            node["children"] = serde_json::json!(ch);
+        }
+        nodes_json.push(node);
+    }
+
+    let skin_joints: Vec<usize> = (1..(2 + n_faces)).collect();
+
+    // Build Animation Clips:
+    //   01_Plegado_Caja_Por_Fases: 0.0..=4.0s (41 samples)
+    //   02_Ciclo_Plegado_Y_Desplegado: 0.0..=9.0s (fold 0..4s, hold 4..5s, unfold 5..9s = 270f @ 30fps)
+    let build_clip = |clip_name: &str,
+                      times: &[f32],
+                      progress_samples: &[f64],
+                      bin: &mut Vec<u8>,
+                      bvs: &mut Vec<serde_json::Value>,
+                      accs: &mut Vec<serde_json::Value>|
+     -> serde_json::Value {
+        let time_acc = push_scalar_f32_accessor(bin, bvs, accs, times);
+        let n_samp = times.len();
+        let mut root_ts: Vec<[f32; 3]> = Vec::with_capacity(n_samp);
+        let mut root_qs: Vec<[f32; 4]> = Vec::with_capacity(n_samp);
+        let mut face_qs: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(n_samp); n_faces];
+
+        let mut prev_root_q: Option<[f32; 4]> = None;
+        let mut prev_face_q: Vec<Option<[f32; 4]>> = vec![None; n_faces];
+
+        for &prog in progress_samples {
+            let (angs, rt, mut rq) = eval_pose(prog);
+            if let Some(pq) = prev_root_q {
+                let dot = pq[0] * rq[0] + pq[1] * rq[1] + pq[2] * rq[2] + pq[3] * rq[3];
+                if dot < 0.0 {
+                    rq = [-rq[0], -rq[1], -rq[2], -rq[3]];
+                }
+            }
+            prev_root_q = Some(rq);
+            root_ts.push(rt);
+            root_qs.push(rq);
+
+            for fid in 0..n_faces {
+                if parent_face[fid].is_some() {
+                    let mut fq = axis_angle_quat(hinge_axis_gltf[fid], angs[fid]);
+                    if let Some(pq) = prev_face_q[fid] {
+                        let dot = pq[0] * fq[0] + pq[1] * fq[1] + pq[2] * fq[2] + pq[3] * fq[3];
+                        if dot < 0.0 {
+                            fq = [-fq[0], -fq[1], -fq[2], -fq[3]];
+                        }
+                    }
+                    prev_face_q[fid] = Some(fq);
+                    face_qs[fid].push(fq);
+                }
+            }
+        }
+
+        let mut samplers: Vec<serde_json::Value> = Vec::new();
+        let mut channels: Vec<serde_json::Value> = Vec::new();
+
+        // Root_Apoyo translation & rotation channels (Node 1)
+        let rt_acc = push_vec3_accessor(bin, bvs, accs, &root_ts, None, false);
+        let s_rt = samplers.len();
+        samplers.push(serde_json::json!({
+            "input": time_acc,
+            "interpolation": "LINEAR",
+            "output": rt_acc,
+        }));
+        channels.push(serde_json::json!({
+            "sampler": s_rt,
+            "target": { "node": 1, "path": "translation" },
+        }));
+
+        let rq_acc = push_vec4_f32_accessor(bin, bvs, accs, &root_qs, None);
+        let s_rq = samplers.len();
+        samplers.push(serde_json::json!({
+            "input": time_acc,
+            "interpolation": "LINEAR",
+            "output": rq_acc,
+        }));
+        channels.push(serde_json::json!({
+            "sampler": s_rq,
+            "target": { "node": 1, "path": "rotation" },
+        }));
+
+        // Per-panel rotation channels (Nodes 2 + fid)
+        for fid in 0..n_faces {
+            if parent_face[fid].is_some() {
+                let fq_acc = push_vec4_f32_accessor(bin, bvs, accs, &face_qs[fid], None);
+                let s_fq = samplers.len();
+                samplers.push(serde_json::json!({
+                    "input": time_acc,
+                    "interpolation": "LINEAR",
+                    "output": fq_acc,
+                }));
+                channels.push(serde_json::json!({
+                    "sampler": s_fq,
+                    "target": { "node": 2 + fid, "path": "rotation" },
+                }));
+            }
+        }
+
+        serde_json::json!({
+            "name": clip_name,
+            "samplers": samplers,
+            "channels": channels,
+        })
+    };
+
+    let n_fold_steps = 40usize;
+    let smoothstep = |u: f64| -> f64 {
+        let t = u.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut times_01 = Vec::with_capacity(n_fold_steps + 1);
+    let mut progs_01 = Vec::with_capacity(n_fold_steps + 1);
+    for i in 0..=n_fold_steps {
+        let u = (i as f64) / (n_fold_steps as f64);
+        times_01.push((u * 4.0) as f32);
+        progs_01.push(smoothstep(u) * max_progress);
+    }
+
+    let mut times_02 = Vec::with_capacity(n_fold_steps * 2 + 2);
+    let mut progs_02 = Vec::with_capacity(n_fold_steps * 2 + 2);
+    for i in 0..=n_fold_steps {
+        let u = (i as f64) / (n_fold_steps as f64);
+        times_02.push((u * 4.0) as f32);
+        progs_02.push(smoothstep(u) * max_progress);
+    }
+    // Hold 100% folded pose from 4.0s to 5.0s (frames 120..150 @ 30fps)
+    times_02.push(5.0_f32);
+    progs_02.push(max_progress);
+    // Unfold smoothly from 5.0s to 9.0s (frames 150..270 @ 30fps)
+    for i in 1..=n_fold_steps {
+        let u = (i as f64) / (n_fold_steps as f64);
+        times_02.push((5.0 + u * 4.0) as f32);
+        progs_02.push((1.0 - smoothstep(u)) * max_progress);
+    }
+
+    let anim_01 = build_clip(
+        "01_Plegado_Caja_Por_Fases",
+        &times_01,
+        &progs_01,
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+    );
+    let anim_02 = build_clip(
+        "02_Ciclo_Plegado_Y_Desplegado",
+        &times_02,
+        &progs_02,
+        &mut bin,
+        &mut buffer_views,
+        &mut accessors,
+    );
+
+    align4(&mut bin);
+
+    let root_json = serde_json::json!({
+        "asset": {
+            "version": "2.0",
+            "generator": "Troqueles Vicente 2.0",
+        },
+        "scene": 0,
+        "scenes": [{ "name": "Escena_Troquel", "nodes": [0, 1] }],
+        "nodes": nodes_json,
+        "skins": [{
+            "name": "Esqueleto_Plegado",
+            "skeleton": 1,
+            "joints": skin_joints,
+            "inverseBindMatrices": ibm_acc,
+        }],
+        "meshes": [{
+            "name": "Troquel_Malla_Unica",
+            "primitives": primitives,
+        }],
+        "materials": materials_json,
+        "images": images_json,
+        "samplers": samplers_json,
+        "textures": textures_json,
+        "animations": [anim_01, anim_02],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+    });
+
+    let mut json_bytes = serde_json::to_vec(&root_json).unwrap_or_default();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x46546C67u32.to_le_bytes()); // "glTF"
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // "JSON"
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E4942u32.to_le_bytes()); // "BIN\0"
     glb.extend_from_slice(&bin);
     glb
 }
@@ -1693,5 +2866,198 @@ mod tests {
             }
         }
         assert!(checked_edges >= 8, "Expected outward edge triangles on all 4 sides, got {checked_edges}");
+    }
+
+    #[test]
+    fn test_changing_apoyo_preserves_folded_box_and_animation_angles() {
+        let mut doc = Document::new();
+        // Base 100x80 with 4 fold hinges + 4 flaps of 30mm
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, -30.0), Vec2::new(100.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, -30.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 110.0), Vec2::new(100.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 110.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-30.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 0.0), Vec2::new(-30.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(130.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 0.0), Vec2::new(130.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        let base_id = graph.base_face_id.unwrap();
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| f.id != base_id)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(flaps.len(), 4);
+
+        // User builds a 3-step custom animation (90°, 135°, -90°) while Apoyo is the default base
+        let tracks = [
+            FoldTrackSpec { face_id: flaps[0], start_t: 0.0, end_t: 1.0 / 3.0, start_deg: 0.0, end_deg: 90.0 },
+            FoldTrackSpec { face_id: flaps[1], start_t: 1.0 / 3.0, end_t: 2.0 / 3.0, start_deg: 0.0, end_deg: 135.0 },
+            FoldTrackSpec { face_id: flaps[2], start_t: 2.0 / 3.0, end_t: 1.0, start_deg: 0.0, end_deg: -90.0 },
+        ];
+        let manual = [flaps[0], flaps[1], flaps[2]];
+
+        // Helper: average interior face normal for a given face_id
+        let face_normal = |m: &FoldedMesh3D, fid: usize| -> Vec3 {
+            let mut sum = Vec3::ZERO;
+            for t in &m.tris {
+                if t.face_id == fid && !t.is_edge && !t.is_exterior {
+                    sum = sum + t.normal;
+                }
+            }
+            sum.normalized()
+        };
+
+        // Check BOTH mid-animation (50%) and final folded pose (100%)
+        for prog in [1.0_f64, 2.0_f64] {
+            let mesh_orig = build_folded_mesh_with_options(
+                &graph,
+                prog,
+                3.0,
+                BoardMaterial::KraftKraft,
+                FoldOptions {
+                    root_face_id: Some(base_id),
+                    manual_faces: Some(&manual),
+                    fold_tracks: &tracks,
+                    ..Default::default()
+                },
+            );
+            // Now switch Apoyo onto `flaps[0]` (an ALREADY folded wall!)
+            let mesh_regrounded = build_folded_mesh_with_options(
+                &graph,
+                prog,
+                3.0,
+                BoardMaterial::KraftKraft,
+                FoldOptions {
+                    root_face_id: Some(flaps[0]),
+                    manual_faces: Some(&manual),
+                    fold_tracks: &tracks,
+                    ..Default::default()
+                },
+            );
+
+            // 1. New Apoyo face `flaps[0]` MUST rest 100% flat on Z = 0.0..3.0
+            let f0_z_min = mesh_regrounded
+                .tris
+                .iter()
+                .filter(|t| t.face_id == flaps[0])
+                .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+                .fold(f64::INFINITY, f64::min);
+            let f0_z_max = mesh_regrounded
+                .tris
+                .iter()
+                .filter(|t| t.face_id == flaps[0])
+                .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(f0_z_min.abs() < 1e-5, "New Apoyo face bottom must sit on Z=0, got {f0_z_min}");
+            assert!((f0_z_max - 3.0).abs() < 1e-5, "New Apoyo face top must sit on Z=3.0, got {f0_z_max}");
+
+            // 2. EVERY pairwise dihedral angle between ALL faces MUST stay 100% invariant!
+            for i in 0..graph.faces.len() {
+                for j in (i + 1)..graph.faces.len() {
+                    let dot_orig = face_normal(&mesh_orig, i).dot(face_normal(&mesh_orig, j));
+                    let dot_new = face_normal(&mesh_regrounded, i).dot(face_normal(&mesh_regrounded, j));
+                    assert!(
+                        (dot_orig - dot_new).abs() < 1e-4,
+                        "Switching Apoyo broke dihedral angle between faces {i} & {j} at prog={prog}: orig={dot_orig:.5} vs new={dot_new:.5}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_export_animated_glb_with_textures_rig_and_final_pose() {
+        let mut doc = Document::new();
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, -30.0), Vec2::new(100.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, -30.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 110.0), Vec2::new(100.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 110.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-30.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 0.0), Vec2::new(-30.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(130.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 0.0), Vec2::new(130.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| Some(f.id) != graph.base_face_id)
+            .map(|f| f.id)
+            .collect();
+
+        // Dummy 4x4 red RGBA exterior artwork
+        let art_rgba = vec![220u8, 40, 40, 255].repeat(16);
+        let glb = export_animated_glb(
+            &graph,
+            3.0,
+            BoardMaterial::WhiteKraft,
+            FoldOptions {
+                root_face_id: Some(flaps[0]), // Custom Apoyo on side flap!
+                artwork: Some(ArtworkTransform {
+                    center: Vec2::new(50.0, 40.0),
+                    width_mm: 160.0,
+                    height_mm: 140.0,
+                    rotation_deg: 0.0,
+                    flip_x: false,
+                    flip_y: false,
+                }),
+                ..Default::default()
+            },
+            1.0,
+            Some(GlbArtworkInput {
+                width: 4,
+                height: 4,
+                rgba: &art_rgba,
+                multiply: false,
+            }),
+        );
+
+        assert_eq!(&glb[0..4], b"glTF");
+        let total_len = u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize;
+        assert_eq!(total_len, glb.len());
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        assert_eq!(&glb[16..20], b"JSON");
+        let json_val: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+
+        // Verify 1 SkinnedMesh, 1 Skin, 3 Materials, 2 embedded Textures (corrugado + exterior), 2 Animation Clips
+        assert_eq!(json_val["meshes"].as_array().unwrap().len(), 1);
+        assert_eq!(json_val["meshes"][0]["primitives"].as_array().unwrap().len(), 3);
+        assert_eq!(json_val["skins"].as_array().unwrap().len(), 1);
+        assert_eq!(json_val["skins"][0]["joints"].as_array().unwrap().len(), 1 + graph.faces.len());
+        assert_eq!(json_val["materials"].as_array().unwrap().len(), 3);
+        assert_eq!(json_val["materials"][0]["name"], "Carton_Cara_Exterior");
+        assert_eq!(json_val["materials"][1]["name"], "Carton_Cara_Interior");
+        assert_eq!(json_val["materials"][2]["name"], "Canto_Corrugado");
+        assert_eq!(json_val["images"].as_array().unwrap().len(), 2);
+        assert_eq!(json_val["textures"].as_array().unwrap().len(), 2);
+        let anims = json_val["animations"].as_array().unwrap();
+        assert_eq!(anims.len(), 2);
+        assert_eq!(anims[0]["name"], "01_Plegado_Caja_Por_Fases");
+        assert_eq!(anims[1]["name"], "02_Ciclo_Plegado_Y_Desplegado");
+
+        // Verify default pose of panel nodes is folded (non-identity rotation for folded flaps)
+        let flap_node = &json_val["nodes"][2 + flaps[0]];
+        let q = flap_node["rotation"].as_array().unwrap();
+        let qw = q[3].as_f64().unwrap();
+        assert!((qw - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3, "Default node pose must be final 90° fold (qw≈0.707), got {qw}");
     }
 }

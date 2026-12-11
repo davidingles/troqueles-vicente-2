@@ -11,6 +11,7 @@ mod palletize;
 mod parametric;
 mod parts;
 mod planar;
+mod publish;
 mod renderer_2d;
 mod spatial;
 mod templates;
