@@ -873,7 +873,8 @@ pub fn build_folded_mesh_with_options(
             let num_sub = if min_dist_hinge <= crease_w * 1.25 {
                 ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
             } else {
-                1
+                // Subdivide long edges (~30 mm chunks) so Painter's-algorithm depth sorting stays crisp
+                ((seg_len / 30.0).ceil() as usize).clamp(1, 12)
             };
 
             // Outward horizontal edge normal in local panel space (CCW polygon -> outward is (dy, -dx))
@@ -1646,7 +1647,8 @@ mod tests {
         // 2. Verify vertical Y-axis flute edge UVs:
         //    - Horizontal edge at y=0 (x: 0..100) has large ΔU (corrugated waves visible!)
         //    - Vertical edge at x=0 (y: 0..80) has ΔU == 0 (smooth liner parallel to Y flute!)
-        let mut horiz_max_du = 0.0_f32;
+        let mut horiz_u_min = f32::INFINITY;
+        let mut horiz_u_max = f32::NEG_INFINITY;
         let mut vert_max_du = 0.0_f32;
         for tri in &mesh.tris {
             if !tri.is_edge {
@@ -1657,13 +1659,39 @@ mod tests {
                 .max((tri.uv_b[0] - tri.uv_c[0]).abs())
                 .max((tri.uv_c[0] - tri.uv_a[0]).abs());
             if tri.a.y.abs() < 0.1 && tri.b.y.abs() < 0.1 && tri.c.y.abs() < 0.1 {
-                horiz_max_du = horiz_max_du.max(du);
+                for u in [tri.uv_a[0], tri.uv_b[0], tri.uv_c[0]] {
+                    horiz_u_min = horiz_u_min.min(u);
+                    horiz_u_max = horiz_u_max.max(u);
+                }
             }
             if tri.a.x.abs() < 0.1 && tri.b.x.abs() < 0.1 && tri.c.x.abs() < 0.1 {
                 vert_max_du = vert_max_du.max(du);
             }
         }
-        assert!(horiz_max_du > 1.5, "Horizontal edge must show multiple corrugated flute waves, got ΔU={horiz_max_du}");
+        let horiz_span_u = horiz_u_max - horiz_u_min;
+        assert!(horiz_span_u > 1.5, "Horizontal edge must show multiple corrugated flute waves, got ΔU={horiz_span_u}");
         assert!(vert_max_du < 1e-4, "Vertical edge along Y flute axis must have constant U (no fake waves), got ΔU={vert_max_du}");
+
+        // 3. Verify outward normals on all cut edges so backface culling NEVER hides cardboard thickness!
+        let mut checked_edges = 0usize;
+        for tri in &mesh.tris {
+            if !tri.is_edge {
+                continue;
+            }
+            if tri.a.y.abs() < 0.1 && tri.b.y.abs() < 0.1 && tri.c.y.abs() < 0.1 {
+                assert!(tri.normal.y < -0.9, "Bottom edge y=0 must point outward (-Y), got {:?}", tri.normal);
+                checked_edges += 1;
+            } else if (tri.a.y - 120.0).abs() < 0.1 && (tri.b.y - 120.0).abs() < 0.1 && (tri.c.y - 120.0).abs() < 0.1 {
+                assert!(tri.normal.y > 0.9, "Top edge y=120 must point outward (+Y), got {:?}", tri.normal);
+                checked_edges += 1;
+            } else if tri.a.x.abs() < 0.1 && tri.b.x.abs() < 0.1 && tri.c.x.abs() < 0.1 {
+                assert!(tri.normal.x < -0.9, "Left edge x=0 must point outward (-X), got {:?}", tri.normal);
+                checked_edges += 1;
+            } else if (tri.a.x - 100.0).abs() < 0.1 && (tri.b.x - 100.0).abs() < 0.1 && (tri.c.x - 100.0).abs() < 0.1 {
+                assert!(tri.normal.x > 0.9, "Right edge x=100 must point outward (+X), got {:?}", tri.normal);
+                checked_edges += 1;
+            }
+        }
+        assert!(checked_edges >= 8, "Expected outward edge triangles on all 4 sides, got {checked_edges}");
     }
 }

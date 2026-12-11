@@ -580,9 +580,23 @@ pub fn show_3d_viewport(
             ) else {
                 continue;
             };
-            let depth = (za + zb + zc) / 3.0;
+            let avg_depth = (za + zb + zc) / 3.0;
+            // Bias front-facing corrugated edge strips slightly toward their nearest vertex
+            // so thin cardboard thickness edges are never occluded by their own adjacent top face in Painter's sort.
+            let depth = if tri.is_edge {
+                let min_z = za.min(zb).min(zc);
+                avg_depth * 0.55 + min_z * 0.45
+            } else {
+                avg_depth
+            };
             let col = shade_color(tri.color, tri.normal, view_dir);
-            let tex_tint = shade_color([255, 255, 255], tri.normal, view_dir);
+            let tex_tint = if tri.is_edge {
+                // Keep corrugated flute waves crisp and legible even on shaded sides
+                let raw = shade_color([255, 255, 255], tri.normal, view_dir);
+                Color32::from_rgb(raw.r().max(135), raw.g().max(130), raw.b().max(122))
+            } else {
+                shade_color([255, 255, 255], tri.normal, view_dir)
+            };
             draw_list.push(ProjectedTri {
                 depth,
                 pa,
