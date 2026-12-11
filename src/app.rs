@@ -14107,17 +14107,6 @@ impl eframe::App for CadApp {
                                         self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
                                     }
                                 }
-                                // Sub-herramienta de Orden de doblado: Reset
-                                if opt_action_btn(ui, "Reset", Color32::from_rgb(0xef, 0x44, 0x44)) {
-                                    self.fold_order_pts.clear();
-                                    self.negative_fold_pts.clear();
-                                    self.fold_progress = 0.0;
-                                    self.fold_animating = false;
-                                    if self.view_mode != ViewMode::Mode2D {
-                                        self.ensure_mesh_3d();
-                                    }
-                                    self.status = "Orden de doblado y doblados negativos reseteados a 0%.".into();
-                                }
                             }
 
                             // 3. Doblado manual (solo se doblan las áreas seleccionadas)
@@ -14164,6 +14153,21 @@ impl eframe::App for CadApp {
                                     self.fold_pick_mode = FoldPickMode::None;
                                 }
                                 self.status = "Doblado manual desactivado: se doblan todas las áreas.".into();
+                            }
+
+                            // Resetear / borrar toda la animación de doblado (siempre visible en 3D)
+                            if opt_action_btn(ui, "Reset animación", Color32::from_rgb(0xef, 0x44, 0x44)) {
+                                self.fold_order_pts.clear();
+                                self.negative_fold_pts.clear();
+                                self.manual_fold_enabled = false;
+                                self.manual_fold_pts.clear();
+                                self.fold_pick_mode = FoldPickMode::None;
+                                self.fold_animating = false;
+                                self.fold_progress = 0.0;
+                                if self.view_mode != ViewMode::Mode2D {
+                                    self.ensure_mesh_3d();
+                                }
+                                self.status = "Animación de doblado borrada y reseteada a 0%.".into();
                             }
 
                             ui.separator();
