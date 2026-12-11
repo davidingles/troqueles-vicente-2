@@ -223,12 +223,55 @@ pub fn collect_visible_auto_dims(
     out
 }
 
+#[derive(Debug, Clone)]
+pub enum PaintItemKind {
+    Stroke {
+        pts: Vec<Vec2>,
+        radius_mm: f64,
+        erase: bool,
+    },
+    Oval {
+        p1: Vec2,
+        p2: Vec2,
+        stroke_mm: f64,
+        filled: bool,
+    },
+    Rect {
+        p1: Vec2,
+        p2: Vec2,
+        stroke_mm: f64,
+        filled: bool,
+    },
+    Arrow {
+        p1: Vec2,
+        p2: Vec2,
+        stroke_mm: f64,
+    },
+    Text {
+        pos: Vec2,
+        text: String,
+        height_mm: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PaintItem {
+    pub kind: PaintItemKind,
+    pub rgba: [u8; 4],
+}
+
 pub struct ArtworkOverlay {
     pub texture: egui::TextureHandle,
     pub tex_w: usize,
     pub tex_h: usize,
     pub pixels: Vec<u8>,
     pub base_pixels: Vec<u8>,
+    /// Optional cardboard fill (`Cartón` brown or `Blanco` white) masked strictly to solid `planar.faces` (respecting islands/holes).
+    pub board_fill: Option<[u8; 4]>,
+    /// Optional loaded photo `(orig_w, orig_h, rgba)` composited UNDERNEATH all drawn `items`.
+    pub photo_layer: Option<(usize, usize, Vec<u8>)>,
+    /// Independent movable raster paint items drawn ON TOP of `board_fill` and `photo_layer`.
+    pub items: Vec<PaintItem>,
     pub center: Vec2,
     pub width_mm: f64,
     pub height_mm: f64,
@@ -389,17 +432,368 @@ impl ArtworkOverlay {
         modified
     }
 
-    /// Clears all hand-drawn marker strokes, restoring the base image (or blank transparent canvas).
-    pub fn clear_drawing(&mut self) {
-        self.pixels = self.base_pixels.clone();
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
-        self.texture.set(color_img, egui::TextureOptions::LINEAR);
+    /// Clears all hand-drawn items and recomposites the base board fill + photo layer.
+    pub fn clear_drawing(&mut self, planar: &PlanarGraph) {
+        self.items.clear();
+        self.recomposite_pixels(planar);
     }
 
     /// Uploads current `self.pixels` to the GPU texture handle.
     pub fn upload_pixels(&mut self) {
         let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
         self.texture.set(color_img, egui::TextureOptions::LINEAR);
+    }
+
+    /// Re-composites all layers in order:
+    /// 1) `board_fill` (Cartón / Blanco) masked strictly to solid `planar.faces` (respecting holes/islands!)
+    /// 2) `photo_layer` (loaded image placed UNDERNEATH all drawn items)
+    /// 3) `items` (independent movable strokes, ovals, rects, arrows, texts)
+    pub fn recomposite_pixels(&mut self, planar: &PlanarGraph) {
+        if self.tex_w < 3 || self.tex_h < 3 {
+            return;
+        }
+        self.pixels.fill(0);
+
+        // Layer 1: Island-aware cardboard / white fill strictly inside planar.faces
+        // Note: inner holes/cutouts in a dieline are excluded from `planar.faces` (or if a smaller
+        // closed cutout face sits completely inside a larger face, we use even-odd / non-hole check:
+        // a pixel is solid if it lies inside an ODD number of planar faces? Wait: in planar subdivision,
+        // adjacent faces are disjoint, and a cutout hole inside a face IS a separate face ONLY if closed
+        // by Cut edges with 0 fold hinges and completely enclosed inside a parent face!).
+        if let Some(fill_rgba) = self.board_fill {
+            // Identify interior cutout/island faces (faces with 0 hinges whose centroid lies inside
+            // the outer hull of another face, OR faces that have no fold hinges when there are hinged faces).
+            let mut has_hinge = vec![false; planar.faces.len()];
+            for h in &planar.hinges {
+                if h.face_a < has_hinge.len() {
+                    has_hinge[h.face_a] = true;
+                }
+                if h.face_b < has_hinge.len() {
+                    has_hinge[h.face_b] = true;
+                }
+            }
+            let any_hinged = has_hinge.iter().any(|&v| v);
+            let mut is_island_hole = vec![false; planar.faces.len()];
+            if any_hinged {
+                for (i, f) in planar.faces.iter().enumerate() {
+                    if !has_hinge[i] {
+                        // A face with 0 fold hinges inside a hinged dieline is a cutout/window/island!
+                        // Check if it lies inside the overall bbox of hinged faces.
+                        let mut inside_other = false;
+                        for (j, other) in planar.faces.iter().enumerate() {
+                            if i != j
+                                && has_hinge[j]
+                                && f.bbox_min.x >= other.bbox_min.x - 1.0
+                                && f.bbox_max.x <= other.bbox_max.x + 1.0
+                                && f.bbox_min.y >= other.bbox_min.y - 1.0
+                                && f.bbox_max.y <= other.bbox_max.y + 1.0
+                                && f.area_mm2 < other.area_mm2 * 0.9
+                            {
+                                inside_other = true;
+                                break;
+                            }
+                        }
+                        if inside_other {
+                            is_island_hole[i] = true;
+                        }
+                    }
+                }
+            }
+
+            // Rasterize every solid (non-hole) face polygon in pixel space using scanline fill
+            for (i, face) in planar.faces.iter().enumerate() {
+                if is_island_hole[i] || face.polygon.len() < 3 {
+                    continue;
+                }
+                let poly_px: Vec<(f64, f64)> = face
+                    .polygon
+                    .iter()
+                    .map(|&p| self.world_to_pixel(p))
+                    .collect();
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &(_, y) in &poly_px {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                let y0 = (min_y.floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+                let y1 = (max_y.ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+                let mut xs: Vec<f64> = Vec::with_capacity(16);
+                let m = poly_px.len();
+                for py in y0..=y1 {
+                    let sy = py as f64 + 0.5;
+                    xs.clear();
+                    for k in 0..m {
+                        let (x1, y1e) = poly_px[k];
+                        let (x2, y2e) = poly_px[(k + 1) % m];
+                        if (y1e <= sy && y2e > sy) || (y2e <= sy && y1e > sy) {
+                            let t = (sy - y1e) / (y2e - y1e);
+                            xs.push(x1 + t * (x2 - x1));
+                        }
+                    }
+                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut idx = 0;
+                    while idx + 1 < xs.len() {
+                        let x_start = (xs[idx].ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+                        let x_end = (xs[idx + 1].floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+                        for px in x_start..=x_end {
+                            let off = (py as usize * self.tex_w + px as usize) * 4;
+                            self.pixels[off..off + 4].copy_from_slice(&fill_rgba);
+                        }
+                        idx += 2;
+                    }
+                }
+            }
+            // Punch out any detected island holes explicitly
+            for (i, face) in planar.faces.iter().enumerate() {
+                if !is_island_hole[i] || face.polygon.len() < 3 {
+                    continue;
+                }
+                let poly_px: Vec<(f64, f64)> = face
+                    .polygon
+                    .iter()
+                    .map(|&p| self.world_to_pixel(p))
+                    .collect();
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &(_, y) in &poly_px {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                let y0 = (min_y.floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+                let y1 = (max_y.ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+                let mut xs: Vec<f64> = Vec::with_capacity(16);
+                let m = poly_px.len();
+                for py in y0..=y1 {
+                    let sy = py as f64 + 0.5;
+                    xs.clear();
+                    for k in 0..m {
+                        let (x1, y1e) = poly_px[k];
+                        let (x2, y2e) = poly_px[(k + 1) % m];
+                        if (y1e <= sy && y2e > sy) || (y2e <= sy && y1e > sy) {
+                            let t = (sy - y1e) / (y2e - y1e);
+                            xs.push(x1 + t * (x2 - x1));
+                        }
+                    }
+                    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut idx = 0;
+                    while idx + 1 < xs.len() {
+                        let x_start = (xs[idx].ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+                        let x_end = (xs[idx + 1].floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+                        for px in x_start..=x_end {
+                            let off = (py as usize * self.tex_w + px as usize) * 4;
+                            self.pixels[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        }
+                        idx += 2;
+                    }
+                }
+            }
+        }
+
+        // Layer 2: Loaded photo layer (sits UNDERNEATH all drawn items!)
+        if let Some((pw, ph, ref photo)) = self.photo_layer {
+            let inner_w = self.tex_w - 2;
+            let inner_h = self.tex_h - 2;
+            for y in 0..inner_h {
+                let sy = ((y * ph) / inner_h.max(1)).min(ph.saturating_sub(1));
+                for x in 0..inner_w {
+                    let sx = ((x * pw) / inner_w.max(1)).min(pw.saturating_sub(1));
+                    let src_off = (sy * pw + sx) * 4;
+                    let rgba = [
+                        photo[src_off],
+                        photo[src_off + 1],
+                        photo[src_off + 2],
+                        photo[src_off + 3],
+                    ];
+                    if rgba[3] > 0 {
+                        let dst_off = ((y + 1) * self.tex_w + (x + 1)) * 4;
+                        let sa = rgba[3] as f64 / 255.0;
+                        let da = self.pixels[dst_off + 3] as f64 / 255.0;
+                        let out_a = sa + da * (1.0 - sa);
+                        if out_a > 1e-6 {
+                            for k in 0..3 {
+                                let sc = rgba[k] as f64;
+                                let dc = self.pixels[dst_off + k] as f64;
+                                self.pixels[dst_off + k] =
+                                    ((sc * sa + dc * da * (1.0 - sa)) / out_a).round().clamp(0.0, 255.0) as u8;
+                            }
+                            self.pixels[dst_off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Save composite background into base_pixels so Eraser restores cleanly to board_fill + photo_layer
+        self.base_pixels = self.pixels.clone();
+
+        // Layer 3: Independent movable paint items ON TOP
+        let items_clone = self.items.clone();
+        for item in &items_clone {
+            match &item.kind {
+                PaintItemKind::Stroke { pts, radius_mm, erase } => {
+                    if pts.len() == 1 {
+                        self.raster_capsule(pts[0], pts[0], item.rgba, *radius_mm, *erase);
+                    } else {
+                        for w in pts.windows(2) {
+                            self.raster_capsule(w[0], w[1], item.rgba, *radius_mm, *erase);
+                        }
+                    }
+                }
+                PaintItemKind::Oval { p1, p2, stroke_mm, filled } => {
+                    self.raster_oval(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                }
+                PaintItemKind::Rect { p1, p2, stroke_mm, filled } => {
+                    self.raster_rect(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                }
+                PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                    self.raster_arrow(*p1, *p2, item.rgba, *stroke_mm);
+                }
+                PaintItemKind::Text { pos, text, height_mm } => {
+                    self.raster_text(*pos, text, item.rgba, *height_mm);
+                }
+            }
+        }
+
+        self.upload_pixels();
+    }
+
+    /// Hit-tests independent drawn items from top (last) to bottom (first).
+    pub fn hit_test_item_world(&self, p: Vec2, tol_mm: f64) -> Option<usize> {
+        for (idx, item) in self.items.iter().enumerate().rev() {
+            let hit = match &item.kind {
+                PaintItemKind::Stroke { pts, radius_mm, .. } => {
+                    let r = radius_mm.max(tol_mm);
+                    pts.iter().any(|&q| q.dist(p) <= r)
+                }
+                PaintItemKind::Oval { p1, p2, .. } | PaintItemKind::Rect { p1, p2, .. } => {
+                    let min_x = p1.x.min(p2.x) - tol_mm;
+                    let max_x = p1.x.max(p2.x) + tol_mm;
+                    let min_y = p1.y.min(p2.y) - tol_mm;
+                    let max_y = p1.y.max(p2.y) + tol_mm;
+                    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+                }
+                PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                    let ab = *p2 - *p1;
+                    let len_sq = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len_sq > 1e-6 {
+                        (((p.x - p1.x) * ab.x + (p.y - p1.y) * ab.y) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let proj = Vec2::new(p1.x + ab.x * t, p1.y + ab.y * t);
+                    proj.dist(p) <= stroke_mm.max(tol_mm) + 4.0
+                }
+                PaintItemKind::Text { pos, text, height_mm } => {
+                    let w = (text.chars().count().max(1) as f64) * height_mm * 0.85;
+                    let h = *height_mm;
+                    p.x >= pos.x - tol_mm
+                        && p.x <= pos.x + w + tol_mm
+                        && p.y >= pos.y - h * 0.6 - tol_mm
+                        && p.y <= pos.y + h * 0.6 + tol_mm
+                }
+            };
+            if hit {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Moves an independent drawn item by `delta` in world millimeters.
+    pub fn translate_item(&mut self, idx: usize, delta: Vec2) {
+        let Some(item) = self.items.get_mut(idx) else {
+            return;
+        };
+        match &mut item.kind {
+            PaintItemKind::Stroke { pts, .. } => {
+                for pt in pts {
+                    *pt = *pt + delta;
+                }
+            }
+            PaintItemKind::Oval { p1, p2, .. }
+            | PaintItemKind::Rect { p1, p2, .. }
+            | PaintItemKind::Arrow { p1, p2, .. } => {
+                *p1 = *p1 + delta;
+                *p2 = *p2 + delta;
+            }
+            PaintItemKind::Text { pos, .. } => {
+                *pos = *pos + delta;
+            }
+        }
+    }
+
+    fn raster_capsule(&mut self, a_world: Vec2, b_world: Vec2, rgba: [u8; 4], radius_mm: f64, erase: bool) {
+        let (ax, ay) = self.world_to_pixel(a_world);
+        let (bx, by) = self.world_to_pixel(b_world);
+        let px_per_mm_x = (self.tex_w - 2) as f64 / self.width_mm.max(1.0);
+        let px_per_mm_y = (self.tex_h - 2) as f64 / self.height_mm.max(1.0);
+        let r_px = (radius_mm * 0.5 * (px_per_mm_x + px_per_mm_y)).clamp(1.2, 80.0);
+
+        let min_x = ((ax.min(bx) - r_px - 1.0).floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let max_x = ((ax.max(bx) + r_px + 1.0).ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let min_y = ((ay.min(by) - r_px - 1.0).floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+        let max_y = ((ay.max(by) + r_px + 1.0).ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let fx = px as f64 + 0.5;
+                let fy = py as f64 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((fx - ax) * dx + (fy - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = ((fx - (ax + dx * t)).powi(2) + (fy - (ay + dy * t)).powi(2)).sqrt();
+                if dist <= r_px + 0.7 {
+                    let cov = (r_px + 0.7 - dist).clamp(0.0, 1.0);
+                    if erase {
+                        let off = (py as usize * self.tex_w + px as usize) * 4;
+                        for k in 0..4 {
+                            let cur = self.pixels[off + k] as f64;
+                            let base = self.base_pixels[off + k] as f64;
+                            self.pixels[off + k] = (cur + (base - cur) * cov).round().clamp(0.0, 255.0) as u8;
+                        }
+                    } else {
+                        self.blend_pixel(px as usize, py as usize, rgba, cov);
+                    }
+                }
+            }
+        }
+    }
+
+    fn raster_arrow(&mut self, p1_world: Vec2, p2_world: Vec2, rgba: [u8; 4], stroke_mm: f64) {
+        self.raster_capsule(p1_world, p2_world, rgba, stroke_mm, false);
+        let dir = p2_world - p1_world;
+        let len = dir.len();
+        if len > 1e-3 {
+            let u = Vec2::new(dir.x / len, dir.y / len);
+            let perp = Vec2::new(-u.y, u.x);
+            let head_len = (stroke_mm * 3.6).clamp(8.0, len * 0.45);
+            let head_w = head_len * 0.52;
+            let base = Vec2::new(p2_world.x - u.x * head_len, p2_world.y - u.y * head_len);
+            let left = Vec2::new(base.x + perp.x * head_w, base.y + perp.y * head_w);
+            let right = Vec2::new(base.x - perp.x * head_w, base.y - perp.y * head_w);
+            self.raster_capsule(p2_world, left, rgba, stroke_mm, false);
+            self.raster_capsule(p2_world, right, rgba, stroke_mm, false);
+        }
+    }
+
+    fn raster_oval(&mut self, p1_world: Vec2, p2_world: Vec2, rgba: [u8; 4], stroke_mm: f64, filled: bool) {
+        let _ = self.paint_oval_world(p1_world, p2_world, rgba, stroke_mm, filled);
+    }
+
+    fn raster_rect(&mut self, p1_world: Vec2, p2_world: Vec2, rgba: [u8; 4], stroke_mm: f64, filled: bool) {
+        let _ = self.paint_rect_world(p1_world, p2_world, rgba, stroke_mm, filled);
+    }
+
+    fn raster_text(&mut self, origin_world: Vec2, text: &str, rgba: [u8; 4], height_mm: f64) {
+        let _ = self.paint_text_world(origin_world, text, rgba, height_mm);
     }
 
     fn blend_pixel(&mut self, px: usize, py: usize, rgba: [u8; 4], cov: f64) {

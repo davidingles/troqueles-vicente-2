@@ -84,8 +84,10 @@ pub enum FoldPickMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintTool {
+    Move,
     Brush,
     Marker,
+    Arrow,
     Oval,
     Rect,
     Text,
@@ -96,6 +98,9 @@ pub enum PaintTool {
 pub struct ArtworkSnapshot {
     pub pixels: Vec<u8>,
     pub base_pixels: Vec<u8>,
+    pub board_fill: Option<[u8; 4]>,
+    pub photo_layer: Option<(usize, usize, Vec<u8>)>,
+    pub items: Vec<renderer_2d::PaintItem>,
     pub tex_w: usize,
     pub tex_h: usize,
     pub center: Vec2,
@@ -804,6 +809,8 @@ pub struct CadApp {
     pub paint_tool: PaintTool,
     pub paint_filled: bool,
     pub paint_shape_start: Option<Vec2>,
+    pub paint_move_item: Option<(usize, Vec2)>,
+    pub paint_active_stroke_idx: Option<usize>,
     pub paint_text_buf: String,
     pub paint_text_height_mm: f64,
     pub light_mode: bool,
@@ -978,7 +985,7 @@ impl Default for CadApp {
             view_mode: ViewMode::Mode2D,
             cam_3d: Camera3D::default(),
             mouse_over_3d: false,
-            fold_progress: 0.75,
+            fold_progress: 0.0,
             fold_animating: false,
             fold_anim_dir: 1.0,
             fold_auto_finish: false,
@@ -994,7 +1001,7 @@ impl Default for CadApp {
             base_fold_angles_pts: Vec::new(),
             fold_tracks: Vec::new(),
             selected_fold_track: None,
-            animation_cleared: false,
+            animation_cleared: true,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: u64::MAX,
             show_b1_modal: false,
@@ -1027,6 +1034,8 @@ impl Default for CadApp {
             paint_tool: PaintTool::Marker,
             paint_filled: false,
             paint_shape_start: None,
+            paint_move_item: None,
+            paint_active_stroke_idx: None,
             paint_text_buf: "TEXTO".to_string(),
             paint_text_height_mm: 14.0,
             light_mode: false,
@@ -2928,10 +2937,26 @@ impl CadApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (ctrl, shift, alt) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl || i.modifiers.command,
+                i.modifiers.shift,
+                i.modifiers.alt,
+            )
+        });
+
+        // Handle Ctrl+Z for Texture even if a DragValue/color-picker had focus (unless typing in TextEdit)
+        if ctrl && !alt && !shift && self.tool == Tool::Texture && !self.artwork_undo.is_empty() {
+            let z_pressed = ctx.input(|i| i.key_pressed(Key::Z));
+            if z_pressed && self.paint_tool != PaintTool::Text {
+                self.undo_artwork(ctx);
+                return;
+            }
+        }
+
         if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
-        let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
 
         // Undo / Redo (if actively picking 3D fold order/negative/manual, Ctrl+Z undoes last area pick!)
         if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Z)) {
@@ -9003,13 +9028,19 @@ public class MapiHelper {{\n\
         self.base_fold_angles_pts.clear();
         self.fold_tracks.clear();
         self.selected_fold_track = None;
-        self.animation_cleared = false;
+        self.fold_progress = 0.0;
+        self.fold_animating = false;
+        self.fold_auto_finish = false;
+        self.animation_cleared = true;
     }
 
     fn push_artwork_undo(&mut self) {
         let snap = self.artwork.as_ref().map(|a| ArtworkSnapshot {
             pixels: a.pixels.clone(),
             base_pixels: a.base_pixels.clone(),
+            board_fill: a.board_fill,
+            photo_layer: a.photo_layer.clone(),
+            items: a.items.clone(),
             tex_w: a.tex_w,
             tex_h: a.tex_h,
             center: a.center,
@@ -9036,7 +9067,8 @@ public class MapiHelper {{\n\
                     self.artwork = None;
                     self.editing_artwork = false;
                     self.artwork_drag = None;
-                    self.texture_marker_active = false;
+                    self.paint_move_item = None;
+                    self.paint_active_stroke_idx = None;
                     self.status = "Deshacer textura: textura eliminada.".into();
                 }
                 Some(s) => {
@@ -9048,6 +9080,9 @@ public class MapiHelper {{\n\
                         tex_h: s.tex_h,
                         pixels: s.pixels,
                         base_pixels: s.base_pixels,
+                        board_fill: s.board_fill,
+                        photo_layer: s.photo_layer,
+                        items: s.items,
                         center: s.center,
                         width_mm: s.width_mm,
                         height_mm: s.height_mm,
@@ -9167,7 +9202,7 @@ public class MapiHelper {{\n\
                         start_t: 0.0,
                         end_t: 1.0,
                         start_deg: 0.0,
-                        end_deg: if neg { -90.0 } else { 90.0 },
+                        end_deg: if neg { -180.0 } else { 180.0 },
                     });
                     let total = self.fold_tracks.len() as f64;
                     for (i, tr) in self.fold_tracks.iter_mut().enumerate() {
@@ -9449,56 +9484,64 @@ public class MapiHelper {{\n\
         };
         let orig_w = img.width() as usize;
         let orig_h = img.height() as usize;
-        // Pad with a 1px transparent border so UVs outside [0, 1] on the 3D mesh clamp to transparent
-        // (showing the cardboard underneath instead of smearing border pixels).
-        let pad_w = orig_w + 2;
-        let pad_h = orig_h + 2;
-        let mut padded = vec![0u8; pad_w * pad_h * 4];
-        let raw = img.as_raw();
-        for y in 0..orig_h {
-            let src_off = y * orig_w * 4;
-            let dst_off = ((y + 1) * pad_w + 1) * 4;
-            padded[dst_off..dst_off + orig_w * 4].copy_from_slice(&raw[src_off..src_off + orig_w * 4]);
-        }
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([pad_w, pad_h], &padded);
+        let raw_vec = img.into_raw();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("imagen")
             .to_string();
-        let tex = ctx.load_texture(&name, color_img, egui::TextureOptions::LINEAR);
-        let aspect = (orig_w.max(1) as f64) / (orig_h.max(1) as f64);
-        let (center, target_w) = if let Some((a, b)) = self.planar.bbox {
-            (
-                Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
-                (b.x - a.x).max(100.0),
-            )
-        } else {
-            (self.cam.center, 200.0)
-        };
         self.push_artwork_undo();
-        self.artwork = Some(ArtworkOverlay {
-            texture: tex,
-            tex_w: pad_w,
-            tex_h: pad_h,
-            pixels: padded.clone(),
-            base_pixels: padded,
-            center,
-            width_mm: target_w,
-            height_mm: target_w / aspect,
-            rotation_deg: 0.0,
-            flip_x: false,
-            flip_y: false,
-            multiply: false,
-            opacity: 0.55,
-            visible: true,
-            name: name.clone(),
-        });
+        // If user already drew on a texture, keep ALL drawn items ON TOP and place the new image UNDERNEATH!
+        if let Some(art) = &mut self.artwork {
+            art.photo_layer = Some((orig_w, orig_h, raw_vec));
+            art.name = name.clone();
+            art.visible = true;
+            art.recomposite_pixels(&self.planar);
+        } else {
+            let pad_w = orig_w + 2;
+            let pad_h = orig_h + 2;
+            let mut padded = vec![0u8; pad_w * pad_h * 4];
+            for y in 0..orig_h {
+                let src_off = y * orig_w * 4;
+                let dst_off = ((y + 1) * pad_w + 1) * 4;
+                padded[dst_off..dst_off + orig_w * 4].copy_from_slice(&raw_vec[src_off..src_off + orig_w * 4]);
+            }
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([pad_w, pad_h], &padded);
+            let tex = ctx.load_texture(&name, color_img, egui::TextureOptions::LINEAR);
+            let aspect = (orig_w.max(1) as f64) / (orig_h.max(1) as f64);
+            let (center, target_w) = if let Some((a, b)) = self.planar.bbox {
+                (
+                    Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
+                    (b.x - a.x).max(100.0),
+                )
+            } else {
+                (self.cam.center, 200.0)
+            };
+            self.artwork = Some(ArtworkOverlay {
+                texture: tex,
+                tex_w: pad_w,
+                tex_h: pad_h,
+                pixels: padded.clone(),
+                base_pixels: padded,
+                board_fill: None,
+                photo_layer: Some((orig_w, orig_h, raw_vec)),
+                items: Vec::new(),
+                center,
+                width_mm: target_w,
+                height_mm: target_w / aspect,
+                rotation_deg: 0.0,
+                flip_x: false,
+                flip_y: false,
+                multiply: false,
+                opacity: 0.65,
+                visible: true,
+                name: name.clone(),
+            });
+        }
         self.editing_artwork = true;
-        self.texture_marker_active = false;
         self.artwork_drag = None;
         self.texture_marker_last_pt = None;
-        self.status = format!("Imagen '{name}' colocada sobre el lienzo.");
+        self.status = format!("Imagen '{name}' colocada debajo del dibujo en la textura.");
     }
 
     fn create_blank_artwork(&mut self, ctx: &egui::Context) {
@@ -9529,6 +9572,9 @@ public class MapiHelper {{\n\
             tex_h: pad_h,
             pixels: padded.clone(),
             base_pixels: padded,
+            board_fill: None,
+            photo_layer: None,
+            items: Vec::new(),
             center,
             width_mm: w_mm,
             height_mm: h_mm,
@@ -9536,7 +9582,7 @@ public class MapiHelper {{\n\
             flip_x: false,
             flip_y: false,
             multiply: false,
-            opacity: 0.90,
+            opacity: 0.92,
             visible: true,
             name: "Textura nueva".to_string(),
         });
@@ -11334,7 +11380,7 @@ impl eframe::App for CadApp {
                         let enabled = if is_redo {
                             self.doc.can_redo()
                         } else {
-                            self.doc.can_undo()
+                            self.doc.can_undo() || !self.artwork_undo.is_empty()
                         };
                         let (rect, resp) = ui.allocate_exact_size(
                             EguiVec2::new(28.0, 24.0),
@@ -11370,6 +11416,8 @@ impl eframe::App for CadApp {
                                     self.draft = None;
                                     self.status = "Rehacer aplicado.".into();
                                 }
+                            } else if self.tool == Tool::Texture && !self.artwork_undo.is_empty() {
+                                self.undo_artwork(ctx);
                             } else if self.doc.undo() {
                                 self.selected.clear();
                                 self.draft = None;
@@ -12620,14 +12668,20 @@ impl eframe::App for CadApp {
                         );
 
                         if resp
-                            .on_hover_text("Textura: añadir imagen sobre el troquel, ajustar escala/proporción, espejar, multiplicar y rotulador a mano")
+                            .on_hover_text("Textura: dibujar sobre el troquel, añadir imagen, cartón/blanco, ajustar, espejar y multiplicar")
                             .clicked()
                         {
                             self.set_tool(Tool::Texture);
                             self.picking_base = false;
                             self.picking_support = false;
                             self.fold_pick_mode = FoldPickMode::None;
-                            self.status = "Textura activa: añade una imagen o dibuja a mano con el Rotulador abajo.".into();
+                            self.ensure_blank_artwork_for_marker(ctx);
+                            if let Some(art) = &mut self.artwork {
+                                art.visible = true;
+                            }
+                            self.texture_marker_active = true;
+                            self.editing_artwork = false;
+                            self.status = "Textura activa: usa la barra de dibujo inferior (Mover, Pincel, Rotulador, Flecha, Óvalo, Rect, Texto, Borrador).".into();
                         }
                     }
 
@@ -14759,50 +14813,66 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Texture => {
-                            // 1. Añadir imagen (no abre el 3D automáticamente)
+                            // 1. Añadir imagen (se coloca DEBAJO de lo dibujado, sin borrarlo y sin abrir el 3D)
                             if opt_action_btn(ui, "Añadir imagen", Color32::from_rgb(0x7c, 0x3a, 0xed)) {
                                 self.action_load_artwork(ctx);
                             }
 
-                            // 2. Nueva textura en blanco para dibujar encima
+                            // 2. Nueva textura en blanco
                             if opt_action_btn(ui, "Nueva textura", Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 self.create_blank_artwork(ctx);
                                 self.texture_marker_active = true;
                                 self.editing_artwork = false;
-                                self.status = "Nueva textura en blanco creada: usa el panel de dibujo abajo del canvas.".into();
+                                self.status = "Nueva textura en blanco creada.".into();
                             }
 
-                            // 3. Rotulador: abre el panel flotante de dibujo en la parte inferior del canvas 2D
+                            ui.separator();
+
+                            // 3. Cartón (marrón) y Blanco (pintan el interior del troquel respetando islas/huecos)
+                            let cur_fill = self.artwork.as_ref().and_then(|a| a.board_fill);
+                            let kraft_rgba = [186, 144, 96, 255];
+                            let white_rgba = [244, 246, 250, 255];
                             if opt_mode_btn(
                                 ui,
-                                "Rotulador",
-                                self.texture_marker_active,
-                                Color32::from_rgb(0xd9, 0x77, 0x06),
+                                "Cartón",
+                                cur_fill == Some(kraft_rgba),
+                                Color32::from_rgb(0x9a, 0x6b, 0x3f),
                             ) {
-                                self.texture_marker_active = !self.texture_marker_active;
-                                if self.texture_marker_active {
-                                    self.ensure_blank_artwork_for_marker(ctx);
-                                    if let Some(art) = &mut self.artwork {
-                                        art.visible = true;
-                                    }
-                                    self.editing_artwork = false;
-                                    self.artwork_drag = None;
-                                    self.paint_shape_start = None;
-                                    self.picking_base = false;
-                                    self.picking_support = false;
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.parts.picking_face = false;
-                                    self.status = "Rotulador activo: usa la barra de dibujo abajo del canvas (Pincel, Rotulador, Óvalo, Rect, Texto, Borrador).".into();
-                                } else {
-                                    self.texture_marker_last_pt = None;
-                                    self.paint_shape_start = None;
-                                    self.status = "Rotulador desactivado.".into();
+                                self.ensure_blank_artwork_for_marker(ctx);
+                                self.push_artwork_undo();
+                                if let Some(art) = &mut self.artwork {
+                                    art.board_fill = if art.board_fill == Some(kraft_rgba) {
+                                        None
+                                    } else {
+                                        Some(kraft_rgba)
+                                    };
+                                    art.visible = true;
+                                    art.recomposite_pixels(&self.planar);
                                 }
+                                self.status = "Relleno de Cartón marrón aplicado (respetando islas y huecos).".into();
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                "Blanco",
+                                cur_fill == Some(white_rgba),
+                                Color32::from_rgb(0x47, 0x55, 0x69),
+                            ) {
+                                self.ensure_blank_artwork_for_marker(ctx);
+                                self.push_artwork_undo();
+                                if let Some(art) = &mut self.artwork {
+                                    art.board_fill = if art.board_fill == Some(white_rgba) {
+                                        None
+                                    } else {
+                                        Some(white_rgba)
+                                    };
+                                    art.visible = true;
+                                    art.recomposite_pixels(&self.planar);
+                                }
+                                self.status = "Relleno Blanco aplicado (respetando islas y huecos).".into();
                             }
 
                             let mut flip_h_clicked = false;
                             let mut flip_v_clicked = false;
-                            let mut remove_tex_clicked = false;
                             if let Some(art) = &mut self.artwork {
                                 ui.separator();
 
@@ -14817,6 +14887,7 @@ impl eframe::App for CadApp {
                                         self.texture_marker_active = false;
                                         self.texture_marker_last_pt = None;
                                         self.paint_shape_start = None;
+                                        self.paint_move_item = None;
                                         self.picking_base = false;
                                         self.picking_support = false;
                                         self.fold_pick_mode = FoldPickMode::None;
@@ -14825,6 +14896,7 @@ impl eframe::App for CadApp {
                                         self.status = "Ajustar textura: arrastra interior (mover), esquinas/lados (cambiar proporción · Shift: proporcional) o tirador superior (girar).".into();
                                     } else {
                                         self.artwork_drag = None;
+                                        self.texture_marker_active = true;
                                     }
                                 }
                                 if opt_mode_btn(ui, "⇄ Esp. H", art.flip_x, Color32::from_rgb(0x0d, 0x94, 0x88)) {
@@ -14856,16 +14928,12 @@ impl eframe::App for CadApp {
                                     art.visible = !art.visible;
                                     if !art.visible {
                                         self.artwork_drag = None;
-                                        self.texture_marker_active = false;
                                     }
                                     self.status = if art.visible {
                                         "Textura visible en 2D y 3D.".into()
                                     } else {
                                         "Textura oculta en el 2D (sigue visible en el 3D).".into()
                                     };
-                                }
-                                if opt_action_btn(ui, "× Textura", Color32::from_rgb(0xef, 0x44, 0x44)) {
-                                    remove_tex_clicked = true;
                                 }
                             }
                             if flip_h_clicked {
@@ -14881,16 +14949,6 @@ impl eframe::App for CadApp {
                                     art.flip_y = !art.flip_y;
                                     self.status = if art.flip_y { "Textura espejada verticalmente.".into() } else { "Espejo vertical desactivado.".into() };
                                 }
-                            }
-                            if remove_tex_clicked {
-                                self.push_artwork_undo();
-                                self.artwork = None;
-                                self.editing_artwork = false;
-                                self.artwork_drag = None;
-                                self.texture_marker_active = false;
-                                self.texture_marker_last_pt = None;
-                                self.paint_shape_start = None;
-                                self.status = "Textura eliminada (Ctrl+Z para deshacer).".into();
                             }
                         }
                         Tool::Guide => {
@@ -16552,10 +16610,13 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Interactive 2D Raster Texture Paint tools (Pincel, Rotulador, Óvalo, Rect, Texto, Borrador)
-                // All drawn strictly onto the texture pixels (NO vectorization!) + floating bottom paint dock.
+                // Interactive 2D Raster Texture Paint tools (automatically active in Tool::Texture when not Ajustar)
+                // Every drawn item (stroke, arrow, oval, rect, text) is stored independently so Mover can drag any of them!
+                let paint_dock_visible = self.tool == Tool::Texture
+                    && self.artwork.as_ref().map_or(false, |a| a.visible);
+                let paint_mode_on = paint_dock_visible && !self.editing_artwork;
                 let paint_dock_h = if self.paint_tool == PaintTool::Text { 72.0_f32 } else { 44.0_f32 };
-                let paint_dock_w = (canvas_rect.width() - RULER_SIZE - 24.0).clamp(320.0, 820.0);
+                let paint_dock_w = (canvas_rect.width() - RULER_SIZE - 24.0).clamp(320.0, 760.0);
                 let paint_dock_rect = Rect::from_center_size(
                     Pos2::new(
                         canvas_rect.min.x + RULER_SIZE + (canvas_rect.width() - RULER_SIZE) * 0.5,
@@ -16563,22 +16624,29 @@ impl eframe::App for CadApp {
                     ),
                     EguiVec2::new(paint_dock_w, paint_dock_h),
                 );
-                let pointer_in_paint_dock = self.texture_marker_active
+                let pointer_in_paint_dock = paint_dock_visible
                     && ctx
                         .input(|i| i.pointer.hover_pos())
                         .map_or(false, |p| paint_dock_rect.contains(p));
 
                 let mut marker_consumed = false;
-                if self.texture_marker_active
+                if paint_mode_on
                     && !self.any_face_pick_active()
                     && !is_ruler_drag
                     && !transform_handle_active
                     && !spline_handle_active
-                    && self.artwork.as_ref().map_or(false, |a| a.visible)
                 {
                     marker_consumed = true;
                     if response.hovered() && !pointer_in_paint_dock {
-                        ctx.set_cursor_icon(CursorIcon::Crosshair);
+                        ctx.set_cursor_icon(if self.paint_tool == PaintTool::Move {
+                            if self.paint_move_item.is_some() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Move
+                            }
+                        } else {
+                            CursorIcon::Crosshair
+                        });
                     }
                     let pointer_now = ctx
                         .input(|i| i.pointer.interact_pos())
@@ -16593,6 +16661,38 @@ impl eframe::App for CadApp {
 
                     if !pointer_in_paint_dock {
                         match self.paint_tool {
+                            PaintTool::Move => {
+                                if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+                                    if let Some(sp) = pointer_now {
+                                        let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                        let tol_mm = (10.0 / self.cam.zoom.max(0.05)).clamp(2.0, 18.0);
+                                        let hit = self
+                                            .artwork
+                                            .as_ref()
+                                            .and_then(|a| a.hit_test_item_world(w_pt, tol_mm));
+                                        if let Some(idx) = hit {
+                                            self.push_artwork_undo();
+                                            self.paint_move_item = Some((idx, w_pt));
+                                        }
+                                    }
+                                }
+                                if ctx.input(|i| i.pointer.primary_down()) {
+                                    if let (Some((idx, prev_w)), Some(sp)) = (self.paint_move_item, pointer_now) {
+                                        let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                        let delta = w_pt - prev_w;
+                                        if delta.len() > 1e-4 {
+                                            if let Some(art) = &mut self.artwork {
+                                                art.translate_item(idx, delta);
+                                                art.recomposite_pixels(&self.planar);
+                                                ctx.request_repaint();
+                                            }
+                                            self.paint_move_item = Some((idx, w_pt));
+                                        }
+                                    }
+                                } else {
+                                    self.paint_move_item = None;
+                                }
+                            }
                             PaintTool::Brush | PaintTool::Marker | PaintTool::Eraser => {
                                 let is_erase = self.paint_tool == PaintTool::Eraser || self.texture_marker_eraser;
                                 let rad = if self.paint_tool == PaintTool::Marker {
@@ -16601,22 +16701,48 @@ impl eframe::App for CadApp {
                                     self.texture_marker_radius_mm
                                 };
                                 if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
-                                    self.push_artwork_undo();
-                                }
-                                if ctx.input(|i| i.pointer.primary_down()) {
+                                    if let Some(sp) = pointer_now {
+                                        let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                        self.push_artwork_undo();
+                                        if let Some(art) = &mut self.artwork {
+                                            art.items.push(renderer_2d::PaintItem {
+                                                kind: renderer_2d::PaintItemKind::Stroke {
+                                                    pts: vec![w_pt],
+                                                    radius_mm: rad,
+                                                    erase: is_erase,
+                                                },
+                                                rgba,
+                                            });
+                                            self.paint_active_stroke_idx = Some(art.items.len() - 1);
+                                            art.paint_stroke_world(w_pt, w_pt, rgba, rad, is_erase);
+                                            self.texture_marker_last_pt = Some(w_pt);
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                } else if ctx.input(|i| i.pointer.primary_down()) {
                                     if let (Some(sp), Some(art)) = (pointer_now, &mut self.artwork) {
                                         let w_pt = self.cam.screen_to_world(canvas_rect, sp);
                                         let prev = self.texture_marker_last_pt.unwrap_or(w_pt);
-                                        if art.paint_stroke_world(prev, w_pt, rgba, rad, is_erase) {
-                                            ctx.request_repaint();
+                                        if w_pt.dist(prev) > 0.2 {
+                                            if let Some(sidx) = self.paint_active_stroke_idx {
+                                                if let Some(item) = art.items.get_mut(sidx) {
+                                                    if let renderer_2d::PaintItemKind::Stroke { pts, .. } = &mut item.kind {
+                                                        pts.push(w_pt);
+                                                    }
+                                                }
+                                            }
+                                            if art.paint_stroke_world(prev, w_pt, rgba, rad, is_erase) {
+                                                ctx.request_repaint();
+                                            }
+                                            self.texture_marker_last_pt = Some(w_pt);
                                         }
-                                        self.texture_marker_last_pt = Some(w_pt);
                                     }
                                 } else {
                                     self.texture_marker_last_pt = None;
+                                    self.paint_active_stroke_idx = None;
                                 }
                             }
-                            PaintTool::Oval | PaintTool::Rect => {
+                            PaintTool::Oval | PaintTool::Rect | PaintTool::Arrow => {
                                 if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
                                     if let Some(sp) = pointer_now {
                                         self.paint_shape_start = Some(self.cam.screen_to_world(canvas_rect, sp));
@@ -16625,26 +16751,30 @@ impl eframe::App for CadApp {
                                 if ctx.input(|i| i.pointer.primary_released()) {
                                     if let (Some(p1), Some(sp)) = (self.paint_shape_start.take(), pointer_now) {
                                         let p2 = self.cam.screen_to_world(canvas_rect, sp);
-                                        self.push_artwork_undo();
-                                        if let Some(art) = &mut self.artwork {
-                                            let ok = if self.paint_tool == PaintTool::Oval {
-                                                art.paint_oval_world(
+                                        if p1.dist(p2) > 0.5 {
+                                            self.push_artwork_undo();
+                                            let kind = match self.paint_tool {
+                                                PaintTool::Oval => renderer_2d::PaintItemKind::Oval {
                                                     p1,
                                                     p2,
-                                                    rgba,
-                                                    self.texture_marker_radius_mm,
-                                                    self.paint_filled,
-                                                )
-                                            } else {
-                                                art.paint_rect_world(
+                                                    stroke_mm: self.texture_marker_radius_mm,
+                                                    filled: self.paint_filled,
+                                                },
+                                                PaintTool::Rect => renderer_2d::PaintItemKind::Rect {
                                                     p1,
                                                     p2,
-                                                    rgba,
-                                                    self.texture_marker_radius_mm,
-                                                    self.paint_filled,
-                                                )
+                                                    stroke_mm: self.texture_marker_radius_mm,
+                                                    filled: self.paint_filled,
+                                                },
+                                                _ => renderer_2d::PaintItemKind::Arrow {
+                                                    p1,
+                                                    p2,
+                                                    stroke_mm: self.texture_marker_radius_mm,
+                                                },
                                             };
-                                            if ok {
+                                            if let Some(art) = &mut self.artwork {
+                                                art.items.push(renderer_2d::PaintItem { kind, rgba });
+                                                art.recomposite_pixels(&self.planar);
                                                 ctx.request_repaint();
                                             }
                                         }
@@ -16659,9 +16789,16 @@ impl eframe::App for CadApp {
                                         if !txt.trim().is_empty() {
                                             self.push_artwork_undo();
                                             if let Some(art) = &mut self.artwork {
-                                                if art.paint_text_world(w_pt, &txt, rgba, self.paint_text_height_mm) {
-                                                    ctx.request_repaint();
-                                                }
+                                                art.items.push(renderer_2d::PaintItem {
+                                                    kind: renderer_2d::PaintItemKind::Text {
+                                                        pos: w_pt,
+                                                        text: txt,
+                                                        height_mm: self.paint_text_height_mm,
+                                                    },
+                                                    rgba,
+                                                });
+                                                art.recomposite_pixels(&self.planar);
+                                                ctx.request_repaint();
                                             }
                                         }
                                     }
@@ -16672,6 +16809,8 @@ impl eframe::App for CadApp {
                 } else {
                     self.texture_marker_last_pt = None;
                     self.paint_shape_start = None;
+                    self.paint_move_item = None;
+                    self.paint_active_stroke_idx = None;
                 }
 
                 // Interactive 2D Artwork / Texture transform handles (Move, Free/Proportional Scale corners & sides, Rotate)
@@ -16734,6 +16873,9 @@ impl eframe::App for CadApp {
                                     let snap = ArtworkSnapshot {
                                         pixels: art.pixels.clone(),
                                         base_pixels: art.base_pixels.clone(),
+                                        board_fill: art.board_fill,
+                                        photo_layer: art.photo_layer.clone(),
+                                        items: art.items.clone(),
                                         tex_w: art.tex_w,
                                         tex_h: art.tex_h,
                                         center: art.center,
@@ -17014,8 +17156,8 @@ impl eframe::App for CadApp {
                         renderer_2d::draw_artwork_handles(&painter, canvas_rect, &self.cam, art);
                     }
                 }
-                // Live preview while dragging a raster Oval or Rect on the texture
-                if self.texture_marker_active {
+                // Live preview while dragging a raster Oval, Rect, or Arrow on the texture
+                if paint_mode_on {
                     if let (Some(p1), Some(sp)) = (self.paint_shape_start, self.last_screen_mouse) {
                         let s1 = self.cam.world_to_screen(canvas_rect, p1);
                         let r = Rect::from_two_pos(s1, sp);
@@ -17035,6 +17177,17 @@ impl eframe::App for CadApp {
                                 })
                                 .collect();
                             painter.add(egui::Shape::closed_line(pts, Stroke::new(1.8_f32, col)));
+                        } else if self.paint_tool == PaintTool::Arrow {
+                            painter.line_segment([s1, sp], Stroke::new(2.0_f32, col));
+                            let d = sp - s1;
+                            let l = d.length();
+                            if l > 4.0 {
+                                let u = d / l;
+                                let perp = EguiVec2::new(-u.y, u.x);
+                                let base = sp - u * 12.0;
+                                painter.line_segment([sp, base + perp * 6.0], Stroke::new(2.0_f32, col));
+                                painter.line_segment([sp, base - perp * 6.0], Stroke::new(2.0_f32, col));
+                            }
                         } else {
                             painter.rect_stroke(r, 0.0, Stroke::new(1.8_f32, col), egui::StrokeKind::Middle);
                         }
@@ -17301,8 +17454,8 @@ impl eframe::App for CadApp {
                     self.light_canvas,
                 );
 
-                // Floating raster paint dock at the bottom of the 2D canvas when Rotulador is active
-                if self.texture_marker_active && self.artwork.as_ref().map_or(false, |a| a.visible) {
+                // Floating icon-only raster paint dock at the bottom of the 2D canvas (automatic in Tool::Texture!)
+                if paint_dock_visible {
                     let dock_bg = if self.light_canvas {
                         Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 242)
                     } else {
@@ -17334,54 +17487,127 @@ impl eframe::App for CadApp {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = EguiVec2::new(5.0, 0.0);
-                                            for (ptool, lbl) in [
+                                            for (ptool, tip) in [
+                                                (PaintTool::Move, "Mover elemento dibujado (óvalo, flecha, rect, texto, trazo)"),
                                                 (PaintTool::Brush, "Pincel"),
                                                 (PaintTool::Marker, "Rotulador"),
+                                                (PaintTool::Arrow, "Flecha"),
                                                 (PaintTool::Oval, "Óvalo"),
-                                                (PaintTool::Rect, "Rect"),
-                                                (PaintTool::Text, "Texto"),
+                                                (PaintTool::Rect, "Rectángulo"),
+                                                (PaintTool::Text, "Texto sobre textura"),
                                                 (PaintTool::Eraser, "Borrador"),
                                             ] {
-                                                let act = self.paint_tool == ptool;
-                                                let b = egui::Button::new(
-                                                    RichText::new(lbl)
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(if act { Color32::WHITE } else { dock_text }),
-                                                )
-                                                .fill(if act {
+                                                let act = !self.editing_artwork && self.paint_tool == ptool;
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    EguiVec2::splat(26.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let hov = resp.hovered();
+                                                let bg = if act {
                                                     Color32::from_rgb(0x7c, 0x3a, 0xed)
+                                                } else if hov {
+                                                    if self.light_canvas {
+                                                        Color32::from_rgb(0xcb, 0xd5, 0xe1)
+                                                    } else {
+                                                        Color32::from_rgb(0x33, 0x41, 0x55)
+                                                    }
                                                 } else if self.light_canvas {
                                                     Color32::from_rgb(0xe2, 0xe8, 0xf0)
                                                 } else {
                                                     Color32::from_rgb(0x1e, 0x29, 0x3b)
-                                                })
-                                                .corner_radius(5.0)
-                                                .min_size(EguiVec2::new(0.0, 24.0));
-                                                if ui.add(b).clicked() {
+                                                };
+                                                let fg = if act { Color32::WHITE } else { dock_text };
+                                                let p = ui.painter();
+                                                p.rect_filled(r, 5.0, bg);
+                                                let c = r.center();
+                                                let s = Stroke::new(1.5_f32, fg);
+                                                match ptool {
+                                                    PaintTool::Move => {
+                                                        // 4-way move arrows
+                                                        p.line_segment([Pos2::new(c.x - 7.0, c.y), Pos2::new(c.x + 7.0, c.y)], s);
+                                                        p.line_segment([Pos2::new(c.x, c.y - 7.0), Pos2::new(c.x, c.y + 7.0)], s);
+                                                        for (dx, dy) in [(-7.0, 0.0), (7.0, 0.0), (0.0, -7.0), (0.0, 7.0)] {
+                                                            p.circle_filled(Pos2::new(c.x + dx, c.y + dy), 1.6, fg);
+                                                        }
+                                                    }
+                                                    PaintTool::Brush => {
+                                                        // Diagonal brush
+                                                        p.line_segment([Pos2::new(c.x - 5.0, c.y + 5.0), Pos2::new(c.x + 6.0, c.y - 6.0)], Stroke::new(2.0_f32, fg));
+                                                        p.circle_filled(Pos2::new(c.x - 5.5, c.y + 5.5), 2.8, fg);
+                                                    }
+                                                    PaintTool::Marker => {
+                                                        // Wide chisel marker
+                                                        p.line_segment([Pos2::new(c.x - 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y - 5.0)], Stroke::new(3.6_f32, fg));
+                                                        p.line_segment([Pos2::new(c.x - 7.0, c.y + 7.0), Pos2::new(c.x - 3.0, c.y + 7.0)], Stroke::new(1.8_f32, fg));
+                                                    }
+                                                    PaintTool::Arrow => {
+                                                        // Diagonal arrow
+                                                        let a = Pos2::new(c.x - 6.0, c.y + 6.0);
+                                                        let b = Pos2::new(c.x + 6.0, c.y - 6.0);
+                                                        p.line_segment([a, b], s);
+                                                        p.line_segment([b, Pos2::new(b.x - 5.5, b.y)], s);
+                                                        p.line_segment([b, Pos2::new(b.x, b.y + 5.5)], s);
+                                                    }
+                                                    PaintTool::Oval => {
+                                                        let pts: Vec<Pos2> = (0..24)
+                                                            .map(|i| {
+                                                                let a = (i as f32) * std::f32::consts::TAU / 24.0;
+                                                                Pos2::new(c.x + a.cos() * 7.5, c.y + a.sin() * 5.2)
+                                                            })
+                                                            .collect();
+                                                        p.add(egui::Shape::closed_line(pts, s));
+                                                    }
+                                                    PaintTool::Rect => {
+                                                        p.rect_stroke(
+                                                            Rect::from_center_size(c, EguiVec2::new(14.0, 10.0)),
+                                                            1.0,
+                                                            s,
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    PaintTool::Text => {
+                                                        p.text(c, Align2::CENTER_CENTER, "T", FontId::proportional(14.0), fg);
+                                                    }
+                                                    PaintTool::Eraser => {
+                                                        let er = Rect::from_center_size(c, EguiVec2::new(12.0, 8.0));
+                                                        p.rect_stroke(er, 1.5, s, egui::StrokeKind::Inside);
+                                                        p.line_segment([Pos2::new(c.x, er.min.y), Pos2::new(c.x, er.max.y)], s);
+                                                    }
+                                                }
+                                                if resp.on_hover_text(tip).clicked() {
                                                     self.paint_tool = ptool;
+                                                    self.editing_artwork = false;
+                                                    self.texture_marker_active = true;
                                                     self.texture_marker_eraser = ptool == PaintTool::Eraser;
                                                     self.paint_shape_start = None;
+                                                    self.paint_move_item = None;
                                                 }
                                             }
 
                                             if matches!(self.paint_tool, PaintTool::Oval | PaintTool::Rect) {
-                                                let b = egui::Button::new(
-                                                    RichText::new(if self.paint_filled { "Relleno" } else { "Borde" })
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(if self.paint_filled { Color32::WHITE } else { dock_text }),
-                                                )
-                                                .fill(if self.paint_filled {
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    EguiVec2::splat(26.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let bg = if self.paint_filled {
                                                     Color32::from_rgb(0x02, 0x84, 0xc7)
                                                 } else if self.light_canvas {
                                                     Color32::from_rgb(0xe2, 0xe8, 0xf0)
                                                 } else {
                                                     Color32::from_rgb(0x1e, 0x29, 0x3b)
-                                                })
-                                                .corner_radius(5.0)
-                                                .min_size(EguiVec2::new(0.0, 24.0));
-                                                if ui.add(b).clicked() {
+                                                };
+                                                let fg = if self.paint_filled { Color32::WHITE } else { dock_text };
+                                                ui.painter().rect_filled(r, 5.0, bg);
+                                                let sq = Rect::from_center_size(r.center(), EguiVec2::splat(11.0));
+                                                if self.paint_filled {
+                                                    ui.painter().rect_filled(sq, 1.5, fg);
+                                                } else {
+                                                    ui.painter().rect_stroke(sq, 1.5, Stroke::new(1.5_f32, fg), egui::StrokeKind::Inside);
+                                                }
+                                                if resp
+                                                    .on_hover_text(if self.paint_filled { "Relleno activo (clic para borde)" } else { "Solo borde (clic para relleno)" })
+                                                    .clicked()
+                                                {
                                                     self.paint_filled = !self.paint_filled;
                                                 }
                                             }
@@ -17446,39 +17672,36 @@ impl eframe::App for CadApp {
                                             )
                                             .on_hover_text("Grosor del pincel / rotulador / contorno");
 
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Limpiar").size(10.5).strong().color(Color32::WHITE),
-                                                    )
-                                                    .fill(Color32::from_rgb(0xb9, 0x1c, 0x1c))
-                                                    .corner_radius(5.0)
-                                                    .min_size(EguiVec2::new(0.0, 24.0)),
-                                                )
-                                                .clicked()
+                                            // Clear drawing icon button
                                             {
-                                                do_clear_draw = true;
+                                                let (r, resp) = ui.allocate_exact_size(EguiVec2::splat(26.0), egui::Sense::click());
+                                                ui.painter().rect_filled(r, 5.0, Color32::from_rgb(0xb9, 0x1c, 0x1c));
+                                                let c = r.center();
+                                                let sw = Stroke::new(1.6_f32, Color32::WHITE);
+                                                ui.painter().line_segment([Pos2::new(c.x - 5.0, c.y - 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)], sw);
+                                                ui.painter().line_segment([Pos2::new(c.x + 5.0, c.y - 5.0), Pos2::new(c.x - 5.0, c.y + 5.0)], sw);
+                                                if resp.on_hover_text("Limpiar dibujo").clicked() {
+                                                    do_clear_draw = true;
+                                                }
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Nueva").size(10.5).strong().color(Color32::WHITE),
-                                                    )
-                                                    .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
-                                                    .corner_radius(5.0)
-                                                    .min_size(EguiVec2::new(0.0, 24.0)),
-                                                )
-                                                .on_hover_text("Crear una textura nueva en blanco")
-                                                .clicked()
+                                            // New blank texture icon button
                                             {
-                                                do_new_tex = true;
+                                                let (r, resp) = ui.allocate_exact_size(EguiVec2::splat(26.0), egui::Sense::click());
+                                                ui.painter().rect_filled(r, 5.0, Color32::from_rgb(0x02, 0x84, 0xc7));
+                                                let c = r.center();
+                                                let sw = Stroke::new(1.6_f32, Color32::WHITE);
+                                                ui.painter().line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], sw);
+                                                ui.painter().line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)], sw);
+                                                if resp.on_hover_text("Crear textura nueva en blanco").clicked() {
+                                                    do_new_tex = true;
+                                                }
                                             }
                                         });
 
                                         if self.paint_tool == PaintTool::Text {
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Texto para estampar:").size(11.0).color(dock_text));
+                                                ui.label(RichText::new("Texto:").size(11.0).color(dock_text));
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.paint_text_buf)
                                                         .desired_width(180.0),
@@ -17491,7 +17714,7 @@ impl eframe::App for CadApp {
                                                         .suffix(" mm"),
                                                 );
                                                 ui.label(
-                                                    RichText::new("Haz clic en el lienzo para pintar el texto sobre la textura.")
+                                                    RichText::new("Clic en el lienzo para colocar (luego usa Mover para recolocarlo).")
                                                         .size(10.5)
                                                         .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
                                                 );
@@ -17503,7 +17726,7 @@ impl eframe::App for CadApp {
                     if do_clear_draw {
                         self.push_artwork_undo();
                         if let Some(art) = &mut self.artwork {
-                            art.clear_drawing();
+                            art.clear_drawing(&self.planar);
                             self.status = "Dibujo sobre textura limpiado (Ctrl+Z para deshacer).".into();
                         }
                     }

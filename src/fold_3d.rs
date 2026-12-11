@@ -288,9 +288,10 @@ pub fn compute_current_face_angles(
         if fid == root {
             continue;
         }
-        // Check if this face has an explicit per-fold keyframe track (start/end % and start/end °)
+        // Check if this face has an explicit per-fold keyframe track (start/end % and start/end ° up to ±180°)
         if let Some(tr) = opts.fold_tracks.iter().find(|t| t.face_id == fid) {
-            let t_norm = global_p.clamp(0.0, 1.0);
+            // Map the full 0°..=180° slider (`global_p` in 0.0..=2.0) across the 0.0..=1.0 timeline
+            let t_norm = (global_p * 0.5).clamp(0.0, 1.0);
             let u = if t_norm <= tr.start_t {
                 0.0
             } else if t_norm >= tr.end_t || (tr.end_t - tr.start_t).abs() < 1e-6 {
@@ -988,36 +989,49 @@ mod tests {
         assert!(frozen_f0_max_z > 29.0, "Frozen flap[0] should stay at 90° at progress=0.0, got {frozen_f0_max_z}");
         assert!((frozen_f1_max_z - 2.0).abs() < 1e-6, "Unfolded flap[1] should stay flat at progress=0.0, got {frozen_f1_max_z}");
 
-        // Verify per-fold track (start_t=0.5..1.0, start_deg=0..end_deg=45)
-        let track = [FoldTrackSpec {
-            face_id: flaps[0],
-            start_t: 0.5,
-            end_t: 1.0,
-            start_deg: 0.0,
-            end_deg: 45.0,
-        }];
+        // Verify per-fold track (start_t=0.5..1.0, start_deg=0..end_deg=45) AND true 180° fold
+        let tracks = [
+            FoldTrackSpec {
+                face_id: flaps[0],
+                start_t: 0.5,
+                end_t: 1.0,
+                start_deg: 0.0,
+                end_deg: 45.0,
+            },
+            FoldTrackSpec {
+                face_id: flaps[1],
+                start_t: 0.0,
+                end_t: 1.0,
+                start_deg: 0.0,
+                end_deg: 180.0,
+            },
+        ];
+        // At global_p = 0.5 (45° on 0..180° slider -> t_norm = 0.25): flap[0] still 0°, flap[1] at 45°
         let ang_early = compute_current_face_angles(
             &graph,
-            0.25,
+            0.5,
             FoldOptions {
                 root_face_id: graph.base_face_id,
-                manual_faces: Some(&[flaps[0]]),
-                fold_tracks: &track,
+                manual_faces: Some(&[flaps[0], flaps[1]]),
+                fold_tracks: &tracks,
                 ..Default::default()
             },
         );
-        assert!(ang_early.is_empty(), "Before start_t=0.5, track angle should be 0°");
+        assert!(ang_early.iter().all(|&(id, _)| id != flaps[0]), "Before start_t=0.5, flap[0] should be 0°");
+        // At global_p = 2.0 (180° on 0..180° slider -> t_norm = 1.0): flap[0] caps at 45°, flap[1] reaches true 180°
         let ang_end = compute_current_face_angles(
             &graph,
-            1.0,
+            2.0,
             FoldOptions {
                 root_face_id: graph.base_face_id,
-                manual_faces: Some(&[flaps[0]]),
-                fold_tracks: &track,
+                manual_faces: Some(&[flaps[0], flaps[1]]),
+                fold_tracks: &tracks,
                 ..Default::default()
             },
         );
-        assert_eq!(ang_end.len(), 1);
-        assert!((ang_end[0].1.to_degrees() - 45.0).abs() < 1e-6, "At end_t=1.0, track should stop at 45°");
+        let a0 = ang_end.iter().find(|&&(id, _)| id == flaps[0]).unwrap().1.to_degrees();
+        let a1 = ang_end.iter().find(|&&(id, _)| id == flaps[1]).unwrap().1.to_degrees();
+        assert!((a0 - 45.0).abs() < 1e-6, "flap[0] should cap at 45°, got {a0}");
+        assert!((a1 - 180.0).abs() < 1e-6, "flap[1] should reach true 180°, got {a1}");
     }
 }
