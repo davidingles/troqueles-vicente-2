@@ -197,6 +197,17 @@ pub struct Tri3D {
     pub face_id: usize,
 }
 
+/// 2D texture placement & orientation for exterior UV mapping on the folded 3D mesh.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArtworkTransform {
+    pub center: Vec2,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
 /// Optional per-face folding controls and exterior texture mapping for 3D assembly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FoldOptions<'a> {
@@ -207,8 +218,8 @@ pub struct FoldOptions<'a> {
     pub negative_faces: &'a [usize],
     /// When `Some(list)`, ONLY faces in `list` fold; unselected faces stay flat (0°).
     pub manual_faces: Option<&'a [usize]>,
-    /// Optional 2D artwork bounds `(center, width_mm, height_mm)` for UV projection on exterior faces.
-    pub artwork_rect: Option<(Vec2, f64, f64)>,
+    /// Optional 2D artwork transform for UV projection on exterior faces.
+    pub artwork: Option<ArtworkTransform>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -445,10 +456,20 @@ pub fn build_folded_mesh_with_options(
     }
 
     let compute_uv = |p: Vec2| -> [f32; 2] {
-        if let Some((center, w, h)) = opts.artwork_rect {
-            if w > 1e-6 && h > 1e-6 {
-                let u = ((p.x - (center.x - w * 0.5)) / w) as f32;
-                let v = (((center.y + h * 0.5) - p.y) / h) as f32;
+        if let Some(art) = opts.artwork {
+            if art.width_mm > 1e-6 && art.height_mm > 1e-6 {
+                let d = p - art.center;
+                let (s, c) = (-art.rotation_deg).to_radians().sin_cos();
+                let lx = d.x * c - d.y * s;
+                let ly = d.x * s + d.y * c;
+                let mut u = (lx / art.width_mm + 0.5) as f32;
+                let mut v = (0.5 - ly / art.height_mm) as f32;
+                if art.flip_x {
+                    u = 1.0 - u;
+                }
+                if art.flip_y {
+                    v = 1.0 - v;
+                }
                 return [u, v];
             }
         }

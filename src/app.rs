@@ -81,6 +81,24 @@ pub enum FoldPickMode {
     ManualFold,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ArtworkDrag {
+    Move {
+        start_world: Vec2,
+        orig_center: Vec2,
+    },
+    ScaleCorner {
+        anchor_world: Vec2,
+        orig_w: f64,
+        orig_h: f64,
+        orig_diag: f64,
+    },
+    Rotate {
+        start_angle_deg: f64,
+        orig_rot_deg: f64,
+    },
+}
+
 impl Tool {
     pub fn label(self) -> &'static str {
         match self {
@@ -719,6 +737,8 @@ pub struct CadApp {
     pub piece_name_input: String,
     pub saved_pieces: Vec<(String, PathBuf)>,
     pub artwork: Option<ArtworkOverlay>,
+    pub editing_artwork: bool,
+    pub artwork_drag: Option<ArtworkDrag>,
     pub light_mode: bool,
     pub light_canvas: bool,
     pub pencil_smooth_mm: f64,
@@ -923,6 +943,8 @@ impl Default for CadApp {
             piece_name_input: String::new(),
             saved_pieces: templates::list_pieces(),
             artwork: None,
+            editing_artwork: false,
+            artwork_drag: None,
             light_mode: false,
             light_canvas: false,
             pencil_smooth_mm: 0.8,
@@ -2827,19 +2849,66 @@ impl CadApp {
         }
         let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
 
-        // Undo / Redo
+        // Undo / Redo (if actively picking 3D fold order/negative/manual, Ctrl+Z undoes last area pick!)
         if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Z)) {
             if shift {
                 if self.doc.redo() {
                     self.selected.clear();
                     self.draft = None;
                     self.last_paste = None;
+                    self.spatial.ensure_fresh(&self.doc);
+                    self.planar.revision = 0;
+                    self.planar.ensure_updated_with_auto_base(
+                        &self.doc,
+                        self.preferred_base_pt,
+                        self.preferred_base_pt.is_none(),
+                    );
+                    if self.view_mode != ViewMode::Mode2D {
+                        self.ensure_mesh_3d();
+                    }
                     self.status = "Rehacer aplicado.".into();
                 }
+            } else if self.fold_pick_mode == FoldPickMode::FoldOrder && !self.fold_order_pts.is_empty() {
+                self.fold_order_pts.pop();
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+                self.status = format!(
+                    "Orden de doblado: último paso deshecho ({} área(s) en orden).",
+                    self.fold_order_pts.len()
+                );
+            } else if self.fold_pick_mode == FoldPickMode::NegativeFold && !self.negative_fold_pts.is_empty() {
+                self.negative_fold_pts.pop();
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+                self.status = format!(
+                    "Doblado negativo: último paso deshecho ({} área(s)).",
+                    self.negative_fold_pts.len()
+                );
+            } else if self.fold_pick_mode == FoldPickMode::ManualFold && !self.manual_fold_pts.is_empty() {
+                self.manual_fold_pts.pop();
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+                self.status = format!(
+                    "Doblado manual: último paso deshecho ({} área(s)).",
+                    self.manual_fold_pts.len()
+                );
             } else if self.doc.undo() {
                 self.selected.clear();
                 self.draft = None;
                 self.last_paste = None;
+                self.spatial.ensure_fresh(&self.doc);
+                self.planar.revision = 0;
+                self.planar.ensure_updated_with_auto_base(
+                    &self.doc,
+                    self.preferred_base_pt,
+                    self.preferred_base_pt.is_none(),
+                );
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
                 self.status = "Deshacer aplicado.".into();
             }
             return;
@@ -2849,6 +2918,16 @@ impl CadApp {
                 self.selected.clear();
                 self.draft = None;
                 self.last_paste = None;
+                self.spatial.ensure_fresh(&self.doc);
+                self.planar.revision = 0;
+                self.planar.ensure_updated_with_auto_base(
+                    &self.doc,
+                    self.preferred_base_pt,
+                    self.preferred_base_pt.is_none(),
+                );
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
                 self.status = "Rehacer aplicado.".into();
             }
             return;
@@ -8972,10 +9051,14 @@ public class MapiHelper {{\n\
         } else {
             None
         };
-        let artwork_rect = self
-            .artwork
-            .as_ref()
-            .map(|a| (a.center, a.width_mm, a.height_mm));
+        let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
+            center: a.center,
+            width_mm: a.width_mm,
+            height_mm: a.height_mm,
+            rotation_deg: a.rotation_deg,
+            flip_x: a.flip_x,
+            flip_y: a.flip_y,
+        });
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.planar.revision.hash(&mut hasher);
@@ -8986,12 +9069,15 @@ public class MapiHelper {{\n\
         fold_order_ids.hash(&mut hasher);
         negative_ids.hash(&mut hasher);
         manual_ids_vec.hash(&mut hasher);
-        if let Some((c, w, h)) = artwork_rect {
+        if let Some(a) = artwork_xf {
             1u8.hash(&mut hasher);
-            c.x.to_bits().hash(&mut hasher);
-            c.y.to_bits().hash(&mut hasher);
-            w.to_bits().hash(&mut hasher);
-            h.to_bits().hash(&mut hasher);
+            a.center.x.to_bits().hash(&mut hasher);
+            a.center.y.to_bits().hash(&mut hasher);
+            a.width_mm.to_bits().hash(&mut hasher);
+            a.height_mm.to_bits().hash(&mut hasher);
+            a.rotation_deg.to_bits().hash(&mut hasher);
+            a.flip_x.hash(&mut hasher);
+            a.flip_y.hash(&mut hasher);
         } else {
             0u8.hash(&mut hasher);
         }
@@ -9008,7 +9094,7 @@ public class MapiHelper {{\n\
                     fold_order: &fold_order_ids,
                     negative_faces: &negative_ids,
                     manual_faces: manual_ids_vec.as_deref(),
-                    artwork_rect,
+                    artwork: artwork_xf,
                 },
             );
             self.mesh_3d_key = key;
@@ -9108,15 +9194,27 @@ public class MapiHelper {{\n\
                 return;
             }
         };
-        let size = [img.width() as usize, img.height() as usize];
-        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+        let orig_w = img.width() as usize;
+        let orig_h = img.height() as usize;
+        // Pad with a 1px transparent border so UVs outside [0, 1] on the 3D mesh clamp to transparent
+        // (showing the cardboard underneath instead of smearing border pixels).
+        let pad_w = orig_w + 2;
+        let pad_h = orig_h + 2;
+        let mut padded = vec![0u8; pad_w * pad_h * 4];
+        let raw = img.as_raw();
+        for y in 0..orig_h {
+            let src_off = y * orig_w * 4;
+            let dst_off = ((y + 1) * pad_w + 1) * 4;
+            padded[dst_off..dst_off + orig_w * 4].copy_from_slice(&raw[src_off..src_off + orig_w * 4]);
+        }
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([pad_w, pad_h], &padded);
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("imagen")
             .to_string();
         let tex = ctx.load_texture(&name, color_img, egui::TextureOptions::LINEAR);
-        let aspect = (size[0].max(1) as f64) / (size[1].max(1) as f64);
+        let aspect = (orig_w.max(1) as f64) / (orig_h.max(1) as f64);
         let (center, target_w) = if let Some((a, b)) = self.planar.bbox {
             (
                 Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
@@ -9130,10 +9228,16 @@ public class MapiHelper {{\n\
             center,
             width_mm: target_w,
             height_mm: target_w / aspect,
-            opacity: 0.45,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            multiply: false,
+            opacity: 0.55,
             visible: true,
             name: name.clone(),
         });
+        self.editing_artwork = true;
+        self.artwork_drag = None;
         self.status = format!("Imagen '{name}' colocada sobre el lienzo.");
     }
 
@@ -13952,8 +14056,14 @@ impl eframe::App for CadApp {
 
                             ui.separator();
 
-                            // 1. Seleccionar orden de doblado
+                            // 1. Seleccionar orden de doblado (al entrar resetea a 0 la animación pre-existente)
+                            //    Incluye sus sub-herramientas: Doblado negativo y Reset.
                             let ord_active = self.fold_pick_mode == FoldPickMode::FoldOrder;
+                            let neg_active = self.fold_pick_mode == FoldPickMode::NegativeFold;
+                            let ord_group_open = ord_active
+                                || neg_active
+                                || !self.fold_order_pts.is_empty()
+                                || !self.negative_fold_pts.is_empty();
                             let ord_lbl = if self.fold_order_pts.is_empty() {
                                 if ord_active { "Pincha áreas (orden)..." } else { "Orden de doblado" }.to_string()
                             } else {
@@ -13967,41 +14077,47 @@ impl eframe::App for CadApp {
                                     self.picking_base = false;
                                     self.picking_support = false;
                                     self.parts.picking_face = false;
+                                    self.editing_artwork = false;
+                                    self.fold_progress = 0.0;
+                                    self.fold_animating = false;
                                     self.fold_pick_mode = FoldPickMode::FoldOrder;
-                                    self.status = "Orden de doblado: pincha en el troquel (2D o 3D) el orden en que deben doblarse las áreas.".into();
+                                    if self.view_mode != ViewMode::Mode2D {
+                                        self.ensure_mesh_3d();
+                                    }
+                                    self.status = "Orden de doblado (animación a 0%): pincha en el troquel (2D o 3D) el orden de doblado.".into();
                                 }
                             }
-                            if !self.fold_order_pts.is_empty()
-                                && opt_action_btn(ui, "× Orden", Color32::from_rgb(0x64, 0x74, 0x8b))
-                            {
-                                self.fold_order_pts.clear();
-                                self.status = "Orden de doblado restablecido (simultáneo).".into();
-                            }
-
-                            // 2. Doblado negativo
-                            let neg_active = self.fold_pick_mode == FoldPickMode::NegativeFold;
-                            let neg_lbl = if self.negative_fold_pts.is_empty() {
-                                if neg_active { "Pincha área (−)..." } else { "Doblado negativo" }.to_string()
-                            } else {
-                                format!("Doblado negativo ({})", self.negative_fold_pts.len())
-                            };
-                            if opt_mode_btn(ui, &neg_lbl, neg_active, Color32::from_rgb(0xea, 0x58, 0x0c)) {
-                                if neg_active {
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.status = "Selección de doblado negativo desactivada.".into();
+                            if ord_group_open {
+                                // Sub-herramienta de Orden de doblado: Doblado negativo
+                                let neg_lbl = if self.negative_fold_pts.is_empty() {
+                                    if neg_active { "Pincha área (−)..." } else { "Doblado negativo" }.to_string()
                                 } else {
-                                    self.picking_base = false;
-                                    self.picking_support = false;
-                                    self.parts.picking_face = false;
-                                    self.fold_pick_mode = FoldPickMode::NegativeFold;
-                                    self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
+                                    format!("Doblado negativo ({})", self.negative_fold_pts.len())
+                                };
+                                if opt_mode_btn(ui, &neg_lbl, neg_active, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                    if neg_active {
+                                        self.fold_pick_mode = FoldPickMode::FoldOrder;
+                                        self.status = "Vuelta a Orden de doblado.".into();
+                                    } else {
+                                        self.picking_base = false;
+                                        self.picking_support = false;
+                                        self.parts.picking_face = false;
+                                        self.editing_artwork = false;
+                                        self.fold_pick_mode = FoldPickMode::NegativeFold;
+                                        self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
+                                    }
                                 }
-                            }
-                            if !self.negative_fold_pts.is_empty()
-                                && opt_action_btn(ui, "× Neg.", Color32::from_rgb(0x64, 0x74, 0x8b))
-                            {
-                                self.negative_fold_pts.clear();
-                                self.status = "Doblados negativos limpiados.".into();
+                                // Sub-herramienta de Orden de doblado: Reset
+                                if opt_action_btn(ui, "Reset", Color32::from_rgb(0xef, 0x44, 0x44)) {
+                                    self.fold_order_pts.clear();
+                                    self.negative_fold_pts.clear();
+                                    self.fold_progress = 0.0;
+                                    self.fold_animating = false;
+                                    if self.view_mode != ViewMode::Mode2D {
+                                        self.ensure_mesh_3d();
+                                    }
+                                    self.status = "Orden de doblado y doblados negativos reseteados a 0%.".into();
+                                }
                             }
 
                             // 3. Doblado manual (solo se doblan las áreas seleccionadas)
@@ -14084,7 +14200,7 @@ impl eframe::App for CadApp {
 
                             ui.separator();
 
-                            // 6. Añadir textura (imagen sobre el troquel visible en 3D) + sub-botón "Ocultar en el 2D"
+                            // 6. Añadir textura (imagen sobre el troquel visible en 3D) + controles de ajuste y Multiplicar
                             if opt_action_btn(ui, "Añadir textura", Color32::from_rgb(0x7c, 0x3a, 0xed)) {
                                 self.action_load_artwork(ctx);
                                 if self.artwork.is_some() && self.view_mode == ViewMode::Mode2D {
@@ -14092,6 +14208,53 @@ impl eframe::App for CadApp {
                                 }
                             }
                             if let Some(art) = &mut self.artwork {
+                                if opt_mode_btn(
+                                    ui,
+                                    "Ajustar",
+                                    self.editing_artwork,
+                                    Color32::from_rgb(0x93, 0x33, 0xea),
+                                ) {
+                                    self.editing_artwork = !self.editing_artwork;
+                                    if self.editing_artwork {
+                                        self.picking_base = false;
+                                        self.picking_support = false;
+                                        self.fold_pick_mode = FoldPickMode::None;
+                                        self.parts.picking_face = false;
+                                        art.visible = true;
+                                        self.status = "Ajustar textura: arrastra interior (mover), esquinas (escalar) o tirador superior (girar).".into();
+                                    } else {
+                                        self.artwork_drag = None;
+                                    }
+                                }
+                                if opt_action_btn(ui, "↺ -90°", Color32::from_rgb(0x47, 0x55, 0x69)) {
+                                    art.rotation_deg = (art.rotation_deg + 90.0) % 360.0;
+                                    self.status = format!("Textura girada a {:.0}°.", art.rotation_deg);
+                                }
+                                if opt_action_btn(ui, "↻ +90°", Color32::from_rgb(0x47, 0x55, 0x69)) {
+                                    art.rotation_deg = (art.rotation_deg - 90.0) % 360.0;
+                                    self.status = format!("Textura girada a {:.0}°.", art.rotation_deg);
+                                }
+                                if opt_mode_btn(ui, "⇄ Esp. H", art.flip_x, Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                    art.flip_x = !art.flip_x;
+                                    self.status = if art.flip_x { "Textura espejada horizontalmente.".into() } else { "Espejo horizontal desactivado.".into() };
+                                }
+                                if opt_mode_btn(ui, "⇅ Esp. V", art.flip_y, Color32::from_rgb(0x0d, 0x94, 0x88)) {
+                                    art.flip_y = !art.flip_y;
+                                    self.status = if art.flip_y { "Textura espejada verticalmente.".into() } else { "Espejo vertical desactivado.".into() };
+                                }
+                                if opt_mode_btn(
+                                    ui,
+                                    "Multiplicar",
+                                    art.multiply,
+                                    Color32::from_rgb(0xb4, 0x53, 0x09),
+                                ) {
+                                    art.multiply = !art.multiply;
+                                    self.status = if art.multiply {
+                                        "Textura en modo Multiplicar (sobre-impresa encima del cartón).".into()
+                                    } else {
+                                        "Textura en modo opaco normal.".into()
+                                    };
+                                }
                                 let hidden_2d = !art.visible;
                                 if opt_mode_btn(
                                     ui,
@@ -14100,6 +14263,9 @@ impl eframe::App for CadApp {
                                     Color32::from_rgb(0x4f, 0x46, 0xe5),
                                 ) {
                                     art.visible = !art.visible;
+                                    if !art.visible {
+                                        self.artwork_drag = None;
+                                    }
                                     self.status = if art.visible {
                                         "Textura visible en 2D y 3D.".into()
                                     } else {
@@ -14108,6 +14274,8 @@ impl eframe::App for CadApp {
                                 }
                                 if opt_action_btn(ui, "× Textura", Color32::from_rgb(0xef, 0x44, 0x44)) {
                                     self.artwork = None;
+                                    self.editing_artwork = false;
+                                    self.artwork_drag = None;
                                     self.status = "Textura 3D eliminada.".into();
                                 }
                             }
@@ -14427,7 +14595,7 @@ impl eframe::App for CadApp {
             .and_then(|id| self.planar.faces.get(id))
             .map(|f| f.label.clone());
         let pick_banner_3d = self.current_3d_pick_banner();
-        let exterior_tex_3d = self.artwork.as_ref().map(|a| a.texture.id());
+        let exterior_tex_3d = self.artwork.as_ref().map(|a| (a.texture.id(), a.multiply));
         let mut picked_3d_face: Option<usize> = None;
         self.mouse_over_3d = false;
 
@@ -15769,6 +15937,105 @@ impl eframe::App for CadApp {
                     }
                 }
 
+                // Interactive 2D Artwork / Texture transform handles (Move, Scale corners, Rotate)
+                let mut artwork_handle_active = self.artwork_drag.is_some();
+                if self.editing_artwork
+                    && !self.any_face_pick_active()
+                    && !is_ruler_drag
+                    && !transform_handle_active
+                    && !spline_handle_active
+                    && self.artwork.as_ref().map_or(false, |a| a.visible)
+                {
+                    let pointer_now = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .or(self.last_screen_mouse);
+                    if self.artwork_drag.is_none() {
+                        if let (Some(sp), Some(art)) = (pointer_now, &self.artwork) {
+                            let rot_s = self.cam.world_to_screen(canvas_rect, art.rotate_handle_world(self.cam.zoom));
+                            let corners_w = art.world_corners();
+                            let corners_s: [Pos2; 4] = [
+                                self.cam.world_to_screen(canvas_rect, corners_w[0]),
+                                self.cam.world_to_screen(canvas_rect, corners_w[1]),
+                                self.cam.world_to_screen(canvas_rect, corners_w[2]),
+                                self.cam.world_to_screen(canvas_rect, corners_w[3]),
+                            ];
+                            let hit_rot = sp.distance(rot_s) <= 11.0;
+                            let hit_corner = (0..4).find(|&i| sp.distance(corners_s[i]) <= 10.0);
+                            let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                            let hit_inside = art.contains_world(w_pt);
+
+                            if hit_rot {
+                                ctx.set_cursor_icon(CursorIcon::Alias);
+                            } else if hit_corner.is_some() {
+                                ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+                            } else if hit_inside && response.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::Move);
+                            }
+
+                            if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                                if hit_rot {
+                                    let ang = (w_pt.y - art.center.y).atan2(w_pt.x - art.center.x).to_degrees();
+                                    self.artwork_drag = Some(ArtworkDrag::Rotate {
+                                        start_angle_deg: ang,
+                                        orig_rot_deg: art.rotation_deg,
+                                    });
+                                    artwork_handle_active = true;
+                                } else if let Some(ci) = hit_corner {
+                                    let opp = (ci + 2) % 4;
+                                    let anchor = corners_w[opp];
+                                    let orig_diag = corners_w[ci].dist(anchor).max(1.0);
+                                    self.artwork_drag = Some(ArtworkDrag::ScaleCorner {
+                                        anchor_world: anchor,
+                                        orig_w: art.width_mm,
+                                        orig_h: art.height_mm,
+                                        orig_diag,
+                                    });
+                                    artwork_handle_active = true;
+                                } else if hit_inside {
+                                    self.artwork_drag = Some(ArtworkDrag::Move {
+                                        start_world: w_pt,
+                                        orig_center: art.center,
+                                    });
+                                    artwork_handle_active = true;
+                                }
+                            }
+                        }
+                    } else if let Some(drag) = self.artwork_drag {
+                        artwork_handle_active = true;
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                        if ctx.input(|i| i.pointer.primary_down()) {
+                            if let (Some(sp), Some(art)) = (pointer_now, &mut self.artwork) {
+                                let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                match drag {
+                                    ArtworkDrag::Move { start_world, orig_center } => {
+                                        art.center = orig_center + (w_pt - start_world);
+                                    }
+                                    ArtworkDrag::ScaleCorner { anchor_world, orig_w, orig_h, orig_diag } => {
+                                        let new_diag = w_pt.dist(anchor_world).max(10.0);
+                                        let ratio = (new_diag / orig_diag).clamp(0.05, 20.0);
+                                        art.width_mm = (orig_w * ratio).clamp(5.0, 6000.0);
+                                        art.height_mm = (orig_h * ratio).clamp(5.0, 6000.0);
+                                        art.center = (anchor_world + w_pt) * 0.5;
+                                    }
+                                    ArtworkDrag::Rotate { start_angle_deg, orig_rot_deg } => {
+                                        let cur_ang = (w_pt.y - art.center.y).atan2(w_pt.x - art.center.x).to_degrees();
+                                        let mut next = orig_rot_deg + (cur_ang - start_angle_deg);
+                                        if shift {
+                                            next = (next / 15.0).round() * 15.0;
+                                        }
+                                        art.rotation_deg = next;
+                                    }
+                                }
+                                if self.view_mode != ViewMode::Mode2D {
+                                    self.ensure_mesh_3d();
+                                }
+                            }
+                        } else {
+                            self.artwork_drag = None;
+                        }
+                    }
+                }
+
                 // Instant Primary Click:
                 // - Non-marquee tools (Line, Rect, Circle, Parallel, Mirror, Array, etc.) fire on mouse-down
                 //   so tiny 2px mouse movements NEVER swallow a click!
@@ -15778,6 +16045,7 @@ impl eframe::App for CadApp {
                     && !is_ruler_drag
                     && !transform_handle_active
                     && !spline_handle_active
+                    && !artwork_handle_active
                     && !is_pen_active
                     && !pencil_active
                     && ctx.input(|i| i.pointer.primary_pressed());
@@ -15785,6 +16053,7 @@ impl eframe::App for CadApp {
                     || is_ruler_drag
                     || transform_handle_active
                     || spline_handle_active
+                    || artwork_handle_active
                     || is_pen_active
                     || pencil_active
                 {
@@ -15891,6 +16160,9 @@ impl eframe::App for CadApp {
                 );
                 if let Some(art) = &self.artwork {
                     renderer_2d::draw_artwork_overlay(&painter, canvas_rect, &self.cam, art);
+                    if self.editing_artwork && !self.any_face_pick_active() {
+                        renderer_2d::draw_artwork_handles(&painter, canvas_rect, &self.cam, art);
+                    }
                 }
                 let explicit_support_id = self.explicit_support_face_id();
                 let hovered_pick_face_id = if (self.picking_support
@@ -16721,7 +16993,9 @@ impl CadApp {
         };
         match self.library.load_document(entry_idx) {
             Ok(new_doc) => {
-                self.doc.push_undo();
+                if !self.doc.segments.is_empty() {
+                    self.doc.push_undo();
+                }
                 self.doc.segments = new_doc.segments;
                 self.doc.guides = new_doc.guides;
                 self.doc.bezier_paths = new_doc.bezier_paths;

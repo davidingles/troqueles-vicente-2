@@ -25,6 +25,7 @@ pub struct Camera3D {
     pub distance: f64, // mm from target
     pub target: Vec3,
     pub auto_fitted: bool,
+    pub orthographic: bool,
 }
 
 impl Default for Camera3D {
@@ -35,6 +36,7 @@ impl Default for Camera3D {
             distance: 320.0,
             target: Vec3::ZERO,
             auto_fitted: false,
+            orthographic: false,
         }
     }
 }
@@ -62,16 +64,247 @@ impl Camera3D {
     fn project(&self, p: Vec3, rect: Rect, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Option<(Pos2, f64)> {
         let rel = p - eye;
         let z = rel.dot(forward);
-        if z < 2.0 {
-            return None;
-        }
-        let x = rel.dot(right);
-        let y = rel.dot(up);
         let focal = (rect.height().min(rect.width()) as f64) * 1.15;
-        let sx = rect.center().x + ((x / z) * focal) as f32;
-        let sy = rect.center().y - ((y / z) * focal) as f32;
-        Some((Pos2::new(sx, sy), z))
+        if self.orthographic {
+            let x = rel.dot(right);
+            let y = rel.dot(up);
+            let scale = focal / self.distance.max(20.0);
+            let sx = rect.center().x + (x * scale) as f32;
+            let sy = rect.center().y - (y * scale) as f32;
+            Some((Pos2::new(sx, sy), z))
+        } else {
+            if z < 2.0 {
+                return None;
+            }
+            let x = rel.dot(right);
+            let y = rel.dot(up);
+            let sx = rect.center().x + ((x / z) * focal) as f32;
+            let sy = rect.center().y - ((y / z) * focal) as f32;
+            Some((Pos2::new(sx, sy), z))
+        }
     }
+}
+
+/// Interactive top-right 3D Axis Gizmo (like Blender) + Orthographic/Perspective & Isometric buttons.
+/// Returns `true` if the pointer is interacting with the gizmo overlay (to block canvas orbit/pick).
+fn draw_3d_axis_gizmo(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    cam: &mut Camera3D,
+    light_canvas: bool,
+) -> bool {
+    let radius = 32.0_f32;
+    let center = Pos2::new(rect.max.x - radius - 14.0, rect.min.y + radius + 14.0);
+    let gizmo_circle_rect = Rect::from_center_size(center, egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 4.0));
+    let btn_y = center.y + radius + 8.0;
+    let btn_w = 34.0_f32;
+    let btn_h = 20.0_f32;
+    let proj_rect = Rect::from_min_size(Pos2::new(center.x - btn_w - 2.0, btn_y), egui::vec2(btn_w, btn_h));
+    let iso_rect = Rect::from_min_size(Pos2::new(center.x + 2.0, btn_y), egui::vec2(btn_w, btn_h));
+    let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect);
+
+    let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    let pointer_in_gizmo = hover_pos.map_or(false, |p| full_gizmo_rect.contains(p));
+    let primary_clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
+
+    let disc_bg = if light_canvas {
+        Color32::from_rgba_unmultiplied(0xe2, 0xe8, 0xf0, 215)
+    } else {
+        Color32::from_rgba_unmultiplied(0x14, 0x1b, 0x26, 215)
+    };
+    let disc_border = if light_canvas {
+        Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 170)
+    } else {
+        Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 150)
+    };
+    painter.circle_filled(center, radius, disc_bg);
+    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, disc_border));
+
+    let (_, right, up, forward) = cam.basis();
+    let arm = radius * 0.66;
+
+    struct AxisNode {
+        label: &'static str,
+        dir: Vec3,
+        pos: Pos2,
+        depth: f64,
+        color: Color32,
+        positive: bool,
+        target_yaw: f64,
+        target_pitch: f64,
+    }
+
+    let pi = std::f64::consts::PI;
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let specs: [(&str, Vec3, Color32, bool, f64, f64); 6] = [
+        ("X", Vec3::new(1.0, 0.0, 0.0), Color32::from_rgb(0xef, 0x44, 0x44), true, 0.0, 0.0),
+        ("-X", Vec3::new(-1.0, 0.0, 0.0), Color32::from_rgb(0x99, 0x1b, 0x1b), false, pi, 0.0),
+        ("Y", Vec3::new(0.0, 1.0, 0.0), Color32::from_rgb(0x22, 0xc5, 0x5e), true, half_pi, 0.0),
+        ("-Y", Vec3::new(0.0, -1.0, 0.0), Color32::from_rgb(0x16, 0x65, 0x34), false, -half_pi, 0.0),
+        ("Z", Vec3::new(0.0, 0.0, 1.0), Color32::from_rgb(0x38, 0xbd, 0xf8), true, -half_pi, 1.49),
+        ("-Z", Vec3::new(0.0, 0.0, -1.0), Color32::from_rgb(0x03, 0x69, 0xa1), false, -half_pi, -1.44),
+    ];
+
+    let mut nodes: Vec<AxisNode> = specs
+        .into_iter()
+        .map(|(label, dir, color, positive, target_yaw, target_pitch)| {
+            let sx = dir.dot(right) as f32;
+            let sy = dir.dot(up) as f32;
+            let depth = dir.dot(forward); // smaller = closer to camera
+            let pos = Pos2::new(center.x + sx * arm, center.y - sy * arm);
+            AxisNode {
+                label,
+                dir,
+                pos,
+                depth,
+                color,
+                positive,
+                target_yaw,
+                target_pitch,
+            }
+        })
+        .collect();
+
+    // Sort far-to-near (largest forward dot first)
+    nodes.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Find hovered axis node (front-most first)
+    let mut hovered_idx: Option<usize> = None;
+    if let Some(hp) = hover_pos {
+        for (idx, n) in nodes.iter().enumerate().rev() {
+            let r = if n.positive { 9.0_f32 } else { 6.5_f32 };
+            if hp.distance(n.pos) <= r + 2.0 {
+                hovered_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    for (idx, n) in nodes.iter().enumerate() {
+        let is_hov = hovered_idx == Some(idx);
+        if n.positive {
+            painter.line_segment([center, n.pos], Stroke::new(2.2_f32, n.color));
+        }
+        let r = if n.positive {
+            if is_hov { 9.5_f32 } else { 8.2_f32 }
+        } else if is_hov {
+            7.5_f32
+        } else {
+            5.8_f32
+        };
+        painter.circle_filled(n.pos, r, n.color);
+        if is_hov {
+            painter.circle_stroke(n.pos, r + 1.0, Stroke::new(1.4_f32, Color32::WHITE));
+        }
+        if n.positive || is_hov {
+            painter.text(
+                n.pos,
+                Align2::CENTER_CENTER,
+                n.label,
+                FontId::proportional(if n.positive { 9.5 } else { 8.0 }),
+                Color32::WHITE,
+            );
+        }
+        let _ = n.dir;
+    }
+
+    // Center hub dot
+    painter.circle_filled(center, 3.2, Color32::from_rgb(0x38, 0xbd, 0xf8));
+
+    if primary_clicked {
+        if let Some(idx) = hovered_idx {
+            let n = &nodes[idx];
+            cam.yaw = n.target_yaw;
+            cam.pitch = n.target_pitch;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Perspective / Orthographic toggle button
+    let proj_hov = hover_pos.map_or(false, |p| proj_rect.contains(p));
+    let proj_bg = if cam.orthographic {
+        Color32::from_rgb(0x02, 0x84, 0xc7)
+    } else if proj_hov {
+        Color32::from_rgb(0x33, 0x41, 0x55)
+    } else {
+        disc_bg
+    };
+    painter.rect_filled(proj_rect, 4.0, proj_bg);
+    painter.rect_stroke(
+        proj_rect,
+        4.0,
+        Stroke::new(
+            1.0_f32,
+            if cam.orthographic || proj_hov {
+                Color32::from_rgb(0x38, 0xbd, 0xf8)
+            } else {
+                disc_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        proj_rect.center(),
+        Align2::CENTER_CENTER,
+        if cam.orthographic { "Orto" } else { "Persp" },
+        FontId::proportional(9.5),
+        if cam.orthographic || !light_canvas {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        },
+    );
+    if primary_clicked && proj_hov {
+        cam.orthographic = !cam.orthographic;
+        ui.ctx().request_repaint();
+    }
+
+    // Isometric reset button
+    let iso_hov = hover_pos.map_or(false, |p| iso_rect.contains(p));
+    painter.rect_filled(
+        iso_rect,
+        4.0,
+        if iso_hov {
+            Color32::from_rgb(0x33, 0x41, 0x55)
+        } else {
+            disc_bg
+        },
+    );
+    painter.rect_stroke(
+        iso_rect,
+        4.0,
+        Stroke::new(
+            1.0_f32,
+            if iso_hov {
+                Color32::from_rgb(0x81, 0x8c, 0xf8)
+            } else {
+                disc_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        iso_rect.center(),
+        Align2::CENTER_CENTER,
+        "Iso",
+        FontId::proportional(9.5),
+        if !light_canvas || iso_hov {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        },
+    );
+    if primary_clicked && iso_hov {
+        cam.yaw = -0.68;
+        cam.pitch = 0.56;
+        ui.ctx().request_repaint();
+    }
+
+    if pointer_in_gizmo {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    pointer_in_gizmo
 }
 
 fn shade_color(base: [u8; 3], normal: Vec3, view_dir: Vec3) -> Color32 {
@@ -162,7 +395,7 @@ pub fn show_3d_viewport(
     fold_anim_dir: &mut f64,
     light_canvas: bool,
     wireframe: bool,
-    exterior_texture: Option<egui::TextureId>,
+    exterior_texture: Option<(egui::TextureId, bool)>,
     pick_banner: Option<&str>,
     support_label: Option<&str>,
 ) -> Viewport3DResult {
@@ -177,11 +410,16 @@ pub fn show_3d_viewport(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(total_avail.x, canvas_height), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
+    let hover_pos_now = ui.ctx().input(|i| i.pointer.hover_pos());
     result.hovered_canvas = response.hovered()
-        || ui
-            .ctx()
-            .input(|i| i.pointer.hover_pos())
-            .map_or(false, |p| rect.contains(p));
+        || hover_pos_now.map_or(false, |p| rect.contains(p));
+
+    // Check if pointer is over the top-right 3D axis gizmo so clicks on gizmo don't orbit/pick
+    let gizmo_guard_rect = Rect::from_min_max(
+        Pos2::new(rect.max.x - 86.0, rect.min.y + 4.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 114.0),
+    );
+    let over_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p));
 
     // Studio background matching 2D canvas (black or white)
     painter.rect_filled(
@@ -199,12 +437,12 @@ pub fn show_3d_viewport(
     }
 
     // Orbit (Left Drag)
-    if response.dragged_by(egui::PointerButton::Primary) {
+    if !over_gizmo && response.dragged_by(egui::PointerButton::Primary) {
         let d = response.drag_delta();
         cam.yaw -= (d.x as f64) * 0.008;
         cam.pitch = (cam.pitch + (d.y as f64) * 0.007).clamp(-1.45, 1.50);
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    } else if response.hovered() {
+    } else if !over_gizmo && response.hovered() {
         ui.ctx().set_cursor_icon(if picking_any {
             CursorIcon::PointingHand
         } else {
@@ -338,7 +576,7 @@ pub fn show_3d_viewport(
 
         // 3D face hover/click picking when any 3D pick mode is active
         let mut hovered_face_id: Option<usize> = None;
-        if picking_any {
+        if picking_any && !over_gizmo {
             let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
             if let Some(mp) = hover_pos {
                 for t in draw_list.iter().rev() {
@@ -416,35 +654,47 @@ pub fn show_3d_viewport(
             };
 
             for t in &draw_list {
-                let use_tex = if t.is_exterior { exterior_texture } else { None };
-                let target_tex = use_tex.unwrap_or_default();
-                if target_tex != cur_tex {
-                    flush(&painter, &mut gpu_mesh, target_tex);
-                    cur_tex = target_tex;
-                }
-
-                let base_col = if use_tex.is_some() { t.tex_tint } else { t.col };
-                let col = if hovered_face_id == Some(t.face_id) {
-                    Color32::from_rgb(
-                        ((base_col.r() as u16 + 110) / 2).min(255) as u8,
-                        ((base_col.g() as u16 + 120) / 2).min(255) as u8,
-                        ((base_col.b() as u16 + 255) / 2).min(255) as u8,
-                    )
-                } else {
-                    base_col
+                let apply_hover = |c: Color32| -> Color32 {
+                    if hovered_face_id == Some(t.face_id) {
+                        Color32::from_rgb(
+                            ((c.r() as u16 + 110) / 2).min(255) as u8,
+                            ((c.g() as u16 + 120) / 2).min(255) as u8,
+                            ((c.b() as u16 + 255) / 2).min(255) as u8,
+                        )
+                    } else {
+                        c
+                    }
                 };
 
-                let base_idx = gpu_mesh.vertices.len() as u32;
-                if use_tex.is_some() {
-                    gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pa, uv: t.uv_a, color: col });
-                    gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pb, uv: t.uv_b, color: col });
-                    gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pc, uv: t.uv_c, color: col });
-                } else {
-                    gpu_mesh.colored_vertex(t.pa, col);
-                    gpu_mesh.colored_vertex(t.pb, col);
-                    gpu_mesh.colored_vertex(t.pc, col);
+                // 1. Always render cardboard base triangle (visible behind transparent PNG / outside UV bounds)
+                let base_tex = egui::TextureId::default();
+                if base_tex != cur_tex {
+                    flush(&painter, &mut gpu_mesh, base_tex);
+                    cur_tex = base_tex;
                 }
+                let solid_col = apply_hover(t.col);
+                let base_idx = gpu_mesh.vertices.len() as u32;
+                gpu_mesh.colored_vertex(t.pa, solid_col);
+                gpu_mesh.colored_vertex(t.pb, solid_col);
+                gpu_mesh.colored_vertex(t.pc, solid_col);
                 gpu_mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
+
+                // 2. If exterior & texture active, overlay textured triangle right on top!
+                //    In multiply mode, tint by the cardboard's shaded color (`t.col`) for authentic overprint.
+                if t.is_exterior {
+                    if let Some((tex_id, multiply)) = exterior_texture {
+                        if tex_id != cur_tex {
+                            flush(&painter, &mut gpu_mesh, tex_id);
+                            cur_tex = tex_id;
+                        }
+                        let tex_col = apply_hover(if multiply { t.col } else { t.tex_tint });
+                        let tidx = gpu_mesh.vertices.len() as u32;
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pa, uv: t.uv_a, color: tex_col });
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pb, uv: t.uv_b, color: tex_col });
+                        gpu_mesh.vertices.push(egui::epaint::Vertex { pos: t.pc, uv: t.uv_c, color: tex_col });
+                        gpu_mesh.add_triangle(tidx, tidx + 1, tidx + 2);
+                    }
+                }
             }
             if !gpu_mesh.indices.is_empty() {
                 painter.add(egui::Shape::mesh(gpu_mesh));
@@ -467,7 +717,9 @@ pub fn show_3d_viewport(
         }
     }
 
-    // 4. Clean 3D HUD overlay
+    // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo
+    let _ = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas);
+
     let badge_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0);
     painter.text(
         badge_pos,

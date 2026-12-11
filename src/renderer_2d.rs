@@ -228,9 +228,50 @@ pub struct ArtworkOverlay {
     pub center: Vec2,
     pub width_mm: f64,
     pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub multiply: bool,
     pub opacity: f32,
     pub visible: bool,
     pub name: String,
+}
+
+impl ArtworkOverlay {
+    /// Returns the 4 world-space corners `[TL, TR, BR, BL]` of the rotated artwork rectangle.
+    pub fn world_corners(&self) -> [Vec2; 4] {
+        let hw = self.width_mm * 0.5;
+        let hh = self.height_mm * 0.5;
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        let xform = |lx: f64, ly: f64| -> Vec2 {
+            Vec2::new(
+                self.center.x + lx * c - ly * s,
+                self.center.y + lx * s + ly * c,
+            )
+        };
+        [
+            xform(-hw, hh),  // TL
+            xform(hw, hh),   // TR
+            xform(hw, -hh),  // BR
+            xform(-hw, -hh), // BL
+        ]
+    }
+
+    /// World-space position of the top rotation handle above the artwork rectangle.
+    pub fn rotate_handle_world(&self, zoom: f64) -> Vec2 {
+        let hh = self.height_mm * 0.5 + 22.0 / zoom.max(0.05);
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        Vec2::new(self.center.x - hh * s, self.center.y + hh * c)
+    }
+
+    /// True if world point `p` lies inside the rotated artwork rectangle.
+    pub fn contains_world(&self, p: Vec2) -> bool {
+        let d = p - self.center;
+        let (s, c) = (-self.rotation_deg).to_radians().sin_cos();
+        let lx = d.x * c - d.y * s;
+        let ly = d.x * s + d.y * c;
+        lx.abs() <= self.width_mm * 0.5 && ly.abs() <= self.height_mm * 0.5
+    }
 }
 
 pub fn draw_artwork_overlay(
@@ -247,18 +288,72 @@ pub fn draw_artwork_overlay(
         canvas_rect.max,
     );
     let p = painter.with_clip_rect(draw_rect);
-    let hw = art.width_mm * 0.5;
-    let hh = art.height_mm * 0.5;
-    let tl = cam.world_to_screen(canvas_rect, Vec2::new(art.center.x - hw, art.center.y + hh));
-    let br = cam.world_to_screen(canvas_rect, Vec2::new(art.center.x + hw, art.center.y - hh));
-    let img_rect = Rect::from_min_max(tl, br);
+    let corners = art.world_corners();
+    let sc: [Pos2; 4] = [
+        cam.world_to_screen(canvas_rect, corners[0]),
+        cam.world_to_screen(canvas_rect, corners[1]),
+        cam.world_to_screen(canvas_rect, corners[2]),
+        cam.world_to_screen(canvas_rect, corners[3]),
+    ];
+    let (u0, u1) = if art.flip_x { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
+    let (v0, v1) = if art.flip_y { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
     let alpha = (art.opacity.clamp(0.05, 1.0) * 255.0) as u8;
-    p.image(
-        art.texture.id(),
-        img_rect,
-        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+    let tint = if art.multiply {
+        // Warm kraft preview tint in 2D when Multiply overprint is active
+        Color32::from_rgba_unmultiplied(212, 178, 134, alpha)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+    };
+    let mut mesh = egui::Mesh::with_texture(art.texture.id());
+    mesh.vertices.push(egui::epaint::Vertex { pos: sc[0], uv: Pos2::new(u0, v0), color: tint });
+    mesh.vertices.push(egui::epaint::Vertex { pos: sc[1], uv: Pos2::new(u1, v0), color: tint });
+    mesh.vertices.push(egui::epaint::Vertex { pos: sc[2], uv: Pos2::new(u1, v1), color: tint });
+    mesh.vertices.push(egui::epaint::Vertex { pos: sc[3], uv: Pos2::new(u0, v1), color: tint });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Draws interactive 2D canvas handles (border, 4 corner scale squares, and top rotation knob)
+/// to move, scale, and rotate the texture directly over the dieline.
+pub fn draw_artwork_handles(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    art: &ArtworkOverlay,
+) {
+    if !art.visible {
+        return;
+    }
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
     );
+    let p = painter.with_clip_rect(draw_rect);
+    let corners = art.world_corners();
+    let sc: [Pos2; 4] = [
+        cam.world_to_screen(canvas_rect, corners[0]),
+        cam.world_to_screen(canvas_rect, corners[1]),
+        cam.world_to_screen(canvas_rect, corners[2]),
+        cam.world_to_screen(canvas_rect, corners[3]),
+    ];
+    let accent = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+    let stroke = Stroke::new(1.5_f32, accent);
+    for i in 0..4 {
+        p.line_segment([sc[i], sc[(i + 1) % 4]], stroke);
+    }
+    // 4 corner scale handles
+    for &pt in &sc {
+        let r = Rect::from_center_size(pt, EguiVec2::splat(9.0));
+        p.rect_filled(r, 1.5, Color32::WHITE);
+        p.rect_stroke(r, 1.5, Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
+    }
+    // Top rotation handle
+    let top_mid = Pos2::new(0.5 * (sc[0].x + sc[1].x), 0.5 * (sc[0].y + sc[1].y));
+    let rot_s = cam.world_to_screen(canvas_rect, art.rotate_handle_world(cam.zoom));
+    p.line_segment([top_mid, rot_s], Stroke::new(1.4_f32, accent));
+    p.circle_filled(rot_s, 6.0, accent);
+    p.circle_stroke(rot_s, 6.0, Stroke::new(1.3_f32, Color32::WHITE));
 }
 
 /// Renders a crisp, auto-fitted 2D vector dieline preview (Cut #005cc5 / Fold #e52222) inside any modal card.
