@@ -395,6 +395,215 @@ impl ArtworkOverlay {
         let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
         self.texture.set(color_img, egui::TextureOptions::LINEAR);
     }
+
+    /// Uploads current `self.pixels` to the GPU texture handle.
+    pub fn upload_pixels(&mut self) {
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
+        self.texture.set(color_img, egui::TextureOptions::LINEAR);
+    }
+
+    fn blend_pixel(&mut self, px: usize, py: usize, rgba: [u8; 4], cov: f64) {
+        if px == 0 || py == 0 || px + 1 >= self.tex_w || py + 1 >= self.tex_h || cov <= 0.0 {
+            return;
+        }
+        let off = (py * self.tex_w + px) * 4;
+        let sa = (rgba[3] as f64 / 255.0) * cov.clamp(0.0, 1.0);
+        let da = self.pixels[off + 3] as f64 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a > 1e-6 {
+            for k in 0..3 {
+                let sc = rgba[k] as f64;
+                let dc = self.pixels[off + k] as f64;
+                let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+                self.pixels[off + k] = oc.round().clamp(0.0, 255.0) as u8;
+            }
+            self.pixels[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// Rasterizes a filled or stroked oval directly onto the texture between two world corners.
+    pub fn paint_oval_world(
+        &mut self,
+        p1_world: Vec2,
+        p2_world: Vec2,
+        rgba: [u8; 4],
+        stroke_mm: f64,
+        filled: bool,
+    ) -> bool {
+        if self.tex_w < 3 || self.tex_h < 3 {
+            return false;
+        }
+        let (ax, ay) = self.world_to_pixel(p1_world);
+        let (bx, by) = self.world_to_pixel(p2_world);
+        let cx = 0.5 * (ax + bx);
+        let cy = 0.5 * (ay + by);
+        let rx = (0.5 * (bx - ax).abs()).max(1.5);
+        let ry = (0.5 * (by - ay).abs()).max(1.5);
+        let px_per_mm = 0.5
+            * ((self.tex_w - 2) as f64 / self.width_mm.max(1.0)
+                + (self.tex_h - 2) as f64 / self.height_mm.max(1.0));
+        let sw = (stroke_mm * px_per_mm).clamp(1.5, 60.0);
+
+        let min_x = ((cx - rx - sw).floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let max_x = ((cx + rx + sw).ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let min_y = ((cy - ry - sw).floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+        let max_y = ((cy + ry + sw).ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+        if min_x > max_x || min_y > max_y {
+            return false;
+        }
+
+        let irx = (rx - sw).max(0.0);
+        let iry = (ry - sw).max(0.0);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let dx = px as f64 + 0.5 - cx;
+                let dy = py as f64 + 0.5 - cy;
+                let d_out = ((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry)).sqrt();
+                if d_out <= 1.0 {
+                    if filled {
+                        self.blend_pixel(px as usize, py as usize, rgba, 1.0);
+                    } else if irx > 0.5 && iry > 0.5 {
+                        let d_in = ((dx / irx) * (dx / irx) + (dy / iry) * (dy / iry)).sqrt();
+                        if d_in >= 1.0 {
+                            self.blend_pixel(px as usize, py as usize, rgba, 1.0);
+                        }
+                    } else {
+                        self.blend_pixel(px as usize, py as usize, rgba, 1.0);
+                    }
+                }
+            }
+        }
+        self.upload_pixels();
+        true
+    }
+
+    /// Rasterizes a filled or stroked rectangle directly onto the texture between two world corners.
+    pub fn paint_rect_world(
+        &mut self,
+        p1_world: Vec2,
+        p2_world: Vec2,
+        rgba: [u8; 4],
+        stroke_mm: f64,
+        filled: bool,
+    ) -> bool {
+        if self.tex_w < 3 || self.tex_h < 3 {
+            return false;
+        }
+        let (ax, ay) = self.world_to_pixel(p1_world);
+        let (bx, by) = self.world_to_pixel(p2_world);
+        let x0 = (ax.min(bx).floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let x1 = (ax.max(bx).ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let y0 = (ay.min(by).floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+        let y1 = (ay.max(by).ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+        if x0 > x1 || y0 > y1 {
+            return false;
+        }
+        let px_per_mm = 0.5
+            * ((self.tex_w - 2) as f64 / self.width_mm.max(1.0)
+                + (self.tex_h - 2) as f64 / self.height_mm.max(1.0));
+        let sw = (stroke_mm * px_per_mm).round().clamp(1.0, 60.0) as i32;
+
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let on_edge = px < x0 + sw || px > x1 - sw || py < y0 + sw || py > y1 - sw;
+                if filled || on_edge {
+                    self.blend_pixel(px as usize, py as usize, rgba, 1.0);
+                }
+            }
+        }
+        self.upload_pixels();
+        true
+    }
+
+    /// Rasterizes crisp bitmap text directly onto the texture at `origin_world` (no vectors created!).
+    pub fn paint_text_world(
+        &mut self,
+        origin_world: Vec2,
+        text: &str,
+        rgba: [u8; 4],
+        height_mm: f64,
+    ) -> bool {
+        if self.tex_w < 3 || self.tex_h < 3 || text.trim().is_empty() {
+            return false;
+        }
+        let (ox, oy) = self.world_to_pixel(origin_world);
+        let px_per_mm = 0.5
+            * ((self.tex_w - 2) as f64 / self.width_mm.max(1.0)
+                + (self.tex_h - 2) as f64 / self.height_mm.max(1.0));
+        let scale = ((height_mm * px_per_mm) / 7.0).round().clamp(2.0, 48.0) as i32;
+        let mut cursor_x = ox.round() as i32;
+        let base_y = (oy.round() as i32) - (7 * scale) / 2;
+
+        for ch in text.chars() {
+            let glyph = bitmap_glyph_5x7(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in 0..5 {
+                    if (bits & (1 << (4 - col))) != 0 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = cursor_x + col * scale + sx;
+                                let py = base_y + (row as i32) * scale + sy;
+                                if px >= 1 && py >= 1 && (px as usize) + 1 < self.tex_w && (py as usize) + 1 < self.tex_h {
+                                    self.blend_pixel(px as usize, py as usize, rgba, 1.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cursor_x += 6 * scale;
+        }
+        self.upload_pixels();
+        true
+    }
+}
+
+/// Compact 5x7 uppercase/numeric bitmap font for rasterizing text onto textures.
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' | 'Á' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' | 'É' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' | 'Í' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' | 'Ñ' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' | 'Ó' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' | 'Ú' | 'Ü' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0b00000],
+        ' ' => [0; 7],
+        _ => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
+    }
 }
 
 pub fn draw_artwork_overlay(

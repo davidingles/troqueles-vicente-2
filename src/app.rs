@@ -82,6 +82,43 @@ pub enum FoldPickMode {
     ManualFold,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintTool {
+    Brush,
+    Marker,
+    Oval,
+    Rect,
+    Text,
+    Eraser,
+}
+
+#[derive(Clone)]
+pub struct ArtworkSnapshot {
+    pub pixels: Vec<u8>,
+    pub base_pixels: Vec<u8>,
+    pub tex_w: usize,
+    pub tex_h: usize,
+    pub center: Vec2,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub multiply: bool,
+    pub opacity: f32,
+    pub visible: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FoldTrack {
+    pub pt: Vec2,
+    pub start_t: f64,
+    pub end_t: f64,
+    pub start_deg: f64,
+    pub end_deg: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ArtworkDrag {
     Move {
@@ -730,6 +767,8 @@ pub struct CadApp {
     pub manual_fold_enabled: bool,
     pub manual_fold_pts: Vec<Vec2>,
     pub base_fold_angles_pts: Vec<(Vec2, f64)>,
+    pub fold_tracks: Vec<FoldTrack>,
+    pub selected_fold_track: Option<usize>,
     pub animation_cleared: bool,
     cached_mesh_3d: FoldedMesh3D,
     mesh_3d_key: u64,
@@ -754,6 +793,7 @@ pub struct CadApp {
     pub piece_name_input: String,
     pub saved_pieces: Vec<(String, PathBuf)>,
     pub artwork: Option<ArtworkOverlay>,
+    pub artwork_undo: Vec<Option<ArtworkSnapshot>>,
     pub editing_artwork: bool,
     pub artwork_drag: Option<ArtworkDrag>,
     pub texture_marker_active: bool,
@@ -761,6 +801,11 @@ pub struct CadApp {
     pub texture_marker_rgb: [u8; 3],
     pub texture_marker_radius_mm: f64,
     pub texture_marker_last_pt: Option<Vec2>,
+    pub paint_tool: PaintTool,
+    pub paint_filled: bool,
+    pub paint_shape_start: Option<Vec2>,
+    pub paint_text_buf: String,
+    pub paint_text_height_mm: f64,
     pub light_mode: bool,
     pub light_canvas: bool,
     pub pencil_smooth_mm: f64,
@@ -947,6 +992,8 @@ impl Default for CadApp {
             manual_fold_enabled: false,
             manual_fold_pts: Vec::new(),
             base_fold_angles_pts: Vec::new(),
+            fold_tracks: Vec::new(),
+            selected_fold_track: None,
             animation_cleared: false,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: u64::MAX,
@@ -969,6 +1016,7 @@ impl Default for CadApp {
             piece_name_input: String::new(),
             saved_pieces: templates::list_pieces(),
             artwork: None,
+            artwork_undo: Vec::new(),
             editing_artwork: false,
             artwork_drag: None,
             texture_marker_active: false,
@@ -976,6 +1024,11 @@ impl Default for CadApp {
             texture_marker_rgb: [0x11, 0x18, 0x27],
             texture_marker_radius_mm: 3.5,
             texture_marker_last_pt: None,
+            paint_tool: PaintTool::Marker,
+            paint_filled: false,
+            paint_shape_start: None,
+            paint_text_buf: "TEXTO".to_string(),
+            paint_text_height_mm: 14.0,
             light_mode: false,
             light_canvas: false,
             pencil_smooth_mm: 0.8,
@@ -2899,8 +2952,14 @@ impl CadApp {
                     }
                     self.status = "Rehacer aplicado.".into();
                 }
+            } else if (self.tool == Tool::Texture || self.editing_artwork || self.texture_marker_active)
+                && !self.artwork_undo.is_empty()
+            {
+                self.undo_artwork(ctx);
             } else if self.fold_pick_mode == FoldPickMode::FoldOrder && !self.fold_order_pts.is_empty() {
                 self.fold_order_pts.pop();
+                self.fold_tracks.pop();
+                self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
                 if self.view_mode != ViewMode::Mode2D {
                     self.ensure_mesh_3d();
                 }
@@ -8521,6 +8580,9 @@ impl CadApp {
         for (p, _) in &mut self.base_fold_angles_pts {
             *p = xform(*p);
         }
+        for tr in &mut self.fold_tracks {
+            tr.pt = xform(tr.pt);
+        }
         if let Some(c) = self.parts.selected_face_centroid {
             self.parts.selected_face_centroid = Some(xform(c));
         }
@@ -8939,7 +9001,89 @@ public class MapiHelper {{\n\
         self.manual_fold_enabled = false;
         self.manual_fold_pts.clear();
         self.base_fold_angles_pts.clear();
+        self.fold_tracks.clear();
+        self.selected_fold_track = None;
         self.animation_cleared = false;
+    }
+
+    fn push_artwork_undo(&mut self) {
+        let snap = self.artwork.as_ref().map(|a| ArtworkSnapshot {
+            pixels: a.pixels.clone(),
+            base_pixels: a.base_pixels.clone(),
+            tex_w: a.tex_w,
+            tex_h: a.tex_h,
+            center: a.center,
+            width_mm: a.width_mm,
+            height_mm: a.height_mm,
+            rotation_deg: a.rotation_deg,
+            flip_x: a.flip_x,
+            flip_y: a.flip_y,
+            multiply: a.multiply,
+            opacity: a.opacity,
+            visible: a.visible,
+            name: a.name.clone(),
+        });
+        self.artwork_undo.push(snap);
+        if self.artwork_undo.len() > 25 {
+            self.artwork_undo.remove(0);
+        }
+    }
+
+    fn undo_artwork(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.artwork_undo.pop() {
+            match prev {
+                None => {
+                    self.artwork = None;
+                    self.editing_artwork = false;
+                    self.artwork_drag = None;
+                    self.texture_marker_active = false;
+                    self.status = "Deshacer textura: textura eliminada.".into();
+                }
+                Some(s) => {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied([s.tex_w, s.tex_h], &s.pixels);
+                    let tex = ctx.load_texture(&s.name, color_img, egui::TextureOptions::LINEAR);
+                    self.artwork = Some(ArtworkOverlay {
+                        texture: tex,
+                        tex_w: s.tex_w,
+                        tex_h: s.tex_h,
+                        pixels: s.pixels,
+                        base_pixels: s.base_pixels,
+                        center: s.center,
+                        width_mm: s.width_mm,
+                        height_mm: s.height_mm,
+                        rotation_deg: s.rotation_deg,
+                        flip_x: s.flip_x,
+                        flip_y: s.flip_y,
+                        multiply: s.multiply,
+                        opacity: s.opacity,
+                        visible: s.visible,
+                        name: s.name,
+                    });
+                    self.status = "Deshacer aplicado en textura.".into();
+                }
+            }
+            if self.view_mode != ViewMode::Mode2D {
+                self.ensure_mesh_3d();
+            }
+        }
+    }
+
+    fn resolve_fold_tracks(&self) -> Vec<fold_3d::FoldTrackSpec> {
+        let mut out = Vec::with_capacity(self.fold_tracks.len());
+        for tr in &self.fold_tracks {
+            if let Some(fid) = self.planar.face_at_point(tr.pt) {
+                if !out.iter().any(|x: &fold_3d::FoldTrackSpec| x.face_id == fid) {
+                    out.push(fold_3d::FoldTrackSpec {
+                        face_id: fid,
+                        start_t: tr.start_t,
+                        end_t: tr.end_t,
+                        start_deg: tr.start_deg,
+                        end_deg: tr.end_deg,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn resolve_base_fold_angles(&self) -> Vec<(usize, f64)> {
@@ -9005,16 +9149,34 @@ public class MapiHelper {{\n\
                     .iter()
                     .position(|&p| self.planar.face_at_point(p) == Some(fid))
                 {
-                    self.fold_order_pts.remove(pos);
+                    // Selecting an already-ordered face opens its per-fold settings (Ini%, Fin%, Áng. ini/fin)
+                    self.selected_fold_track = Some(pos);
                     self.status = format!(
-                        "Orden de doblado: «{lbl}» eliminada ({} área(s) en orden).",
-                        self.fold_order_pts.len()
+                        "Doblez #{} («{lbl}») seleccionado: ajusta abajo Inicio %, Fin % y ángulos inicial/final.",
+                        pos + 1
                     );
                 } else {
                     self.fold_order_pts.push(pt);
                     let n = self.fold_order_pts.len();
+                    let neg = self
+                        .negative_fold_pts
+                        .iter()
+                        .any(|&p| self.planar.face_at_point(p) == Some(fid));
+                    self.fold_tracks.push(FoldTrack {
+                        pt,
+                        start_t: 0.0,
+                        end_t: 1.0,
+                        start_deg: 0.0,
+                        end_deg: if neg { -90.0 } else { 90.0 },
+                    });
+                    let total = self.fold_tracks.len() as f64;
+                    for (i, tr) in self.fold_tracks.iter_mut().enumerate() {
+                        tr.start_t = (i as f64) / total;
+                        tr.end_t = ((i + 1) as f64) / total;
+                    }
+                    self.selected_fold_track = Some(n - 1);
                     self.status = format!(
-                        "Orden de doblado: #{n} → «{lbl}». Sigue pinchando áreas o mueve el slider 3D."
+                        "Orden de doblado: #{n} → «{lbl}». Ajusta abajo Inicio/Fin y ángulo o sigue pinchando áreas."
                     );
                 }
                 if self.view_mode != ViewMode::Mode2D {
@@ -9028,9 +9190,23 @@ public class MapiHelper {{\n\
                     .position(|&p| self.planar.face_at_point(p) == Some(fid))
                 {
                     self.negative_fold_pts.remove(pos);
+                    if let Some(tr) = self
+                        .fold_tracks
+                        .iter_mut()
+                        .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
+                    {
+                        tr.end_deg = tr.end_deg.abs();
+                    }
                     self.status = format!("Doblado negativo desactivado en «{lbl}» (vuelve a sentido positivo).");
                 } else {
                     self.negative_fold_pts.push(pt);
+                    if let Some(tr) = self
+                        .fold_tracks
+                        .iter_mut()
+                        .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
+                    {
+                        tr.end_deg = -tr.end_deg.abs();
+                    }
                     self.status = format!("Doblado negativo activado en «{lbl}» (doblará en sentido contrario).");
                 }
                 if self.view_mode != ViewMode::Mode2D {
@@ -9112,6 +9288,7 @@ public class MapiHelper {{\n\
             None
         };
         let base_angles = self.resolve_base_fold_angles();
+        let resolved_tracks = self.resolve_fold_tracks();
         let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
             center: a.center,
             width_mm: a.width_mm,
@@ -9134,6 +9311,14 @@ public class MapiHelper {{\n\
         for &(fid, ang) in &base_angles {
             fid.hash(&mut hasher);
             ang.to_bits().hash(&mut hasher);
+        }
+        resolved_tracks.len().hash(&mut hasher);
+        for tr in &resolved_tracks {
+            tr.face_id.hash(&mut hasher);
+            tr.start_t.to_bits().hash(&mut hasher);
+            tr.end_t.to_bits().hash(&mut hasher);
+            tr.start_deg.to_bits().hash(&mut hasher);
+            tr.end_deg.to_bits().hash(&mut hasher);
         }
         if let Some(a) = artwork_xf {
             1u8.hash(&mut hasher);
@@ -9161,6 +9346,7 @@ public class MapiHelper {{\n\
                     negative_faces: &negative_ids,
                     manual_faces: manual_ids_vec.as_deref(),
                     base_angles_rad: &base_angles,
+                    fold_tracks: &resolved_tracks,
                     artwork: artwork_xf,
                 },
             );
@@ -9290,6 +9476,7 @@ public class MapiHelper {{\n\
         } else {
             (self.cam.center, 200.0)
         };
+        self.push_artwork_undo();
         self.artwork = Some(ArtworkOverlay {
             texture: tex,
             tex_w: pad_w,
@@ -9314,10 +9501,8 @@ public class MapiHelper {{\n\
         self.status = format!("Imagen '{name}' colocada sobre el lienzo.");
     }
 
-    fn ensure_blank_artwork_for_marker(&mut self, ctx: &egui::Context) {
-        if self.artwork.is_some() {
-            return;
-        }
+    fn create_blank_artwork(&mut self, ctx: &egui::Context) {
+        self.push_artwork_undo();
         let (center, w_mm, h_mm) = if let Some((a, b)) = self.planar.bbox {
             (
                 Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)),
@@ -9351,10 +9536,17 @@ public class MapiHelper {{\n\
             flip_x: false,
             flip_y: false,
             multiply: false,
-            opacity: 0.85,
+            opacity: 0.90,
             visible: true,
-            name: "Dibujo a mano".to_string(),
+            name: "Textura nueva".to_string(),
         });
+    }
+
+    fn ensure_blank_artwork_for_marker(&mut self, ctx: &egui::Context) {
+        if self.artwork.is_some() {
+            return;
+        }
+        self.create_blank_artwork(ctx);
     }
 
     fn action_save_selected_piece(&mut self) {
@@ -12192,7 +12384,7 @@ impl eframe::App for CadApp {
                         };
                         let rgb = cat.accent_rgb();
                         let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let is_open = self.library.active_category == lib_slug;
+                        let is_open = cat != CatalogCategory::Otros && self.library.active_category == lib_slug;
                         let (rect, resp) = ui.allocate_exact_size(
                             EguiVec2::new(98.0, 60.0),
                             egui::Sense::click(),
@@ -12435,10 +12627,6 @@ impl eframe::App for CadApp {
                             self.picking_base = false;
                             self.picking_support = false;
                             self.fold_pick_mode = FoldPickMode::None;
-                            if self.view_mode == ViewMode::Mode2D {
-                                self.view_mode = ViewMode::Split;
-                                self.cam_3d.auto_fitted = false;
-                            }
                             self.status = "Textura activa: añade una imagen o dibuja a mano con el Rotulador abajo.".into();
                         }
                     }
@@ -14298,6 +14486,98 @@ impl eframe::App for CadApp {
                                         self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
                                     }
                                 }
+                                // Control individual del doblez seleccionado (cuándo empieza, cuándo acaba, ángulo inicial y final)
+                                if let Some(sel_idx) = self.selected_fold_track {
+                                    if sel_idx < self.fold_tracks.len() {
+                                        ui.separator();
+                                        let face_lbl = self
+                                            .planar
+                                            .face_at_point(self.fold_tracks[sel_idx].pt)
+                                            .and_then(|fid| self.planar.faces.get(fid))
+                                            .map(|f| f.label.clone())
+                                            .unwrap_or_else(|| format!("#{}", sel_idx + 1));
+                                        ui.label(
+                                            RichText::new(format!("#{} ({face_lbl})", sel_idx + 1))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                                        );
+                                        let tr = &mut self.fold_tracks[sel_idx];
+                                        let mut start_pct = (tr.start_t * 100.0).round();
+                                        let mut end_pct = (tr.end_t * 100.0).round();
+                                        let mut changed = false;
+                                        ui.label(RichText::new("Ini:").size(10.5).color(text_muted));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut start_pct)
+                                                    .range(0.0..=100.0)
+                                                    .speed(1.0)
+                                                    .max_decimals(0)
+                                                    .suffix("%"),
+                                            )
+                                            .changed()
+                                        {
+                                            tr.start_t = (start_pct / 100.0).clamp(0.0, 1.0);
+                                            if tr.end_t < tr.start_t {
+                                                tr.end_t = tr.start_t;
+                                            }
+                                            changed = true;
+                                        }
+                                        ui.label(RichText::new("Fin:").size(10.5).color(text_muted));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut end_pct)
+                                                    .range(0.0..=100.0)
+                                                    .speed(1.0)
+                                                    .max_decimals(0)
+                                                    .suffix("%"),
+                                            )
+                                            .changed()
+                                        {
+                                            tr.end_t = (end_pct / 100.0).clamp(tr.start_t, 1.0);
+                                            changed = true;
+                                        }
+                                        ui.label(RichText::new("Áng:").size(10.5).color(text_muted));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut tr.start_deg)
+                                                    .range(-180.0..=180.0)
+                                                    .speed(5.0)
+                                                    .max_decimals(0)
+                                                    .suffix("°"),
+                                            )
+                                            .on_hover_text("Ángulo inicial del doblez")
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.label(RichText::new("→").size(10.5).color(text_muted));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut tr.end_deg)
+                                                    .range(-180.0..=180.0)
+                                                    .speed(5.0)
+                                                    .max_decimals(0)
+                                                    .suffix("°"),
+                                            )
+                                            .on_hover_text("Ángulo final / máximo del doblez")
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if opt_action_btn(ui, "×", Color32::from_rgb(0x64, 0x74, 0x8b)) {
+                                            self.fold_tracks.remove(sel_idx);
+                                            if sel_idx < self.fold_order_pts.len() {
+                                                self.fold_order_pts.remove(sel_idx);
+                                            }
+                                            self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
+                                            changed = true;
+                                        }
+                                        if changed && self.view_mode != ViewMode::Mode2D {
+                                            self.ensure_mesh_3d();
+                                        }
+                                    }
+                                }
                             }
 
                             // 3. Doblado manual (solo se doblan las áreas seleccionadas)
@@ -14370,6 +14650,7 @@ impl eframe::App for CadApp {
                                         None
                                     };
                                     let prev_base = self.resolve_base_fold_angles();
+                                    let resolved_tracks = self.resolve_fold_tracks();
                                     let current_angles = fold_3d::compute_current_face_angles(
                                         &self.planar,
                                         self.fold_progress,
@@ -14379,6 +14660,7 @@ impl eframe::App for CadApp {
                                             negative_faces: &neg_ids,
                                             manual_faces: man_ids.as_deref(),
                                             base_angles_rad: &prev_base,
+                                            fold_tracks: &resolved_tracks,
                                             artwork: None,
                                         },
                                     );
@@ -14390,6 +14672,8 @@ impl eframe::App for CadApp {
                                         .collect();
                                     self.animation_cleared = true;
                                     self.fold_order_pts.clear();
+                                    self.fold_tracks.clear();
+                                    self.selected_fold_track = None;
                                     self.negative_fold_pts.clear();
                                     self.manual_fold_enabled = false;
                                     self.manual_fold_pts.clear();
@@ -14405,6 +14689,8 @@ impl eframe::App for CadApp {
                                     self.animation_cleared = true;
                                     self.base_fold_angles_pts.clear();
                                     self.fold_order_pts.clear();
+                                    self.fold_tracks.clear();
+                                    self.selected_fold_track = None;
                                     self.negative_fold_pts.clear();
                                     self.manual_fold_enabled = false;
                                     self.manual_fold_pts.clear();
@@ -14425,6 +14711,8 @@ impl eframe::App for CadApp {
                                 self.manual_fold_enabled = false;
                                 self.manual_fold_pts.clear();
                                 self.base_fold_angles_pts.clear();
+                                self.fold_tracks.clear();
+                                self.selected_fold_track = None;
                                 self.fold_pick_mode = FoldPickMode::None;
                                 if self.fold_progress >= 0.99 {
                                     self.fold_progress = 0.0;
@@ -14471,15 +14759,20 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Texture => {
-                            // 1. Añadir imagen
+                            // 1. Añadir imagen (no abre el 3D automáticamente)
                             if opt_action_btn(ui, "Añadir imagen", Color32::from_rgb(0x7c, 0x3a, 0xed)) {
                                 self.action_load_artwork(ctx);
-                                if self.artwork.is_some() && self.view_mode == ViewMode::Mode2D {
-                                    self.view_mode = ViewMode::Split;
-                                }
                             }
 
-                            // 2. Rotulador para dibujar a mano sobre la textura (visible en 2D y 3D en tiempo real)
+                            // 2. Nueva textura en blanco para dibujar encima
+                            if opt_action_btn(ui, "Nueva textura", Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                self.create_blank_artwork(ctx);
+                                self.texture_marker_active = true;
+                                self.editing_artwork = false;
+                                self.status = "Nueva textura en blanco creada: usa el panel de dibujo abajo del canvas.".into();
+                            }
+
+                            // 3. Rotulador: abre el panel flotante de dibujo en la parte inferior del canvas 2D
                             if opt_mode_btn(
                                 ui,
                                 "Rotulador",
@@ -14494,61 +14787,22 @@ impl eframe::App for CadApp {
                                     }
                                     self.editing_artwork = false;
                                     self.artwork_drag = None;
+                                    self.paint_shape_start = None;
                                     self.picking_base = false;
                                     self.picking_support = false;
                                     self.fold_pick_mode = FoldPickMode::None;
                                     self.parts.picking_face = false;
-                                    self.status = "Rotulador activo: dibuja a mano sobre el troquel 2D y se pintará en el 3D.".into();
+                                    self.status = "Rotulador activo: usa la barra de dibujo abajo del canvas (Pincel, Rotulador, Óvalo, Rect, Texto, Borrador).".into();
                                 } else {
                                     self.texture_marker_last_pt = None;
+                                    self.paint_shape_start = None;
                                     self.status = "Rotulador desactivado.".into();
                                 }
                             }
 
-                            if self.texture_marker_active {
-                                // Color swatches for marker
-                                for (rgb, tip) in [
-                                    ([0x11, 0x18, 0x27], "Negro"),
-                                    ([0xdc, 0x26, 0x26], "Rojo"),
-                                    ([0x25, 0x63, 0xeb], "Azul"),
-                                    ([0x16, 0xa3, 0x4a], "Verde"),
-                                    ([0xea, 0xb3, 0x08], "Amarillo"),
-                                    ([0xff, 0xff, 0xff], "Blanco"),
-                                ] {
-                                    let is_cur = !self.texture_marker_eraser && self.texture_marker_rgb == rgb;
-                                    let (r, resp) = ui.allocate_exact_size(EguiVec2::splat(20.0), egui::Sense::click());
-                                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                    ui.painter().circle_filled(r.center(), 7.5, c);
-                                    ui.painter().circle_stroke(
-                                        r.center(),
-                                        if is_cur { 9.0 } else { 7.5 },
-                                        Stroke::new(
-                                            if is_cur { 2.0_f32 } else { 1.0_f32 },
-                                            if is_cur { Color32::from_rgb(0x38, 0xbd, 0xf8) } else { btn_border },
-                                        ),
-                                    );
-                                    if resp.on_hover_text(tip).clicked() {
-                                        self.texture_marker_rgb = rgb;
-                                        self.texture_marker_eraser = false;
-                                    }
-                                }
-                                wheel_f64(ui, "Grosor", &mut self.texture_marker_radius_mm, 0.5, 0.5, 25.0);
-                                if opt_mode_btn(
-                                    ui,
-                                    "Borrador",
-                                    self.texture_marker_eraser,
-                                    Color32::from_rgb(0x64, 0x74, 0x8b),
-                                ) {
-                                    self.texture_marker_eraser = !self.texture_marker_eraser;
-                                }
-                                if let Some(art) = &mut self.artwork {
-                                    if opt_action_btn(ui, "Limpiar dibujo", Color32::from_rgb(0xb9, 0x1c, 0x1c)) {
-                                        art.clear_drawing();
-                                        self.status = "Dibujo de rotulador limpiado.".into();
-                                    }
-                                }
-                            }
-
+                            let mut flip_h_clicked = false;
+                            let mut flip_v_clicked = false;
+                            let mut remove_tex_clicked = false;
                             if let Some(art) = &mut self.artwork {
                                 ui.separator();
 
@@ -14562,6 +14816,7 @@ impl eframe::App for CadApp {
                                     if self.editing_artwork {
                                         self.texture_marker_active = false;
                                         self.texture_marker_last_pt = None;
+                                        self.paint_shape_start = None;
                                         self.picking_base = false;
                                         self.picking_support = false;
                                         self.fold_pick_mode = FoldPickMode::None;
@@ -14573,12 +14828,10 @@ impl eframe::App for CadApp {
                                     }
                                 }
                                 if opt_mode_btn(ui, "⇄ Esp. H", art.flip_x, Color32::from_rgb(0x0d, 0x94, 0x88)) {
-                                    art.flip_x = !art.flip_x;
-                                    self.status = if art.flip_x { "Textura espejada horizontalmente.".into() } else { "Espejo horizontal desactivado.".into() };
+                                    flip_h_clicked = true;
                                 }
                                 if opt_mode_btn(ui, "⇅ Esp. V", art.flip_y, Color32::from_rgb(0x0d, 0x94, 0x88)) {
-                                    art.flip_y = !art.flip_y;
-                                    self.status = if art.flip_y { "Textura espejada verticalmente.".into() } else { "Espejo vertical desactivado.".into() };
+                                    flip_v_clicked = true;
                                 }
                                 if opt_mode_btn(
                                     ui,
@@ -14612,13 +14865,32 @@ impl eframe::App for CadApp {
                                     };
                                 }
                                 if opt_action_btn(ui, "× Textura", Color32::from_rgb(0xef, 0x44, 0x44)) {
-                                    self.artwork = None;
-                                    self.editing_artwork = false;
-                                    self.artwork_drag = None;
-                                    self.texture_marker_active = false;
-                                    self.texture_marker_last_pt = None;
-                                    self.status = "Textura eliminada.".into();
+                                    remove_tex_clicked = true;
                                 }
+                            }
+                            if flip_h_clicked {
+                                self.push_artwork_undo();
+                                if let Some(art) = &mut self.artwork {
+                                    art.flip_x = !art.flip_x;
+                                    self.status = if art.flip_x { "Textura espejada horizontalmente.".into() } else { "Espejo horizontal desactivado.".into() };
+                                }
+                            }
+                            if flip_v_clicked {
+                                self.push_artwork_undo();
+                                if let Some(art) = &mut self.artwork {
+                                    art.flip_y = !art.flip_y;
+                                    self.status = if art.flip_y { "Textura espejada verticalmente.".into() } else { "Espejo vertical desactivado.".into() };
+                                }
+                            }
+                            if remove_tex_clicked {
+                                self.push_artwork_undo();
+                                self.artwork = None;
+                                self.editing_artwork = false;
+                                self.artwork_drag = None;
+                                self.texture_marker_active = false;
+                                self.texture_marker_last_pt = None;
+                                self.paint_shape_start = None;
+                                self.status = "Textura eliminada (Ctrl+Z para deshacer).".into();
                             }
                         }
                         Tool::Guide => {
@@ -16280,7 +16552,22 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // Interactive 2D Freehand Marker (Rotulador) painting directly on the texture
+                // Interactive 2D Raster Texture Paint tools (Pincel, Rotulador, Óvalo, Rect, Texto, Borrador)
+                // All drawn strictly onto the texture pixels (NO vectorization!) + floating bottom paint dock.
+                let paint_dock_h = if self.paint_tool == PaintTool::Text { 72.0_f32 } else { 44.0_f32 };
+                let paint_dock_w = (canvas_rect.width() - RULER_SIZE - 24.0).clamp(320.0, 820.0);
+                let paint_dock_rect = Rect::from_center_size(
+                    Pos2::new(
+                        canvas_rect.min.x + RULER_SIZE + (canvas_rect.width() - RULER_SIZE) * 0.5,
+                        canvas_rect.max.y - paint_dock_h * 0.5 - 10.0,
+                    ),
+                    EguiVec2::new(paint_dock_w, paint_dock_h),
+                );
+                let pointer_in_paint_dock = self.texture_marker_active
+                    && ctx
+                        .input(|i| i.pointer.hover_pos())
+                        .map_or(false, |p| paint_dock_rect.contains(p));
+
                 let mut marker_consumed = false;
                 if self.texture_marker_active
                     && !self.any_face_pick_active()
@@ -16290,39 +16577,101 @@ impl eframe::App for CadApp {
                     && self.artwork.as_ref().map_or(false, |a| a.visible)
                 {
                     marker_consumed = true;
-                    if response.hovered() {
+                    if response.hovered() && !pointer_in_paint_dock {
                         ctx.set_cursor_icon(CursorIcon::Crosshair);
                     }
                     let pointer_now = ctx
                         .input(|i| i.pointer.interact_pos())
                         .or(self.last_screen_mouse)
                         .filter(|p| canvas_rect.contains(*p));
-                    if ctx.input(|i| i.pointer.primary_down()) {
-                        if let (Some(sp), Some(art)) = (pointer_now, &mut self.artwork) {
-                            let w_pt = self.cam.screen_to_world(canvas_rect, sp);
-                            let prev = self.texture_marker_last_pt.unwrap_or(w_pt);
-                            let rgba = [
-                                self.texture_marker_rgb[0],
-                                self.texture_marker_rgb[1],
-                                self.texture_marker_rgb[2],
-                                255,
-                            ];
-                            if art.paint_stroke_world(
-                                prev,
-                                w_pt,
-                                rgba,
-                                self.texture_marker_radius_mm,
-                                self.texture_marker_eraser,
-                            ) {
-                                ctx.request_repaint();
+                    let rgba = [
+                        self.texture_marker_rgb[0],
+                        self.texture_marker_rgb[1],
+                        self.texture_marker_rgb[2],
+                        255,
+                    ];
+
+                    if !pointer_in_paint_dock {
+                        match self.paint_tool {
+                            PaintTool::Brush | PaintTool::Marker | PaintTool::Eraser => {
+                                let is_erase = self.paint_tool == PaintTool::Eraser || self.texture_marker_eraser;
+                                let rad = if self.paint_tool == PaintTool::Marker {
+                                    self.texture_marker_radius_mm * 1.45
+                                } else {
+                                    self.texture_marker_radius_mm
+                                };
+                                if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+                                    self.push_artwork_undo();
+                                }
+                                if ctx.input(|i| i.pointer.primary_down()) {
+                                    if let (Some(sp), Some(art)) = (pointer_now, &mut self.artwork) {
+                                        let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                        let prev = self.texture_marker_last_pt.unwrap_or(w_pt);
+                                        if art.paint_stroke_world(prev, w_pt, rgba, rad, is_erase) {
+                                            ctx.request_repaint();
+                                        }
+                                        self.texture_marker_last_pt = Some(w_pt);
+                                    }
+                                } else {
+                                    self.texture_marker_last_pt = None;
+                                }
                             }
-                            self.texture_marker_last_pt = Some(w_pt);
+                            PaintTool::Oval | PaintTool::Rect => {
+                                if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+                                    if let Some(sp) = pointer_now {
+                                        self.paint_shape_start = Some(self.cam.screen_to_world(canvas_rect, sp));
+                                    }
+                                }
+                                if ctx.input(|i| i.pointer.primary_released()) {
+                                    if let (Some(p1), Some(sp)) = (self.paint_shape_start.take(), pointer_now) {
+                                        let p2 = self.cam.screen_to_world(canvas_rect, sp);
+                                        self.push_artwork_undo();
+                                        if let Some(art) = &mut self.artwork {
+                                            let ok = if self.paint_tool == PaintTool::Oval {
+                                                art.paint_oval_world(
+                                                    p1,
+                                                    p2,
+                                                    rgba,
+                                                    self.texture_marker_radius_mm,
+                                                    self.paint_filled,
+                                                )
+                                            } else {
+                                                art.paint_rect_world(
+                                                    p1,
+                                                    p2,
+                                                    rgba,
+                                                    self.texture_marker_radius_mm,
+                                                    self.paint_filled,
+                                                )
+                                            };
+                                            if ok {
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PaintTool::Text => {
+                                if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+                                    if let Some(sp) = pointer_now {
+                                        let w_pt = self.cam.screen_to_world(canvas_rect, sp);
+                                        let txt = self.paint_text_buf.clone();
+                                        if !txt.trim().is_empty() {
+                                            self.push_artwork_undo();
+                                            if let Some(art) = &mut self.artwork {
+                                                if art.paint_text_world(w_pt, &txt, rgba, self.paint_text_height_mm) {
+                                                    ctx.request_repaint();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        self.texture_marker_last_pt = None;
                     }
                 } else {
                     self.texture_marker_last_pt = None;
+                    self.paint_shape_start = None;
                 }
 
                 // Interactive 2D Artwork / Texture transform handles (Move, Free/Proportional Scale corners & sides, Rotate)
@@ -16380,6 +16729,29 @@ impl eframe::App for CadApp {
                             }
 
                             if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                                if hit_rot || hit_corner.is_some() || hit_edge.is_some() || hit_inside {
+                                    // Snapshot artwork before move/scale/rotate so Ctrl+Z restores it cleanly
+                                    let snap = ArtworkSnapshot {
+                                        pixels: art.pixels.clone(),
+                                        base_pixels: art.base_pixels.clone(),
+                                        tex_w: art.tex_w,
+                                        tex_h: art.tex_h,
+                                        center: art.center,
+                                        width_mm: art.width_mm,
+                                        height_mm: art.height_mm,
+                                        rotation_deg: art.rotation_deg,
+                                        flip_x: art.flip_x,
+                                        flip_y: art.flip_y,
+                                        multiply: art.multiply,
+                                        opacity: art.opacity,
+                                        visible: art.visible,
+                                        name: art.name.clone(),
+                                    };
+                                    self.artwork_undo.push(Some(snap));
+                                    if self.artwork_undo.len() > 25 {
+                                        self.artwork_undo.remove(0);
+                                    }
+                                }
                                 if hit_rot {
                                     let ang = (w_pt.y - art.center.y).atan2(w_pt.x - art.center.x).to_degrees();
                                     self.artwork_drag = Some(ArtworkDrag::Rotate {
@@ -16642,6 +17014,32 @@ impl eframe::App for CadApp {
                         renderer_2d::draw_artwork_handles(&painter, canvas_rect, &self.cam, art);
                     }
                 }
+                // Live preview while dragging a raster Oval or Rect on the texture
+                if self.texture_marker_active {
+                    if let (Some(p1), Some(sp)) = (self.paint_shape_start, self.last_screen_mouse) {
+                        let s1 = self.cam.world_to_screen(canvas_rect, p1);
+                        let r = Rect::from_two_pos(s1, sp);
+                        let col = Color32::from_rgb(
+                            self.texture_marker_rgb[0],
+                            self.texture_marker_rgb[1],
+                            self.texture_marker_rgb[2],
+                        );
+                        if self.paint_tool == PaintTool::Oval {
+                            let c = r.center();
+                            let rx = r.width() * 0.5;
+                            let ry = r.height() * 0.5;
+                            let pts: Vec<Pos2> = (0..48)
+                                .map(|i| {
+                                    let a = (i as f32) * std::f32::consts::TAU / 48.0;
+                                    Pos2::new(c.x + a.cos() * rx, c.y + a.sin() * ry)
+                                })
+                                .collect();
+                            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.8_f32, col)));
+                        } else {
+                            painter.rect_stroke(r, 0.0, Stroke::new(1.8_f32, col), egui::StrokeKind::Middle);
+                        }
+                    }
+                }
                 let explicit_support_id = self.explicit_support_face_id();
                 let hovered_pick_face_id = if (self.picking_support
                     || self.picking_base
@@ -16902,6 +17300,218 @@ impl eframe::App for CadApp {
                     &mut self.ruler_cache,
                     self.light_canvas,
                 );
+
+                // Floating raster paint dock at the bottom of the 2D canvas when Rotulador is active
+                if self.texture_marker_active && self.artwork.as_ref().map_or(false, |a| a.visible) {
+                    let dock_bg = if self.light_canvas {
+                        Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 242)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 242)
+                    };
+                    let dock_border = if self.light_canvas {
+                        Color32::from_rgb(0x94, 0xa3, 0xb8)
+                    } else {
+                        Color32::from_rgb(0x33, 0x41, 0x55)
+                    };
+                    let dock_text = if self.light_canvas {
+                        Color32::from_rgb(0x0f, 0x17, 0x2a)
+                    } else {
+                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                    };
+                    let mut do_clear_draw = false;
+                    let mut do_new_tex = false;
+                    egui::Area::new(egui::Id::new("canvas_2d_texture_paint_dock"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(paint_dock_rect.min)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(dock_bg)
+                                .stroke(Stroke::new(1.2_f32, dock_border))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(paint_dock_rect.width() - 20.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = EguiVec2::new(5.0, 0.0);
+                                            for (ptool, lbl) in [
+                                                (PaintTool::Brush, "Pincel"),
+                                                (PaintTool::Marker, "Rotulador"),
+                                                (PaintTool::Oval, "Óvalo"),
+                                                (PaintTool::Rect, "Rect"),
+                                                (PaintTool::Text, "Texto"),
+                                                (PaintTool::Eraser, "Borrador"),
+                                            ] {
+                                                let act = self.paint_tool == ptool;
+                                                let b = egui::Button::new(
+                                                    RichText::new(lbl)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(if act { Color32::WHITE } else { dock_text }),
+                                                )
+                                                .fill(if act {
+                                                    Color32::from_rgb(0x7c, 0x3a, 0xed)
+                                                } else if self.light_canvas {
+                                                    Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                                                } else {
+                                                    Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                                })
+                                                .corner_radius(5.0)
+                                                .min_size(EguiVec2::new(0.0, 24.0));
+                                                if ui.add(b).clicked() {
+                                                    self.paint_tool = ptool;
+                                                    self.texture_marker_eraser = ptool == PaintTool::Eraser;
+                                                    self.paint_shape_start = None;
+                                                }
+                                            }
+
+                                            if matches!(self.paint_tool, PaintTool::Oval | PaintTool::Rect) {
+                                                let b = egui::Button::new(
+                                                    RichText::new(if self.paint_filled { "Relleno" } else { "Borde" })
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(if self.paint_filled { Color32::WHITE } else { dock_text }),
+                                                )
+                                                .fill(if self.paint_filled {
+                                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                                } else if self.light_canvas {
+                                                    Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                                                } else {
+                                                    Color32::from_rgb(0x1e, 0x29, 0x3b)
+                                                })
+                                                .corner_radius(5.0)
+                                                .min_size(EguiVec2::new(0.0, 24.0));
+                                                if ui.add(b).clicked() {
+                                                    self.paint_filled = !self.paint_filled;
+                                                }
+                                            }
+
+                                            ui.separator();
+
+                                            // 12-color palette + full color picker
+                                            for rgb in [
+                                                [0x11, 0x18, 0x27],
+                                                [0xff, 0xff, 0xff],
+                                                [0x64, 0x74, 0x8b],
+                                                [0xdc, 0x26, 0x26],
+                                                [0xf9, 0x73, 0x16],
+                                                [0xea, 0xb3, 0x08],
+                                                [0x16, 0xa3, 0x4a],
+                                                [0x06, 0xb6, 0xd4],
+                                                [0x25, 0x63, 0xeb],
+                                                [0x4f, 0x46, 0xe5],
+                                                [0xa8, 0x55, 0xf7],
+                                                [0xec, 0x48, 0x99],
+                                            ] {
+                                                let is_cur = self.paint_tool != PaintTool::Eraser
+                                                    && self.texture_marker_rgb == rgb;
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    EguiVec2::splat(18.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    r.center(),
+                                                    7.0,
+                                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                                );
+                                                ui.painter().circle_stroke(
+                                                    r.center(),
+                                                    if is_cur { 8.5 } else { 7.0 },
+                                                    Stroke::new(
+                                                        if is_cur { 2.0_f32 } else { 1.0_f32 },
+                                                        if is_cur {
+                                                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                                                        } else {
+                                                            dock_border
+                                                        },
+                                                    ),
+                                                );
+                                                if resp.clicked() {
+                                                    self.texture_marker_rgb = rgb;
+                                                    if self.paint_tool == PaintTool::Eraser {
+                                                        self.paint_tool = PaintTool::Marker;
+                                                    }
+                                                    self.texture_marker_eraser = false;
+                                                }
+                                            }
+                                            ui.color_edit_button_srgb(&mut self.texture_marker_rgb);
+
+                                            ui.separator();
+
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.texture_marker_radius_mm)
+                                                    .range(0.5..=30.0)
+                                                    .speed(0.5)
+                                                    .suffix(" mm"),
+                                            )
+                                            .on_hover_text("Grosor del pincel / rotulador / contorno");
+
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Limpiar").size(10.5).strong().color(Color32::WHITE),
+                                                    )
+                                                    .fill(Color32::from_rgb(0xb9, 0x1c, 0x1c))
+                                                    .corner_radius(5.0)
+                                                    .min_size(EguiVec2::new(0.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_clear_draw = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Nueva").size(10.5).strong().color(Color32::WHITE),
+                                                    )
+                                                    .fill(Color32::from_rgb(0x02, 0x84, 0xc7))
+                                                    .corner_radius(5.0)
+                                                    .min_size(EguiVec2::new(0.0, 24.0)),
+                                                )
+                                                .on_hover_text("Crear una textura nueva en blanco")
+                                                .clicked()
+                                            {
+                                                do_new_tex = true;
+                                            }
+                                        });
+
+                                        if self.paint_tool == PaintTool::Text {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Texto para estampar:").size(11.0).color(dock_text));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.paint_text_buf)
+                                                        .desired_width(180.0),
+                                                );
+                                                ui.label(RichText::new("Alto:").size(11.0).color(dock_text));
+                                                ui.add(
+                                                    egui::DragValue::new(&mut self.paint_text_height_mm)
+                                                        .range(4.0..=120.0)
+                                                        .speed(1.0)
+                                                        .suffix(" mm"),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Haz clic en el lienzo para pintar el texto sobre la textura.")
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(0x94, 0xa3, 0xb8)),
+                                                );
+                                            });
+                                        }
+                                    });
+                                });
+                        });
+                    if do_clear_draw {
+                        self.push_artwork_undo();
+                        if let Some(art) = &mut self.artwork {
+                            art.clear_drawing();
+                            self.status = "Dibujo sobre textura limpiado (Ctrl+Z para deshacer).".into();
+                        }
+                    }
+                    if do_new_tex {
+                        self.create_blank_artwork(ctx);
+                        self.status = "Nueva textura en blanco creada sobre el troquel.".into();
+                    }
+                }
 
                 // Blender-style 2D Orientation / Rotation Gizmo in top-right corner of the 2D canvas
                 {

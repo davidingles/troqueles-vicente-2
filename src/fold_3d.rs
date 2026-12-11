@@ -208,6 +208,17 @@ pub struct ArtworkTransform {
     pub flip_y: bool,
 }
 
+/// Per-fold keyframe track: lets the user specify when a specific fold starts & ends
+/// on the 0..1 timeline, plus its initial and final/maximum angle in degrees (-180..=180).
+#[derive(Debug, Clone, Copy)]
+pub struct FoldTrackSpec {
+    pub face_id: usize,
+    pub start_t: f64,
+    pub end_t: f64,
+    pub start_deg: f64,
+    pub end_deg: f64,
+}
+
 /// Optional per-face folding controls and exterior texture mapping for 3D assembly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FoldOptions<'a> {
@@ -220,6 +231,8 @@ pub struct FoldOptions<'a> {
     pub manual_faces: Option<&'a [usize]>,
     /// Frozen starting fold angles `(face_id, angle_rad)` used as the 0% pose of a new animation.
     pub base_angles_rad: &'a [(usize, f64)],
+    /// Optional explicit per-face timeline tracks (start/end time + start/end angle in degrees).
+    pub fold_tracks: &'a [FoldTrackSpec],
     /// Optional 2D artwork transform for UV projection on exterior faces.
     pub artwork: Option<ArtworkTransform>,
 }
@@ -273,6 +286,23 @@ pub fn compute_current_face_angles(
     let mut out = Vec::with_capacity(n_faces);
     for fid in 0..n_faces {
         if fid == root {
+            continue;
+        }
+        // Check if this face has an explicit per-fold keyframe track (start/end % and start/end °)
+        if let Some(tr) = opts.fold_tracks.iter().find(|t| t.face_id == fid) {
+            let t_norm = global_p.clamp(0.0, 1.0);
+            let u = if t_norm <= tr.start_t {
+                0.0
+            } else if t_norm >= tr.end_t || (tr.end_t - tr.start_t).abs() < 1e-6 {
+                1.0
+            } else {
+                ((t_norm - tr.start_t) / (tr.end_t - tr.start_t)).clamp(0.0, 1.0)
+            };
+            let deg = tr.start_deg + (tr.end_deg - tr.start_deg) * u;
+            let rad = deg.to_radians();
+            if rad.abs() > 1e-6 {
+                out.push((fid, rad));
+            }
             continue;
         }
         let base_rad = base_angle_map[fid];
@@ -957,5 +987,37 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(frozen_f0_max_z > 29.0, "Frozen flap[0] should stay at 90° at progress=0.0, got {frozen_f0_max_z}");
         assert!((frozen_f1_max_z - 2.0).abs() < 1e-6, "Unfolded flap[1] should stay flat at progress=0.0, got {frozen_f1_max_z}");
+
+        // Verify per-fold track (start_t=0.5..1.0, start_deg=0..end_deg=45)
+        let track = [FoldTrackSpec {
+            face_id: flaps[0],
+            start_t: 0.5,
+            end_t: 1.0,
+            start_deg: 0.0,
+            end_deg: 45.0,
+        }];
+        let ang_early = compute_current_face_angles(
+            &graph,
+            0.25,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                fold_tracks: &track,
+                ..Default::default()
+            },
+        );
+        assert!(ang_early.is_empty(), "Before start_t=0.5, track angle should be 0°");
+        let ang_end = compute_current_face_angles(
+            &graph,
+            1.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                fold_tracks: &track,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ang_end.len(), 1);
+        assert!((ang_end[0].1.to_degrees() - 45.0).abs() < 1e-6, "At end_t=1.0, track should stop at 45°");
     }
 }

@@ -857,7 +857,7 @@ pub fn show_3d_viewport(
         *fold_progress = deg / 90.0;
     }
 
-    let right_controls_w = 136.0_f32;
+    let right_controls_w = 150.0_f32;
     let slider_w = (bar_ui.available_width() - right_controls_w).max(52.0);
     bar_ui.spacing_mut().slider_width = slider_w;
     let mut deg_val = (*fold_progress * 90.0).clamp(0.0, 180.0);
@@ -908,18 +908,23 @@ pub fn show_3d_viewport(
         }
     }
 
-    bar_ui.allocate_ui_with_layout(
-        egui::vec2(46.0, 24.0),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new(format!("{:.0}°", *fold_progress * 90.0))
-                    .size(11.5)
-                    .strong()
-                    .color(bar_text),
-            );
-        },
-    );
+    // Editable degree input (click to type exact number + Enter, or drag)
+    let mut manual_deg = (*fold_progress * 90.0).clamp(0.0, 180.0);
+    bar_ui.visuals_mut().override_text_color = Some(bar_text);
+    let dv_resp = bar_ui
+        .add_sized(
+            egui::vec2(58.0, 24.0),
+            egui::DragValue::new(&mut manual_deg)
+                .range(0.0..=180.0)
+                .speed(if *fold_step_5deg { 5.0 } else { 1.0 })
+                .max_decimals(0)
+                .suffix("°"),
+        )
+        .on_hover_text("Haz clic para escribir los grados manualmente (0° – 180°)");
+    if dv_resp.changed() {
+        *fold_animating = false;
+        *fold_progress = (manual_deg.clamp(0.0, 180.0) / 90.0).clamp(0.0, 2.0);
+    }
 
     result
 }
