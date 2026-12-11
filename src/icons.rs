@@ -447,8 +447,8 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::Align => {
             draw_align_icon(painter, rect, false, false);
         }
-        Tool::Tecnico => {
-            draw_tecnico_icon(painter, rect, col);
+        Tool::Doctor => {
+            draw_red_cross_icon(painter, rect);
         }
         Tool::Palletize => {
             draw_palletize_icon(painter, rect, col);

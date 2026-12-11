@@ -68,7 +68,7 @@ pub enum Tool {
     Text,
     Stamp,
     Align,
-    Tecnico,
+    Doctor,
     Palletize,
     View3D,
 }
@@ -118,7 +118,7 @@ impl Tool {
             Tool::Text => "Texto",
             Tool::Stamp => "Estampas",
             Tool::Align => "Centrado",
-            Tool::Tecnico => "Técnico",
+            Tool::Doctor => "Doctor",
             Tool::Palletize => "Paletizado",
             Tool::View3D => "3D",
         }
@@ -159,7 +159,7 @@ impl Tool {
                 | Tool::Text
                 | Tool::Stamp
                 | Tool::Align
-                | Tool::Tecnico
+                | Tool::Doctor
                 | Tool::Palletize
                 | Tool::View3D
         )
@@ -222,7 +222,7 @@ impl Tool {
             Tool::Text => Color32::from_rgb(0xf5, 0x9e, 0x0b),
             Tool::Stamp => Color32::from_rgb(0x14, 0xb8, 0xa6),
             Tool::Align => Color32::from_rgb(0xc0, 0x84, 0xfc),
-            Tool::Tecnico => Color32::from_rgb(0x22, 0xd3, 0xee),
+            Tool::Doctor => Color32::from_rgb(0xef, 0x44, 0x44),
             Tool::Palletize => Color32::from_rgb(0x10, 0xb9, 0x81),
             Tool::View3D => Color32::from_rgb(0x81, 0x8c, 0xf8),
         }
@@ -285,9 +285,9 @@ impl Tool {
             Tool::Text => "Texto (A)",
             Tool::Stamp => "Estampas (colocar o añadir diseños multi-vector)",
             Tool::Align => "Centrado (alinear y repartir elementos seleccionados)",
-            Tool::Tecnico => "Técnico (limpieza de solapadas, El dibujante, Elegir Base y Apoyo)",
+            Tool::Doctor => "Doctor (limpiar líneas solapadas y El dibujante)",
             Tool::Palletize => "Paletizado (Palé Americano 1200×1000 / Palé Europeo 1200×800 · giro automático 0°/90°)",
-            Tool::View3D => "3D (orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D)",
+            Tool::View3D => "3D (Elegir Base, Apoyo, orden de doblado, doblado negativo/manual, wire, material y textura)",
         }
     }
 }
@@ -4837,7 +4837,7 @@ impl CadApp {
             return;
         }
         match self.tool {
-            Tool::Select | Tool::Align | Tool::Tecnico | Tool::Palletize | Tool::View3D => {
+            Tool::Select | Tool::Align | Tool::Doctor | Tool::Palletize | Tool::View3D => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if self.selected.remove(&tid) {
@@ -10562,8 +10562,8 @@ public class MapiHelper {{\n\
                                 "El panel izquierdo añade muescas, pestañas, asas, ventanas, tiras de rasgado, solapas dobles o chaflanes sobre las áreas elegidas. La Biblioteca derecha incluye estuches, bandejas, B1 y modelos FEFCO plegables en 3D en tiempo real.",
                             ),
                             (
-                                "Técnico y limpieza",
-                                "El icono de cruz roja junto a Zoom elimina líneas solapadas/duplicadas. En 'Técnico' tienes El dibujante (recalcula cortes azules y hendidos rojos) y selección de BASE / Apoyo para el plegado 3D.",
+                                "Doctor y 3D",
+                                "El icono de cruz roja ('Doctor') junto a Zoom elimina líneas solapadas/duplicadas y contiene 'El dibujante' (recalcula cortes azules y hendidos rojos). En la tarjeta '3D' tienes Elegir Base, Apoyo, orden de doblado, doblado negativo/manual, vista wire, material y textura 3D.",
                             ),
                             (
                                 "Exportación 1:1 mm, PDF y Recientes",
@@ -11685,31 +11685,40 @@ impl eframe::App for CadApp {
 
                     // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
                     for &t in &all_tools {
-                        // Place "Limpiar solapadas" (red cross icon-only) immediately to the left of Zoom
+                        // Place "Doctor" (red cross icon-only) immediately to the left of Zoom
                         if t == Tool::Zoom {
                             let red = Color32::from_rgb(0xef, 0x44, 0x44);
+                            let doc_active = self.tool == Tool::Doctor;
                             let (c_rect, c_resp) = ui.allocate_exact_size(
                                 EguiVec2::new(38.0, 46.0),
                                 egui::Sense::click(),
                             );
                             let c_resp = c_resp.on_hover_text(
-                                "Limpiar solapadas — Elimina líneas duplicadas o superpuestas dejando un solo trazo",
+                                "Doctor — Elimina líneas duplicadas/superpuestas y abre El dibujante abajo en Opciones",
                             );
                             let c_hov = c_resp.hovered();
                             let cp = ui.painter();
-                            cp.rect_filled(c_rect, 6.0, if c_hov { btn_hover } else { btn_bg });
+                            let fill_bg = if doc_active {
+                                Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 52)
+                            } else if c_hov {
+                                btn_hover
+                            } else {
+                                btn_bg
+                            };
+                            cp.rect_filled(c_rect, 6.0, fill_bg);
                             cp.rect_stroke(
                                 c_rect,
                                 6.0,
                                 Stroke::new(
-                                    if c_hov { 1.4_f32 } else { 1.0_f32 },
-                                    if c_hov { red } else { btn_border },
+                                    if doc_active || c_hov { 1.5_f32 } else { 1.0_f32 },
+                                    if doc_active || c_hov { red } else { btn_border },
                                 ),
                                 egui::StrokeKind::Inside,
                             );
                             let ico_r = Rect::from_center_size(c_rect.center(), EguiVec2::splat(24.0));
                             icons::draw_red_cross_icon(cp, ico_r);
                             if c_resp.clicked() {
+                                self.set_tool(Tool::Doctor);
                                 self.action_clean_overlaps();
                             }
                         }
@@ -12014,66 +12023,7 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    // Card 'Técnico' a la derecha de 'Otros': análisis, optimización, limpieza, El dibujante, Base y Apoyo
-                    {
-                        let is_active = self.tool == Tool::Tecnico;
-                        let accent = Color32::from_rgb(0x22, 0xd3, 0xee);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(98.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
-                                } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(36.0, 30.0),
-                        );
-                        icons::draw_tecnico_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Técnico",
-                            FontId::proportional(12.5),
-                            if is_active { Color32::WHITE } else { text_primary },
-                        );
-
-                        if resp
-                            .on_hover_text("Técnico: limpieza de líneas superpuestas, El dibujante, Elegir Base y Apoyo (abajo en Opciones)")
-                            .clicked()
-                        {
-                            self.set_tool(Tool::Tecnico);
-                            self.status = "Técnico activo: elige una herramienta de análisis y limpieza abajo.".into();
-                        }
-                    }
-
-                    // Card 'Paletizado' a la derecha de 'Técnico': Palé Americano (1200×1000) y Palé Europeo (1200×800)
+                    // Card 'Paletizado' a la derecha de 'Otros': Palé Americano (1200×1000) y Palé Europeo (1200×800)
                     {
                         let is_active = self.tool == Tool::Palletize;
                         let accent = Color32::from_rgb(0x10, 0xb9, 0x81);
@@ -12282,9 +12232,9 @@ impl eframe::App for CadApp {
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
                         Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
-                        Tool::Tecnico => "Técnico: Cruz roja elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo) · Elegir Base y Apoyo para plegado 3D.",
+                        Tool::Doctor => "Doctor: Limpiar solapadas elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo).",
                         Tool::Palletize => "Paletizado: Palé Americano/Europeo · Solo dibuja el palé · Calcular / Recalcular (alterna disposiciones 0°/90°) · Fijar (fija el palé y dibuja el siguiente justo al lado).",
-                        Tool::View3D => "3D: Seleccionar orden de doblado · Doblado negativo · Doblado manual · Vista wire · Material (Blanco/Marrón) · Añadir textura 3D (y ocultar en 2D).",
+                        Tool::View3D => "3D: Elegir Base · Apoyo · Orden de doblado · Doblado negativo · Doblado manual · Vista wire · Material · Añadir textura 3D (y ocultar en 2D).",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -13825,8 +13775,15 @@ impl eframe::App for CadApp {
                                     }),
                             );
                         }
-                        Tool::Tecnico => {
-                            // 1. El dibujante: normaliza todo a azul (corte) y detecta automáticamente hendidos (rojo)
+                        Tool::Doctor => {
+                            // 1. Limpiar solapadas
+                            if opt_action_btn(ui, "Limpiar solapadas", Color32::from_rgb(0xef, 0x44, 0x44)) {
+                                self.action_clean_overlaps();
+                            }
+
+                            ui.separator();
+
+                            // 2. El dibujante: normaliza todo a azul (corte) y detecta automáticamente hendidos (rojo)
                             {
                                 let (rect, resp) = ui.allocate_exact_size(
                                     EguiVec2::new(104.0, 54.0),
@@ -13861,42 +13818,6 @@ impl eframe::App for CadApp {
                                     .clicked()
                                 {
                                     self.action_el_dibujante();
-                                }
-                            }
-
-                            ui.separator();
-
-                            // 3. Elegir Base (movido desde la barra superior)
-                            if opt_mode_btn(
-                                ui,
-                                if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
-                                self.picking_base,
-                                Color32::from_rgb(0x02, 0x84, 0xc7),
-                            ) {
-                                self.picking_base = !self.picking_base;
-                                if self.picking_base {
-                                    self.picking_support = false;
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.parts.picking_face = false;
-                                    self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
-                                }
-                            }
-
-                            // 4. Apoyo (elige el área que queda apoyada sobre la superficie del espacio 3D)
-                            if opt_mode_btn(
-                                ui,
-                                if self.picking_support { "Clic en área..." } else { "Apoyo" },
-                                self.picking_support,
-                                Color32::from_rgb(0x4f, 0x46, 0xe5),
-                            ) {
-                                self.picking_support = !self.picking_support;
-                                if self.picking_support {
-                                    self.picking_base = false;
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.parts.picking_face = false;
-                                    self.status = "Haz clic dentro de cualquier área (2D o 3D) para dejarla apoyada en la superficie 3D.".into();
-                                } else {
-                                    self.status = "Selección de Apoyo cancelada.".into();
                                 }
                             }
                         }
@@ -13997,6 +13918,40 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::View3D => {
+                            // 0. Elegir Base y Apoyo (movidos desde Técnico)
+                            if opt_mode_btn(
+                                ui,
+                                if self.picking_base { "Clic en cara..." } else { "Elegir Base" },
+                                self.picking_base,
+                                Color32::from_rgb(0x02, 0x84, 0xc7),
+                            ) {
+                                self.picking_base = !self.picking_base;
+                                if self.picking_base {
+                                    self.picking_support = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.parts.picking_face = false;
+                                    self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
+                                }
+                            }
+                            if opt_mode_btn(
+                                ui,
+                                if self.picking_support { "Clic en área..." } else { "Apoyo" },
+                                self.picking_support,
+                                Color32::from_rgb(0x4f, 0x46, 0xe5),
+                            ) {
+                                self.picking_support = !self.picking_support;
+                                if self.picking_support {
+                                    self.picking_base = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.parts.picking_face = false;
+                                    self.status = "Haz clic dentro de cualquier área (2D o 3D) para dejarla apoyada en la superficie 3D.".into();
+                                } else {
+                                    self.status = "Selección de Apoyo cancelada.".into();
+                                }
+                            }
+
+                            ui.separator();
+
                             // 1. Seleccionar orden de doblado
                             let ord_active = self.fold_pick_mode == FoldPickMode::FoldOrder;
                             let ord_lbl = if self.fold_order_pts.is_empty() {
