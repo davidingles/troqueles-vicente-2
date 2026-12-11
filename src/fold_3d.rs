@@ -233,13 +233,15 @@ pub struct FoldOptions<'a> {
     pub base_angles_rad: &'a [(usize, f64)],
     /// Optional explicit per-face timeline tracks (start/end time + start/end angle in degrees).
     pub fold_tracks: &'a [FoldTrackSpec],
+    /// Optional per-face maximum angle caps `(face_id, max_abs_deg)` in degrees (`0.0..=180.0`):
+    /// prevents a face from folding beyond its locked maximum angle even if the slider advances further.
+    pub max_caps_deg: &'a [(usize, f64)],
     /// Optional 2D artwork transform for UV projection on exterior faces.
     pub artwork: Option<ArtworkTransform>,
 }
 
 /// Computes the exact current fold angle (in radians) for every face in `planar`
-/// given `fold_progress` and `opts`, so the current pose can be frozen as the 0% base
-/// of a new animation.
+/// given `fold_progress` (`0.0` = 0°, `1.0` = 90°, `2.0` = 180°) and `opts`.
 pub fn compute_current_face_angles(
     planar: &PlanarGraph,
     fold_progress: f64,
@@ -255,11 +257,19 @@ pub fn compute_current_face_angles(
         .unwrap_or(0)
         .min(n_faces - 1);
     let global_p = fold_progress.clamp(0.0, 2.0);
+    let slider_deg = global_p * 90.0;
 
     let mut base_angle_map = vec![0.0_f64; n_faces];
     for &(fid, ang) in opts.base_angles_rad {
         if fid < n_faces && fid != root {
             base_angle_map[fid] = ang;
+        }
+    }
+
+    let mut cap_map: Vec<Option<f64>> = vec![None; n_faces];
+    for &(fid, cap) in opts.max_caps_deg {
+        if fid < n_faces && fid != root {
+            cap_map[fid] = Some(cap.abs().clamp(0.0, 180.0));
         }
     }
 
@@ -288,9 +298,8 @@ pub fn compute_current_face_angles(
         if fid == root {
             continue;
         }
-        // Check if this face has an explicit per-fold keyframe track (start/end % and start/end ° up to ±180°)
+        // 1. Explicit per-fold keyframe track (start/end % on 0..1 timeline, start/end ° up to ±180°)
         if let Some(tr) = opts.fold_tracks.iter().find(|t| t.face_id == fid) {
-            // Map the full 0°..=180° slider (`global_p` in 0.0..=2.0) across the 0.0..=1.0 timeline
             let t_norm = (global_p * 0.5).clamp(0.0, 1.0);
             let u = if t_norm <= tr.start_t {
                 0.0
@@ -299,45 +308,70 @@ pub fn compute_current_face_angles(
             } else {
                 ((t_norm - tr.start_t) / (tr.end_t - tr.start_t)).clamp(0.0, 1.0)
             };
-            let deg = tr.start_deg + (tr.end_deg - tr.start_deg) * u;
+            let mut deg = tr.start_deg + (tr.end_deg - tr.start_deg) * u;
+            if let Some(cap) = cap_map[fid] {
+                if tr.end_deg >= tr.start_deg {
+                    deg = deg.min(cap.max(tr.start_deg));
+                } else {
+                    deg = deg.max((-cap).min(tr.start_deg));
+                }
+            }
             let rad = deg.to_radians();
             if rad.abs() > 1e-6 {
                 out.push((fid, rad));
             }
             continue;
         }
-        let base_rad = base_angle_map[fid];
+
+        // 2. Non-track face: frozen base angle, sequential fold_order, or direct manual/auto fold
+        let base_deg = base_angle_map[fid].to_degrees();
         let should_fold = opts
             .manual_faces
             .map_or(true, |selected| selected.contains(&fid));
-        let child_t = if !should_fold {
-            0.0
-        } else if ordered_count > 0 {
-            let stage = order_slot[fid].unwrap_or(ordered_count) as f64;
-            let n = total_stages as f64;
-            if global_p <= 1.0 {
-                (global_p * n - stage).clamp(0.0, 1.0)
-            } else {
-                global_p
+        if !should_fold {
+            let rad = base_deg.to_radians();
+            if rad.abs() > 1e-6 {
+                out.push((fid, rad));
             }
-        } else {
-            global_p
-        };
+            continue;
+        }
+
         let sign = if opts.negative_faces.contains(&fid) {
             -1.0
         } else {
             1.0
         };
-        let target_rad = sign * 90.0_f64.to_radians();
-        let local_rad = if !should_fold {
-            base_rad
-        } else if child_t <= 1.0 {
-            base_rad + (target_rad - base_rad) * child_t
+
+        let mut deg = if ordered_count > 0 {
+            let stage = order_slot[fid].unwrap_or(ordered_count) as f64;
+            let n = total_stages as f64;
+            if global_p <= 1.0 {
+                let child_t = (global_p * n - stage).clamp(0.0, 1.0);
+                base_deg + (sign * 90.0 - base_deg) * child_t
+            } else {
+                let extra_t = (global_p - 1.0).clamp(0.0, 1.0);
+                sign * (90.0 + 90.0 * extra_t)
+            }
+        } else if base_deg.abs() < 1e-6 {
+            // Direct 1:1 angle mapping: slider 0°..=180° folds directly 0°..=±180°
+            sign * slider_deg
         } else {
-            sign * (child_t * 90.0).to_radians()
+            // Smoothly continue folding from frozen pose `base_deg` by `sign * slider_deg`
+            (base_deg + sign * slider_deg).clamp(-180.0, 180.0)
         };
-        if local_rad.abs() > 1e-6 {
-            out.push((fid, local_rad));
+
+        // Apply per-face locked maximum angle cap (prevents folding past locked max!)
+        if let Some(cap) = cap_map[fid] {
+            if sign >= 0.0 {
+                deg = deg.min(cap.max(base_deg));
+            } else {
+                deg = deg.max((-cap).min(base_deg));
+            }
+        }
+
+        let rad = deg.to_radians();
+        if rad.abs() > 1e-6 {
+            out.push((fid, rad));
         }
     }
     out
@@ -1033,5 +1067,217 @@ mod tests {
         let a1 = ang_end.iter().find(|&&(id, _)| id == flaps[1]).unwrap().1.to_degrees();
         assert!((a0 - 45.0).abs() < 1e-6, "flap[0] should cap at 45°, got {a0}");
         assert!((a1 - 180.0).abs() < 1e-6, "flap[1] should reach true 180°, got {a1}");
+    }
+
+    #[test]
+    fn test_true_180_deg_geometry_and_per_face_max_caps_zero_jump() {
+        let mut doc = Document::new();
+        // Base 100x80 with 4 fold hinges + 4 flaps of 30mm
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, -30.0), Vec2::new(100.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, -30.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 110.0), Vec2::new(100.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 110.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-30.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 0.0), Vec2::new(-30.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(130.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 0.0), Vec2::new(130.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| Some(f.id) != graph.base_face_id)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(flaps.len(), 4);
+
+        // 1. Default / cleared state (manual_faces = Some(&[])) stays 100% flat even at progress = 2.0 (180°)
+        let cleared_ang = compute_current_face_angles(
+            &graph,
+            2.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[]),
+                ..Default::default()
+            },
+        );
+        assert!(cleared_ang.is_empty(), "Cleared animation must stay completely flat (0°)");
+
+        // 2. True 180° geometric fold: at progress = 2.0, flap[0] rotates 180° back over the base (Z ≈ thickness = 2mm, NOT Z ≈ 30mm!)
+        let mesh_180 = build_folded_mesh_with_options(
+            &graph,
+            2.0,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                ..Default::default()
+            },
+        );
+        let f0_max_z_180 = mesh_180
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            f0_max_z_180 < 3.0,
+            "At true 180° fold, flap must fold completely flat back over base (Z <= 2mm), got {f0_max_z_180}"
+        );
+        // Verify its centroid moved inside the base XY footprint [0..100, 0..80]
+        let f0_xs: Vec<f64> = mesh_180
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.x, t.b.x, t.c.x])
+            .collect();
+        let f0_ys: Vec<f64> = mesh_180
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.y, t.b.y, t.c.y])
+            .collect();
+        let min_x = f0_xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_x = f0_xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let min_y = f0_ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_y = f0_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min_x >= -1e-3 && max_x <= 100.0 + 1e-3 && min_y >= -1e-3 && max_y <= 80.0 + 1e-3,
+            "At true 180°, flap must lie over base [0..100, 0..80], got x=[{min_x},{max_x}] y=[{min_y},{max_y}]"
+        );
+
+        // 3. Per-face max caps in manual mode: flap[0] capped at 60°, flap[1] capped at 90°, flap[2] uncapped (180°), flap[3] negative capped at -120°
+        let caps = [(flaps[0], 60.0), (flaps[1], 90.0), (flaps[3], 120.0)];
+        // At slider = 45° (progress = 0.5): none have hit their caps yet -> exact 45°, 45°, 45°, -45°
+        let ang_45 = compute_current_face_angles(
+            &graph,
+            0.5,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&flaps),
+                negative_faces: &[flaps[3]],
+                max_caps_deg: &caps,
+                ..Default::default()
+            },
+        );
+        let get_deg = |v: &[(usize, f64)], id: usize| -> f64 {
+            v.iter().find(|&&(i, _)| i == id).map(|&(_, r)| r.to_degrees()).unwrap_or(0.0)
+        };
+        assert!((get_deg(&ang_45, flaps[0]) - 45.0).abs() < 1e-6);
+        assert!((get_deg(&ang_45, flaps[1]) - 45.0).abs() < 1e-6);
+        assert!((get_deg(&ang_45, flaps[2]) - 45.0).abs() < 1e-6);
+        assert!((get_deg(&ang_45, flaps[3]) + 45.0).abs() < 1e-6);
+
+        // At slider = 90° (progress = 1.0): flap[0] stopped at 60°, flap[1] reached 90° (zero jump!), flap[2]=90°, flap[3]=-90°
+        let ang_90 = compute_current_face_angles(
+            &graph,
+            1.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&flaps),
+                negative_faces: &[flaps[3]],
+                max_caps_deg: &caps,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&ang_90, flaps[0]) - 60.0).abs() < 1e-6);
+        assert!((get_deg(&ang_90, flaps[1]) - 90.0).abs() < 1e-6);
+        assert!((get_deg(&ang_90, flaps[2]) - 90.0).abs() < 1e-6);
+        assert!((get_deg(&ang_90, flaps[3]) + 90.0).abs() < 1e-6);
+
+        // At slider = 180° (progress = 2.0): caps hold rock-solid while uncapped flap[2] reaches full 180°!
+        let ang_180 = compute_current_face_angles(
+            &graph,
+            2.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&flaps),
+                negative_faces: &[flaps[3]],
+                max_caps_deg: &caps,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&ang_180, flaps[0]) - 60.0).abs() < 1e-6);
+        assert!((get_deg(&ang_180, flaps[1]) - 90.0).abs() < 1e-6);
+        assert!((get_deg(&ang_180, flaps[2]) - 180.0).abs() < 1e-6);
+        assert!((get_deg(&ang_180, flaps[3]) + 120.0).abs() < 1e-6);
+
+        // 4. Locking track #1 at 90° (end_t = 0.5, end_deg = 90.0) produces ZERO jump at progress = 1.0
+        //    and stays locked at 90° while track #2 folds cleanly from t=0.5..1.0 up to 180°!
+        let locked_tracks = [
+            FoldTrackSpec {
+                face_id: flaps[0],
+                start_t: 0.0,
+                end_t: 0.5,
+                start_deg: 0.0,
+                end_deg: 90.0,
+            },
+            FoldTrackSpec {
+                face_id: flaps[1],
+                start_t: 0.5,
+                end_t: 1.0,
+                start_deg: 0.0,
+                end_deg: 180.0,
+            },
+        ];
+        let t_mid = compute_current_face_angles(
+            &graph,
+            1.0, // slider 90° -> t_norm = 0.5
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0], flaps[1]]),
+                fold_tracks: &locked_tracks,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&t_mid, flaps[0]) - 90.0).abs() < 1e-6, "Locked track #1 must stay at exact 90° at slider 90°");
+        assert!((get_deg(&t_mid, flaps[1]) - 0.0).abs() < 1e-6, "Track #2 should start at 0° at slider 90°");
+
+        let t_end = compute_current_face_angles(
+            &graph,
+            2.0, // slider 180° -> t_norm = 1.0
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0], flaps[1]]),
+                fold_tracks: &locked_tracks,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&t_end, flaps[0]) - 90.0).abs() < 1e-6, "Locked track #1 must NOT fold past 90° at slider 180°");
+        assert!((get_deg(&t_end, flaps[1]) - 180.0).abs() < 1e-6, "Track #2 must reach true 180° at slider 180°");
+
+        // 5. Pose-freeze (Reset animación) + continuing fold on frozen face starts smoothly from 45° without jumping to 0°
+        let frozen_pose = [(flaps[0], 45.0_f64.to_radians())];
+        let cont_0 = compute_current_face_angles(
+            &graph,
+            0.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                base_angles_rad: &frozen_pose,
+                ..Default::default()
+            },
+        );
+        let cont_45 = compute_current_face_angles(
+            &graph,
+            0.5, // +45°
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                base_angles_rad: &frozen_pose,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&cont_0, flaps[0]) - 45.0).abs() < 1e-6);
+        assert!((get_deg(&cont_45, flaps[0]) - 90.0).abs() < 1e-6);
     }
 }

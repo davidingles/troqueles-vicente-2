@@ -1612,7 +1612,17 @@ pub fn export_pdf_bytes(
     planar: Option<&crate::planar::PlanarGraph>,
     dims_mode: crate::renderer_2d::DimsMode,
 ) -> Result<Vec<u8>, String> {
-    if doc.segments.is_empty() && doc.texts.is_empty() {
+    export_pdf_bytes_with_notes(doc, mode, planar, dims_mode, &[])
+}
+
+pub fn export_pdf_bytes_with_notes(
+    doc: &Document,
+    mode: PdfPageMode,
+    planar: Option<&crate::planar::PlanarGraph>,
+    dims_mode: crate::renderer_2d::DimsMode,
+    paint_items: &[crate::renderer_2d::PaintItem],
+) -> Result<Vec<u8>, String> {
+    if doc.segments.is_empty() && doc.texts.is_empty() && paint_items.is_empty() {
         return Err("El lienzo está vacío. No hay trazos para exportar a PDF.".into());
     }
 
@@ -1702,6 +1712,12 @@ pub fn export_pdf_bytes(
         }
     }
 
+    for item in paint_items {
+        let (a, b) = item.world_aabb();
+        include_pt(a);
+        include_pt(b);
+    }
+
     if !min_x.is_finite() {
         min_x = 0.0;
         max_x = 100.0;
@@ -1745,8 +1761,116 @@ pub fn export_pdf_bytes(
     };
 
     // Build PDF content stream (PDF coordinate system is already +X right, +Y up — exact match to CAD!)
-    let mut stream = String::with_capacity(doc.segments.len() * 64 + 1024);
+    let mut stream = String::with_capacity(doc.segments.len() * 64 + paint_items.len() * 96 + 1024);
     stream.push_str("1 J 1 j [] 0 d\n"); // round caps/joins, ALWAYS continuous solid lines
+
+    // 0. Canvas Paint Annotations / Notes (drawn underneath dieline vectors so dieline stays crisp on top!)
+    for item in paint_items {
+        let r = item.rgba[0] as f64 / 255.0;
+        let g = item.rgba[1] as f64 / 255.0;
+        let b = item.rgba[2] as f64 / 255.0;
+        stream.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {r:.3} {g:.3} {b:.3} rg\n"));
+        match &item.kind {
+            crate::renderer_2d::PaintItemKind::Stroke { pts, radius_mm, erase } => {
+                if *erase || pts.is_empty() {
+                    continue;
+                }
+                let lw = (*radius_mm * 2.0 * scale * pt_per_mm).clamp(0.6, 40.0);
+                stream.push_str(&format!("{lw:.2} w\n"));
+                let (x0, y0) = to_pt(item.unrot_to_world(pts[0]));
+                stream.push_str(&format!("{x0:.3} {y0:.3} m "));
+                if pts.len() == 1 {
+                    stream.push_str(&format!("{:.3} {y0:.3} l S\n", x0 + 0.2));
+                } else {
+                    for &pt in &pts[1..] {
+                        let (x, y) = to_pt(item.unrot_to_world(pt));
+                        stream.push_str(&format!("{x:.3} {y:.3} l "));
+                    }
+                    stream.push_str("S\n");
+                }
+            }
+            crate::renderer_2d::PaintItemKind::Oval { p1, p2, stroke_mm, filled } => {
+                let c = Vec2::new(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y));
+                let rx = 0.5 * (p2.x - p1.x).abs();
+                let ry = 0.5 * (p2.y - p1.y).abs();
+                let lw = (*stroke_mm * scale * pt_per_mm).clamp(0.6, 40.0);
+                stream.push_str(&format!("{lw:.2} w\n"));
+                for k in 0..48 {
+                    let a = (k as f64) * std::f64::consts::TAU / 48.0;
+                    let (x, y) = to_pt(item.unrot_to_world(Vec2::new(c.x + a.cos() * rx, c.y + a.sin() * ry)));
+                    if k == 0 {
+                        stream.push_str(&format!("{x:.3} {y:.3} m "));
+                    } else {
+                        stream.push_str(&format!("{x:.3} {y:.3} l "));
+                    }
+                }
+                stream.push_str(if *filled { "h f\n" } else { "h S\n" });
+            }
+            crate::renderer_2d::PaintItemKind::Rect { p1, p2, stroke_mm, filled } => {
+                let x0 = p1.x.min(p2.x);
+                let x1 = p1.x.max(p2.x);
+                let y0 = p1.y.min(p2.y);
+                let y1 = p1.y.max(p2.y);
+                let lw = (*stroke_mm * scale * pt_per_mm).clamp(0.6, 40.0);
+                stream.push_str(&format!("{lw:.2} w\n"));
+                let pts = [
+                    Vec2::new(x0, y1),
+                    Vec2::new(x1, y1),
+                    Vec2::new(x1, y0),
+                    Vec2::new(x0, y0),
+                ];
+                for (k, pt) in pts.iter().enumerate() {
+                    let (x, y) = to_pt(item.unrot_to_world(*pt));
+                    if k == 0 {
+                        stream.push_str(&format!("{x:.3} {y:.3} m "));
+                    } else {
+                        stream.push_str(&format!("{x:.3} {y:.3} l "));
+                    }
+                }
+                stream.push_str(if *filled { "h f\n" } else { "h S\n" });
+            }
+            crate::renderer_2d::PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                let wp1 = item.unrot_to_world(*p1);
+                let wp2 = item.unrot_to_world(*p2);
+                let lw = (*stroke_mm * scale * pt_per_mm).clamp(0.7, 40.0);
+                stream.push_str(&format!("{lw:.2} w\n"));
+                let (x1, y1) = to_pt(wp1);
+                let (x2, y2) = to_pt(wp2);
+                stream.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\n"));
+                let dir = wp2 - wp1;
+                let len = dir.len();
+                if len > 1e-3 {
+                    let u = Vec2::new(dir.x / len, dir.y / len);
+                    let perp = Vec2::new(-u.y, u.x);
+                    let head_len = (stroke_mm * 3.6).clamp(8.0, len * 0.45);
+                    let head_w = head_len * 0.52;
+                    let base = Vec2::new(wp2.x - u.x * head_len, wp2.y - u.y * head_len);
+                    let (lx, ly) = to_pt(Vec2::new(base.x + perp.x * head_w, base.y + perp.y * head_w));
+                    let (rx, ry) = to_pt(Vec2::new(base.x - perp.x * head_w, base.y - perp.y * head_w));
+                    stream.push_str(&format!("{x2:.3} {y2:.3} m {lx:.3} {ly:.3} l S {x2:.3} {y2:.3} m {rx:.3} {ry:.3} l S\n"));
+                }
+            }
+            crate::renderer_2d::PaintItemKind::Text { pos, text, height_mm } => {
+                if !text.trim().is_empty() {
+                    let f_pt = (*height_mm * scale * pt_per_mm).clamp(5.0, 144.0);
+                    let (tx, ty) = to_pt(item.unrot_to_world(*pos));
+                    let esc = pdf_escape_winansi(text);
+                    if item.rotation_deg.abs() < 0.25 {
+                        stream.push_str(&format!(
+                            "BT /F1 {f_pt:.2} Tf {tx:.3} {:.3} Td ({esc}) Tj ET\n",
+                            ty - f_pt * 0.35
+                        ));
+                    } else {
+                        let (s, c) = item.rotation_deg.to_radians().sin_cos();
+                        stream.push_str(&format!(
+                            "BT /F1 {f_pt:.2} Tf {c:.4} {s:.4} {:.4} {c:.4} {tx:.3} {ty:.3} Tm ({esc}) Tj ET\n",
+                            -s
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Visible Dimensions (drawn underneath cut/fold lines, matching the 2D canvas)
     let dim_font_pt = match mode {
@@ -2142,5 +2266,45 @@ mod tests {
             (len - 352.7778).abs() < 0.05,
             "Expected ~352.78 mm after group scale transform, got {len:.3}"
         );
+    }
+
+    #[test]
+    fn test_pdf_export_includes_off_dieline_paint_annotations() {
+        let mut doc = Document::new();
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 60.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 60.0), Vec2::new(0.0, 60.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 60.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+
+        let notes = [
+            crate::renderer_2d::PaintItem {
+                kind: crate::renderer_2d::PaintItemKind::Text {
+                    pos: Vec2::new(160.0, 80.0),
+                    text: "NOTA CLIENTE".to_string(),
+                    height_mm: 12.0,
+                },
+                rgba: [220, 38, 38, 255],
+                rotation_deg: 0.0,
+            },
+            crate::renderer_2d::PaintItem {
+                kind: crate::renderer_2d::PaintItemKind::Arrow {
+                    p1: Vec2::new(155.0, 75.0),
+                    p2: Vec2::new(105.0, 55.0),
+                    stroke_mm: 2.0,
+                },
+                rgba: [220, 38, 38, 255],
+                rotation_deg: 0.0,
+            },
+        ];
+        let pdf = export_pdf_bytes_with_notes(
+            &doc,
+            PdfPageMode::Scale1to1,
+            None,
+            crate::renderer_2d::DimsMode::Hidden,
+            &notes,
+        )
+        .expect("PDF with off-dieline notes should export");
+        let pdf_str = String::from_utf8_lossy(&pdf);
+        assert!(pdf_str.contains("NOTA CLIENTE"), "Exported PDF must include off-dieline client annotation text");
     }
 }

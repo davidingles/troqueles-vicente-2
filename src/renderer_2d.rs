@@ -258,6 +258,336 @@ pub enum PaintItemKind {
 pub struct PaintItem {
     pub kind: PaintItemKind,
     pub rgba: [u8; 4],
+    pub rotation_deg: f64,
+}
+
+impl PaintItem {
+    /// Returns `(center, width_mm, height_mm)` of this item in its unrotated local frame.
+    pub fn unrotated_bounds(&self) -> (Vec2, f64, f64) {
+        let (min_x, max_x, min_y, max_y) = match &self.kind {
+            PaintItemKind::Stroke { pts, radius_mm, .. } => {
+                if pts.is_empty() {
+                    return (Vec2::ZERO, 10.0, 10.0);
+                }
+                let mut x0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                for p in pts {
+                    x0 = x0.min(p.x);
+                    x1 = x1.max(p.x);
+                    y0 = y0.min(p.y);
+                    y1 = y1.max(p.y);
+                }
+                let pad = radius_mm.max(1.5);
+                (x0 - pad, x1 + pad, y0 - pad, y1 + pad)
+            }
+            PaintItemKind::Oval { p1, p2, .. } | PaintItemKind::Rect { p1, p2, .. } => (
+                p1.x.min(p2.x),
+                p1.x.max(p2.x),
+                p1.y.min(p2.y),
+                p1.y.max(p2.y),
+            ),
+            PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                let pad = (stroke_mm * 2.0).max(4.0);
+                (
+                    p1.x.min(p2.x) - pad,
+                    p1.x.max(p2.x) + pad,
+                    p1.y.min(p2.y) - pad,
+                    p1.y.max(p2.y) + pad,
+                )
+            }
+            PaintItemKind::Text { pos, text, height_mm } => {
+                let w = (text.chars().count().max(1) as f64) * height_mm * 0.62;
+                let h = height_mm.max(4.0);
+                (pos.x, pos.x + w, pos.y - h * 0.55, pos.y + h * 0.55)
+            }
+        };
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + max_y);
+        let w = (max_x - min_x).max(6.0);
+        let h = (max_y - min_y).max(6.0);
+        (Vec2::new(cx, cy), w, h)
+    }
+
+    /// Rotates a point from this item's unrotated frame into world space around its center.
+    pub fn unrot_to_world(&self, p: Vec2) -> Vec2 {
+        if self.rotation_deg.abs() < 1e-6 {
+            return p;
+        }
+        let (c, _, _) = self.unrotated_bounds();
+        let d = p - c;
+        let (s, cs) = self.rotation_deg.to_radians().sin_cos();
+        Vec2::new(c.x + d.x * cs - d.y * s, c.y + d.x * s + d.y * cs)
+    }
+
+    /// Transforms a world-space point into this item's unrotated frame.
+    pub fn world_to_unrot(&self, p: Vec2) -> Vec2 {
+        if self.rotation_deg.abs() < 1e-6 {
+            return p;
+        }
+        let (c, _, _) = self.unrotated_bounds();
+        let d = p - c;
+        let (s, cs) = (-self.rotation_deg).to_radians().sin_cos();
+        Vec2::new(c.x + d.x * cs - d.y * s, c.y + d.x * s + d.y * cs)
+    }
+
+    pub fn world_corners(&self) -> [Vec2; 4] {
+        let (center, w, h) = self.unrotated_bounds();
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let (s, cs) = self.rotation_deg.to_radians().sin_cos();
+        let xf = |lx: f64, ly: f64| -> Vec2 {
+            Vec2::new(center.x + lx * cs - ly * s, center.y + lx * s + ly * cs)
+        };
+        [xf(-hw, hh), xf(hw, hh), xf(hw, -hh), xf(-hw, -hh)]
+    }
+
+    pub fn world_edge_mids(&self) -> [Vec2; 4] {
+        let c = self.world_corners();
+        [
+            (c[0] + c[1]) * 0.5,
+            (c[1] + c[2]) * 0.5,
+            (c[2] + c[3]) * 0.5,
+            (c[3] + c[0]) * 0.5,
+        ]
+    }
+
+    pub fn rotate_handle_world(&self, zoom: f64) -> Vec2 {
+        let (center, _, h) = self.unrotated_bounds();
+        let hh = h * 0.5 + 22.0 / zoom.max(0.05);
+        let (s, cs) = self.rotation_deg.to_radians().sin_cos();
+        Vec2::new(center.x - hh * s, center.y + hh * cs)
+    }
+
+    pub fn world_aabb(&self) -> (Vec2, Vec2) {
+        let c = self.world_corners();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pt in c {
+            min_x = min_x.min(pt.x);
+            max_x = max_x.max(pt.x);
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+        }
+        (Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+    }
+
+    pub fn hit_test_world(&self, p_world: Vec2, tol_mm: f64) -> bool {
+        let p = self.world_to_unrot(p_world);
+        match &self.kind {
+            PaintItemKind::Stroke { pts, radius_mm, .. } => {
+                let r = radius_mm.max(tol_mm);
+                if pts.len() == 1 {
+                    return pts[0].dist(p) <= r;
+                }
+                for w in pts.windows(2) {
+                    let ab = w[1] - w[0];
+                    let len_sq = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len_sq > 1e-6 {
+                        (((p.x - w[0].x) * ab.x + (p.y - w[0].y) * ab.y) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let proj = Vec2::new(w[0].x + ab.x * t, w[0].y + ab.y * t);
+                    if proj.dist(p) <= r {
+                        return true;
+                    }
+                }
+                false
+            }
+            PaintItemKind::Oval { p1, p2, .. } | PaintItemKind::Rect { p1, p2, .. } => {
+                let min_x = p1.x.min(p2.x) - tol_mm;
+                let max_x = p1.x.max(p2.x) + tol_mm;
+                let min_y = p1.y.min(p2.y) - tol_mm;
+                let max_y = p1.y.max(p2.y) + tol_mm;
+                p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+            }
+            PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                let ab = *p2 - *p1;
+                let len_sq = ab.x * ab.x + ab.y * ab.y;
+                let t = if len_sq > 1e-6 {
+                    (((p.x - p1.x) * ab.x + (p.y - p1.y) * ab.y) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let proj = Vec2::new(p1.x + ab.x * t, p1.y + ab.y * t);
+                proj.dist(p) <= stroke_mm.max(tol_mm) + 4.0
+            }
+            PaintItemKind::Text { pos, text, height_mm } => {
+                let w = (text.chars().count().max(1) as f64) * height_mm * 0.62;
+                let h = height_mm.max(4.0);
+                p.x >= pos.x - tol_mm
+                    && p.x <= pos.x + w + tol_mm
+                    && p.y >= pos.y - h * 0.6 - tol_mm
+                    && p.y <= pos.y + h * 0.6 + tol_mm
+            }
+        }
+    }
+
+    pub fn translate(&mut self, delta: Vec2) {
+        match &mut self.kind {
+            PaintItemKind::Stroke { pts, .. } => {
+                for pt in pts {
+                    *pt = *pt + delta;
+                }
+            }
+            PaintItemKind::Oval { p1, p2, .. }
+            | PaintItemKind::Rect { p1, p2, .. }
+            | PaintItemKind::Arrow { p1, p2, .. } => {
+                *p1 = *p1 + delta;
+                *p2 = *p2 + delta;
+            }
+            PaintItemKind::Text { pos, .. } => {
+                *pos = *pos + delta;
+            }
+        }
+    }
+
+    /// Returns a copy of `orig` scaled cleanly into `(new_center, new_w, new_h)` in its unrotated frame.
+    pub fn scaled_from_orig(orig: &PaintItem, new_center: Vec2, new_w: f64, new_h: f64) -> PaintItem {
+        let (orig_c, orig_w, orig_h) = orig.unrotated_bounds();
+        let fx = (new_w / orig_w.max(1.0)).clamp(0.05, 50.0);
+        let fy = (new_h / orig_h.max(1.0)).clamp(0.05, 50.0);
+        let map_pt = |p: Vec2| -> Vec2 {
+            Vec2::new(
+                new_center.x + (p.x - orig_c.x) * fx,
+                new_center.y + (p.y - orig_c.y) * fy,
+            )
+        };
+        let kind = match &orig.kind {
+            PaintItemKind::Stroke { pts, radius_mm, erase } => PaintItemKind::Stroke {
+                pts: pts.iter().map(|&pt| map_pt(pt)).collect(),
+                radius_mm: (*radius_mm * (0.5 * (fx + fy)).sqrt()).clamp(0.4, 80.0),
+                erase: *erase,
+            },
+            PaintItemKind::Oval { p1, p2, stroke_mm, filled } => PaintItemKind::Oval {
+                p1: map_pt(*p1),
+                p2: map_pt(*p2),
+                stroke_mm: *stroke_mm,
+                filled: *filled,
+            },
+            PaintItemKind::Rect { p1, p2, stroke_mm, filled } => PaintItemKind::Rect {
+                p1: map_pt(*p1),
+                p2: map_pt(*p2),
+                stroke_mm: *stroke_mm,
+                filled: *filled,
+            },
+            PaintItemKind::Arrow { p1, p2, stroke_mm } => PaintItemKind::Arrow {
+                p1: map_pt(*p1),
+                p2: map_pt(*p2),
+                stroke_mm: *stroke_mm,
+            },
+            PaintItemKind::Text { pos, text, height_mm } => PaintItemKind::Text {
+                pos: map_pt(*pos),
+                text: text.clone(),
+                height_mm: (*height_mm * fy).clamp(2.5, 300.0),
+            },
+        };
+        PaintItem {
+            kind,
+            rgba: orig.rgba,
+            rotation_deg: orig.rotation_deg,
+        }
+    }
+}
+
+/// Independent movable, scalable, rotatable, flippable photo layer positioned under drawn items
+/// and under the dieline vectors.
+#[derive(Clone)]
+pub struct PhotoLayer {
+    pub texture: egui::TextureHandle,
+    pub orig_w: usize,
+    pub orig_h: usize,
+    pub raw_rgba: Vec<u8>,
+    pub center: Vec2,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub name: String,
+}
+
+impl PhotoLayer {
+    pub fn world_corners(&self) -> [Vec2; 4] {
+        let hw = self.width_mm * 0.5;
+        let hh = self.height_mm * 0.5;
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        let xform = |lx: f64, ly: f64| -> Vec2 {
+            Vec2::new(
+                self.center.x + lx * c - ly * s,
+                self.center.y + lx * s + ly * c,
+            )
+        };
+        [
+            xform(-hw, hh),
+            xform(hw, hh),
+            xform(hw, -hh),
+            xform(-hw, -hh),
+        ]
+    }
+
+    pub fn world_edge_mids(&self) -> [Vec2; 4] {
+        let c = self.world_corners();
+        [
+            (c[0] + c[1]) * 0.5,
+            (c[1] + c[2]) * 0.5,
+            (c[2] + c[3]) * 0.5,
+            (c[3] + c[0]) * 0.5,
+        ]
+    }
+
+    pub fn rotate_handle_world(&self, zoom: f64) -> Vec2 {
+        let hh = self.height_mm * 0.5 + 22.0 / zoom.max(0.05);
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        Vec2::new(self.center.x - hh * s, self.center.y + hh * c)
+    }
+
+    pub fn world_to_local(&self, p: Vec2) -> Vec2 {
+        let d = p - self.center;
+        let (s, c) = (-self.rotation_deg).to_radians().sin_cos();
+        Vec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
+    }
+
+    pub fn contains_world(&self, p: Vec2) -> bool {
+        let l = self.world_to_local(p);
+        l.x.abs() <= self.width_mm * 0.5 && l.y.abs() <= self.height_mm * 0.5
+    }
+
+    /// Samples this photo at world coordinate `p` (returns `None` if outside photo bounds).
+    pub fn sample_world(&self, p: Vec2) -> Option<[u8; 4]> {
+        if self.orig_w == 0 || self.orig_h == 0 || self.width_mm <= 1e-6 || self.height_mm <= 1e-6 {
+            return None;
+        }
+        let l = self.world_to_local(p);
+        let mut u = l.x / self.width_mm + 0.5;
+        let mut v = 0.5 - l.y / self.height_mm;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        if self.flip_x {
+            u = 1.0 - u;
+        }
+        if self.flip_y {
+            v = 1.0 - v;
+        }
+        let sx = ((u * (self.orig_w as f64)).floor() as usize).min(self.orig_w - 1);
+        let sy = ((v * (self.orig_h as f64)).floor() as usize).min(self.orig_h - 1);
+        let off = (sy * self.orig_w + sx) * 4;
+        if off + 4 <= self.raw_rgba.len() {
+            Some([
+                self.raw_rgba[off],
+                self.raw_rgba[off + 1],
+                self.raw_rgba[off + 2],
+                self.raw_rgba[off + 3],
+            ])
+        } else {
+            None
+        }
+    }
 }
 
 pub struct ArtworkOverlay {
@@ -268,9 +598,9 @@ pub struct ArtworkOverlay {
     pub base_pixels: Vec<u8>,
     /// Optional cardboard fill (`Cartón` brown or `Blanco` white) masked strictly to solid `planar.faces` (respecting islands/holes).
     pub board_fill: Option<[u8; 4]>,
-    /// Optional loaded photo `(orig_w, orig_h, rgba)` composited UNDERNEATH all drawn `items`.
-    pub photo_layer: Option<(usize, usize, Vec<u8>)>,
-    /// Independent movable raster paint items drawn ON TOP of `board_fill` and `photo_layer`.
+    /// Optional independent movable/scalable/rotatable photo layer placed UNDERNEATH all drawn `items`.
+    pub photo: Option<PhotoLayer>,
+    /// Independent transformable paint items drawn ON TOP of `board_fill` and `photo` (and unbounded across the entire 2D canvas!).
     pub items: Vec<PaintItem>,
     pub center: Vec2,
     pub width_mm: f64,
@@ -590,67 +920,106 @@ impl ArtworkOverlay {
             }
         }
 
-        // Layer 2: Loaded photo layer (sits UNDERNEATH all drawn items!)
-        if let Some((pw, ph, ref photo)) = self.photo_layer {
-            let inner_w = self.tex_w - 2;
-            let inner_h = self.tex_h - 2;
-            for y in 0..inner_h {
-                let sy = ((y * ph) / inner_h.max(1)).min(ph.saturating_sub(1));
-                for x in 0..inner_w {
-                    let sx = ((x * pw) / inner_w.max(1)).min(pw.saturating_sub(1));
-                    let src_off = (sy * pw + sx) * 4;
-                    let rgba = [
-                        photo[src_off],
-                        photo[src_off + 1],
-                        photo[src_off + 2],
-                        photo[src_off + 3],
-                    ];
-                    if rgba[3] > 0 {
-                        let dst_off = ((y + 1) * self.tex_w + (x + 1)) * 4;
-                        let sa = rgba[3] as f64 / 255.0;
-                        let da = self.pixels[dst_off + 3] as f64 / 255.0;
-                        let out_a = sa + da * (1.0 - sa);
-                        if out_a > 1e-6 {
-                            for k in 0..3 {
-                                let sc = rgba[k] as f64;
-                                let dc = self.pixels[dst_off + k] as f64;
-                                self.pixels[dst_off + k] =
-                                    ((sc * sa + dc * da * (1.0 - sa)) / out_a).round().clamp(0.0, 255.0) as u8;
+        // Layer 2: Independent movable/scalable/rotatable photo layer (sits UNDERNEATH all drawn items!)
+        if let Some(ref photo) = self.photo {
+            let inner_w = (self.tex_w.saturating_sub(2)).max(1) as f64;
+            let inner_h = (self.tex_h.saturating_sub(2)).max(1) as f64;
+            let (sr, cr) = self.rotation_deg.to_radians().sin_cos();
+            for y in 0..(self.tex_h - 2) {
+                let mut v = (y as f64 + 0.5) / inner_h;
+                if self.flip_y {
+                    v = 1.0 - v;
+                }
+                let ly = (0.5 - v) * self.height_mm;
+                for x in 0..(self.tex_w - 2) {
+                    let mut u = (x as f64 + 0.5) / inner_w;
+                    if self.flip_x {
+                        u = 1.0 - u;
+                    }
+                    let lx = (u - 0.5) * self.width_mm;
+                    let w = Vec2::new(
+                        self.center.x + lx * cr - ly * sr,
+                        self.center.y + lx * sr + ly * cr,
+                    );
+                    if let Some(rgba) = photo.sample_world(w) {
+                        if rgba[3] > 0 {
+                            let dst_off = ((y + 1) * self.tex_w + (x + 1)) * 4;
+                            let sa = rgba[3] as f64 / 255.0;
+                            let da = self.pixels[dst_off + 3] as f64 / 255.0;
+                            let out_a = sa + da * (1.0 - sa);
+                            if out_a > 1e-6 {
+                                for k in 0..3 {
+                                    let sc = rgba[k] as f64;
+                                    let dc = self.pixels[dst_off + k] as f64;
+                                    self.pixels[dst_off + k] = ((sc * sa + dc * da * (1.0 - sa)) / out_a)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
+                                self.pixels[dst_off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
                             }
-                            self.pixels[dst_off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
             }
         }
 
-        // Save composite background into base_pixels so Eraser restores cleanly to board_fill + photo_layer
+        // Save composite background into base_pixels
         self.base_pixels = self.pixels.clone();
 
-        // Layer 3: Independent movable paint items ON TOP
+        // Layer 3: Independent transformable paint items ON TOP (respecting item rotation!)
         let items_clone = self.items.clone();
         for item in &items_clone {
             match &item.kind {
                 PaintItemKind::Stroke { pts, radius_mm, erase } => {
+                    if *erase {
+                        continue;
+                    }
                     if pts.len() == 1 {
-                        self.raster_capsule(pts[0], pts[0], item.rgba, *radius_mm, *erase);
+                        let w0 = item.unrot_to_world(pts[0]);
+                        self.raster_capsule(w0, w0, item.rgba, *radius_mm, false);
                     } else {
                         for w in pts.windows(2) {
-                            self.raster_capsule(w[0], w[1], item.rgba, *radius_mm, *erase);
+                            let wa = item.unrot_to_world(w[0]);
+                            let wb = item.unrot_to_world(w[1]);
+                            self.raster_capsule(wa, wb, item.rgba, *radius_mm, false);
                         }
                     }
                 }
                 PaintItemKind::Oval { p1, p2, stroke_mm, filled } => {
-                    self.raster_oval(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                    if item.rotation_deg.abs() < 1e-3 {
+                        self.raster_oval(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                    } else {
+                        let c = Vec2::new(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y));
+                        let rx = 0.5 * (p2.x - p1.x).abs();
+                        let ry = 0.5 * (p2.y - p1.y).abs();
+                        let segs = 36usize;
+                        let mut prev = item.unrot_to_world(Vec2::new(c.x + rx, c.y));
+                        for k in 1..=segs {
+                            let a = (k as f64) * std::f64::consts::TAU / (segs as f64);
+                            let cur = item.unrot_to_world(Vec2::new(c.x + a.cos() * rx, c.y + a.sin() * ry));
+                            self.raster_capsule(prev, cur, item.rgba, *stroke_mm * 0.5, false);
+                            prev = cur;
+                        }
+                    }
                 }
                 PaintItemKind::Rect { p1, p2, stroke_mm, filled } => {
-                    self.raster_rect(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                    if item.rotation_deg.abs() < 1e-3 {
+                        self.raster_rect(*p1, *p2, item.rgba, *stroke_mm, *filled);
+                    } else {
+                        let cs = item.world_corners();
+                        for i in 0..4 {
+                            self.raster_capsule(cs[i], cs[(i + 1) % 4], item.rgba, *stroke_mm * 0.5, false);
+                        }
+                    }
                 }
                 PaintItemKind::Arrow { p1, p2, stroke_mm } => {
-                    self.raster_arrow(*p1, *p2, item.rgba, *stroke_mm);
+                    let wp1 = item.unrot_to_world(*p1);
+                    let wp2 = item.unrot_to_world(*p2);
+                    self.raster_arrow(wp1, wp2, item.rgba, *stroke_mm);
                 }
                 PaintItemKind::Text { pos, text, height_mm } => {
-                    self.raster_text(*pos, text, item.rgba, *height_mm);
+                    let wp = item.unrot_to_world(*pos);
+                    self.raster_text(wp, text, item.rgba, *height_mm);
                 }
             }
         }
@@ -658,42 +1027,10 @@ impl ArtworkOverlay {
         self.upload_pixels();
     }
 
-    /// Hit-tests independent drawn items from top (last) to bottom (first).
+    /// Hit-tests independent drawn items from top (last) to bottom (first), accounting for item rotation.
     pub fn hit_test_item_world(&self, p: Vec2, tol_mm: f64) -> Option<usize> {
         for (idx, item) in self.items.iter().enumerate().rev() {
-            let hit = match &item.kind {
-                PaintItemKind::Stroke { pts, radius_mm, .. } => {
-                    let r = radius_mm.max(tol_mm);
-                    pts.iter().any(|&q| q.dist(p) <= r)
-                }
-                PaintItemKind::Oval { p1, p2, .. } | PaintItemKind::Rect { p1, p2, .. } => {
-                    let min_x = p1.x.min(p2.x) - tol_mm;
-                    let max_x = p1.x.max(p2.x) + tol_mm;
-                    let min_y = p1.y.min(p2.y) - tol_mm;
-                    let max_y = p1.y.max(p2.y) + tol_mm;
-                    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
-                }
-                PaintItemKind::Arrow { p1, p2, stroke_mm } => {
-                    let ab = *p2 - *p1;
-                    let len_sq = ab.x * ab.x + ab.y * ab.y;
-                    let t = if len_sq > 1e-6 {
-                        (((p.x - p1.x) * ab.x + (p.y - p1.y) * ab.y) / len_sq).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let proj = Vec2::new(p1.x + ab.x * t, p1.y + ab.y * t);
-                    proj.dist(p) <= stroke_mm.max(tol_mm) + 4.0
-                }
-                PaintItemKind::Text { pos, text, height_mm } => {
-                    let w = (text.chars().count().max(1) as f64) * height_mm * 0.85;
-                    let h = *height_mm;
-                    p.x >= pos.x - tol_mm
-                        && p.x <= pos.x + w + tol_mm
-                        && p.y >= pos.y - h * 0.6 - tol_mm
-                        && p.y <= pos.y + h * 0.6 + tol_mm
-                }
-            };
-            if hit {
+            if item.hit_test_world(p, tol_mm) {
                 return Some(idx);
             }
         }
@@ -702,25 +1039,66 @@ impl ArtworkOverlay {
 
     /// Moves an independent drawn item by `delta` in world millimeters.
     pub fn translate_item(&mut self, idx: usize, delta: Vec2) {
-        let Some(item) = self.items.get_mut(idx) else {
-            return;
-        };
-        match &mut item.kind {
-            PaintItemKind::Stroke { pts, .. } => {
-                for pt in pts {
-                    *pt = *pt + delta;
+        if let Some(item) = self.items.get_mut(idx) {
+            item.translate(delta);
+        }
+    }
+
+    /// Object & partial-stroke eraser working anywhere on the infinite 2D canvas.
+    pub fn erase_at_world(&mut self, p_world: Vec2, radius_mm: f64) -> bool {
+        let r = radius_mm.max(2.0);
+        let mut modified = false;
+        let mut new_items: Vec<PaintItem> = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            match &item.kind {
+                PaintItemKind::Stroke { pts, radius_mm: sr, erase } => {
+                    let p_loc = item.world_to_unrot(p_world);
+                    let hit_r = r + *sr;
+                    if !pts.iter().any(|&q| q.dist(p_loc) <= hit_r) {
+                        new_items.push(item);
+                        continue;
+                    }
+                    modified = true;
+                    // Split stroke into surviving runs outside the eraser radius
+                    let mut run: Vec<Vec2> = Vec::new();
+                    for &pt in pts {
+                        if pt.dist(p_loc) > hit_r {
+                            run.push(pt);
+                        } else if !run.is_empty() {
+                            new_items.push(PaintItem {
+                                kind: PaintItemKind::Stroke {
+                                    pts: std::mem::take(&mut run),
+                                    radius_mm: *sr,
+                                    erase: *erase,
+                                },
+                                rgba: item.rgba,
+                                rotation_deg: item.rotation_deg,
+                            });
+                        }
+                    }
+                    if !run.is_empty() {
+                        new_items.push(PaintItem {
+                            kind: PaintItemKind::Stroke {
+                                pts: run,
+                                radius_mm: *sr,
+                                erase: *erase,
+                            },
+                            rgba: item.rgba,
+                            rotation_deg: item.rotation_deg,
+                        });
+                    }
+                }
+                _ => {
+                    if item.hit_test_world(p_world, r) {
+                        modified = true;
+                    } else {
+                        new_items.push(item);
+                    }
                 }
             }
-            PaintItemKind::Oval { p1, p2, .. }
-            | PaintItemKind::Rect { p1, p2, .. }
-            | PaintItemKind::Arrow { p1, p2, .. } => {
-                *p1 = *p1 + delta;
-                *p2 = *p2 + delta;
-            }
-            PaintItemKind::Text { pos, .. } => {
-                *pos = *pos + delta;
-            }
         }
+        self.items = new_items;
+        modified
     }
 
     fn raster_capsule(&mut self, a_world: Vec2, b_world: Vec2, rgba: [u8; 4], radius_mm: f64, erase: bool) {
@@ -1000,52 +1378,73 @@ fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-pub fn draw_artwork_overlay(
-    painter: &Painter,
-    canvas_rect: Rect,
-    cam: &Camera2D,
-    art: &ArtworkOverlay,
-) {
-    if !art.visible {
-        return;
+fn triangulate_2d_earclip(poly: &[Vec2]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
     }
-    let draw_rect = Rect::from_min_max(
-        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
-        canvas_rect.max,
-    );
-    let p = painter.with_clip_rect(draw_rect);
-    let corners = art.world_corners();
-    let sc: [Pos2; 4] = [
-        cam.world_to_screen(canvas_rect, corners[0]),
-        cam.world_to_screen(canvas_rect, corners[1]),
-        cam.world_to_screen(canvas_rect, corners[2]),
-        cam.world_to_screen(canvas_rect, corners[3]),
-    ];
-    let (u0, u1) = if art.flip_x { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
-    let (v0, v1) = if art.flip_y { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
-    let alpha = (art.opacity.clamp(0.05, 1.0) * 255.0) as u8;
-    let tint = if art.multiply {
-        // Warm kraft preview tint in 2D when Multiply overprint is active
-        Color32::from_rgba_unmultiplied(212, 178, 134, alpha)
+    let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let area2: f64 = (0..n)
+        .map(|i| {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    let mut idx: Vec<usize> = if area2 >= 0.0 {
+        (0..n).collect()
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+        (0..n).rev().collect()
     };
-    let mut mesh = egui::Mesh::with_texture(art.texture.id());
-    mesh.vertices.push(egui::epaint::Vertex { pos: sc[0], uv: Pos2::new(u0, v0), color: tint });
-    mesh.vertices.push(egui::epaint::Vertex { pos: sc[1], uv: Pos2::new(u1, v0), color: tint });
-    mesh.vertices.push(egui::epaint::Vertex { pos: sc[2], uv: Pos2::new(u1, v1), color: tint });
-    mesh.vertices.push(egui::epaint::Vertex { pos: sc[3], uv: Pos2::new(u0, v1), color: tint });
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    p.add(egui::Shape::mesh(mesh));
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    let mut guard = n * n + 4;
+    let mut i = 0usize;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let len = idx.len();
+        let prev = idx[(i + len - 1) % len];
+        let curr = idx[i % len];
+        let next = idx[(i + 1) % len];
+        let (a, b, c) = (poly[prev], poly[curr], poly[next]);
+        if cross(a, b, c) > 1e-6 {
+            let mut inside = false;
+            for &k in &idx {
+                if k == prev || k == curr || k == next {
+                    continue;
+                }
+                let p = poly[k];
+                let c1 = cross(a, b, p);
+                let c2 = cross(b, c, p);
+                let c3 = cross(c, a, p);
+                if !((c1 < 0.0 || c2 < 0.0 || c3 < 0.0) && (c1 > 0.0 || c2 > 0.0 || c3 > 0.0)) {
+                    inside = true;
+                    break;
+                }
+            }
+            if !inside {
+                out.push([prev, curr, next]);
+                idx.remove(i % len);
+                continue;
+            }
+        }
+        i = (i + 1) % idx.len();
+    }
+    if idx.len() == 3 {
+        out.push([idx[0], idx[1], idx[2]]);
+    }
+    out
 }
 
-/// Draws interactive 2D canvas handles (border, 4 corner + 4 side scale squares, and top rotation knob)
-/// to move, scale (free or proportional), and rotate the texture directly over the dieline.
-pub fn draw_artwork_handles(
+/// Renders all artwork layers UNDERNEATH the CAD dieline vectors & labels so the dieline
+/// is ALWAYS crisp and visible on top (Foto 3):
+/// 1) Island-aware `board_fill` (`Cartón` / `Blanco`) strictly inside solid `planar.faces`
+/// 2) Independent movable/scalable/rotatable `photo` layer
+/// 3) Unbounded world-space `items` (strokes, ovals, rects, arrows, texts) anywhere on the canvas!
+pub fn draw_artwork_underlay(
     painter: &Painter,
     canvas_rect: Rect,
     cam: &Camera2D,
+    planar: &PlanarGraph,
     art: &ArtworkOverlay,
 ) {
     if !art.visible {
@@ -1056,41 +1455,234 @@ pub fn draw_artwork_handles(
         canvas_rect.max,
     );
     let p = painter.with_clip_rect(draw_rect);
-    let corners = art.world_corners();
+
+    // Layer 1: Crisp island-aware cardboard / white fill inside planar.faces
+    if let Some(fill_rgba) = art.board_fill {
+        let mut has_hinge = vec![false; planar.faces.len()];
+        for h in &planar.hinges {
+            if h.face_a < has_hinge.len() {
+                has_hinge[h.face_a] = true;
+            }
+            if h.face_b < has_hinge.len() {
+                has_hinge[h.face_b] = true;
+            }
+        }
+        let any_hinged = has_hinge.iter().any(|&v| v);
+        let fill_col = Color32::from_rgba_unmultiplied(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
+        let mut fill_mesh = egui::Mesh::default();
+        for (i, face) in planar.faces.iter().enumerate() {
+            if face.polygon.len() < 3 {
+                continue;
+            }
+            if any_hinged && !has_hinge[i] {
+                let inside_other = planar.faces.iter().enumerate().any(|(j, other)| {
+                    i != j
+                        && has_hinge[j]
+                        && face.bbox_min.x >= other.bbox_min.x - 1.0
+                        && face.bbox_max.x <= other.bbox_max.x + 1.0
+                        && face.bbox_min.y >= other.bbox_min.y - 1.0
+                        && face.bbox_max.y <= other.bbox_max.y + 1.0
+                        && face.area_mm2 < other.area_mm2 * 0.9
+                });
+                if inside_other {
+                    continue;
+                }
+            }
+            let tris = triangulate_2d_earclip(&face.polygon);
+            let spts: Vec<Pos2> = face
+                .polygon
+                .iter()
+                .map(|&pt| cam.world_to_screen(canvas_rect, pt))
+                .collect();
+            for [i0, i1, i2] in tris {
+                let base = fill_mesh.vertices.len() as u32;
+                fill_mesh.colored_vertex(spts[i0], fill_col);
+                fill_mesh.colored_vertex(spts[i1], fill_col);
+                fill_mesh.colored_vertex(spts[i2], fill_col);
+                fill_mesh.add_triangle(base, base + 1, base + 2);
+            }
+        }
+        if !fill_mesh.indices.is_empty() {
+            p.add(egui::Shape::mesh(fill_mesh));
+        }
+    }
+
+    // Layer 2: Independent movable/scalable/rotatable photo layer
+    if let Some(ref photo) = art.photo {
+        let corners = photo.world_corners();
+        let sc: [Pos2; 4] = [
+            cam.world_to_screen(canvas_rect, corners[0]),
+            cam.world_to_screen(canvas_rect, corners[1]),
+            cam.world_to_screen(canvas_rect, corners[2]),
+            cam.world_to_screen(canvas_rect, corners[3]),
+        ];
+        let (u0, u1) = if photo.flip_x { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
+        let (v0, v1) = if photo.flip_y { (1.0_f32, 0.0_f32) } else { (0.0_f32, 1.0_f32) };
+        let alpha = (art.opacity.clamp(0.15, 1.0) * 255.0) as u8;
+        let tint = if art.multiply {
+            Color32::from_rgba_unmultiplied(212, 178, 134, alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+        };
+        let mut mesh = egui::Mesh::with_texture(photo.texture.id());
+        mesh.vertices.push(egui::epaint::Vertex { pos: sc[0], uv: Pos2::new(u0, v0), color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos: sc[1], uv: Pos2::new(u1, v0), color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos: sc[2], uv: Pos2::new(u1, v1), color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos: sc[3], uv: Pos2::new(u0, v1), color: tint });
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(mesh));
+    }
+
+    // Layer 3: Unbounded world-space paint items (can extend anywhere outside the dieline!)
+    for item in &art.items {
+        let col = Color32::from_rgba_unmultiplied(item.rgba[0], item.rgba[1], item.rgba[2], item.rgba[3]);
+        match &item.kind {
+            PaintItemKind::Stroke { pts, radius_mm, erase } => {
+                if *erase || pts.is_empty() {
+                    continue;
+                }
+                let width_px = ((*radius_mm * 2.0 * cam.zoom) as f32).clamp(1.5, 120.0);
+                if pts.len() == 1 {
+                    let s = cam.world_to_screen(canvas_rect, item.unrot_to_world(pts[0]));
+                    p.circle_filled(s, width_px * 0.5, col);
+                } else {
+                    let spts: Vec<Pos2> = pts
+                        .iter()
+                        .map(|&pt| cam.world_to_screen(canvas_rect, item.unrot_to_world(pt)))
+                        .collect();
+                    p.add(egui::Shape::line(spts, Stroke::new(width_px, col)));
+                }
+            }
+            PaintItemKind::Oval { p1, p2, stroke_mm, filled } => {
+                let c = Vec2::new(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y));
+                let rx = 0.5 * (p2.x - p1.x).abs();
+                let ry = 0.5 * (p2.y - p1.y).abs();
+                let spts: Vec<Pos2> = (0..48)
+                    .map(|k| {
+                        let a = (k as f64) * std::f64::consts::TAU / 48.0;
+                        let w = item.unrot_to_world(Vec2::new(c.x + a.cos() * rx, c.y + a.sin() * ry));
+                        cam.world_to_screen(canvas_rect, w)
+                    })
+                    .collect();
+                let sw = ((*stroke_mm * cam.zoom) as f32).clamp(1.2, 80.0);
+                if *filled {
+                    p.add(egui::Shape::convex_polygon(spts, col, Stroke::NONE));
+                } else {
+                    p.add(egui::Shape::closed_line(spts, Stroke::new(sw, col)));
+                }
+            }
+            PaintItemKind::Rect { p1, p2, stroke_mm, filled } => {
+                let x0 = p1.x.min(p2.x);
+                let x1 = p1.x.max(p2.x);
+                let y0 = p1.y.min(p2.y);
+                let y1 = p1.y.max(p2.y);
+                let spts = vec![
+                    cam.world_to_screen(canvas_rect, item.unrot_to_world(Vec2::new(x0, y1))),
+                    cam.world_to_screen(canvas_rect, item.unrot_to_world(Vec2::new(x1, y1))),
+                    cam.world_to_screen(canvas_rect, item.unrot_to_world(Vec2::new(x1, y0))),
+                    cam.world_to_screen(canvas_rect, item.unrot_to_world(Vec2::new(x0, y0))),
+                ];
+                let sw = ((*stroke_mm * cam.zoom) as f32).clamp(1.2, 80.0);
+                if *filled {
+                    p.add(egui::Shape::convex_polygon(spts, col, Stroke::NONE));
+                } else {
+                    p.add(egui::Shape::closed_line(spts, Stroke::new(sw, col)));
+                }
+            }
+            PaintItemKind::Arrow { p1, p2, stroke_mm } => {
+                let wp1 = item.unrot_to_world(*p1);
+                let wp2 = item.unrot_to_world(*p2);
+                let s1 = cam.world_to_screen(canvas_rect, wp1);
+                let s2 = cam.world_to_screen(canvas_rect, wp2);
+                let sw = ((*stroke_mm * cam.zoom) as f32).clamp(1.5, 80.0);
+                p.line_segment([s1, s2], Stroke::new(sw, col));
+                let dir = wp2 - wp1;
+                let len = dir.len();
+                if len > 1e-3 {
+                    let u = Vec2::new(dir.x / len, dir.y / len);
+                    let perp = Vec2::new(-u.y, u.x);
+                    let head_len = (stroke_mm * 3.6).clamp(8.0, len * 0.45);
+                    let head_w = head_len * 0.52;
+                    let base = Vec2::new(wp2.x - u.x * head_len, wp2.y - u.y * head_len);
+                    let left = cam.world_to_screen(canvas_rect, Vec2::new(base.x + perp.x * head_w, base.y + perp.y * head_w));
+                    let right = cam.world_to_screen(canvas_rect, Vec2::new(base.x - perp.x * head_w, base.y - perp.y * head_w));
+                    p.line_segment([s2, left], Stroke::new(sw, col));
+                    p.line_segment([s2, right], Stroke::new(sw, col));
+                }
+            }
+            PaintItemKind::Text { pos, text, height_mm } => {
+                if !text.trim().is_empty() {
+                    let font_px = ((*height_mm * cam.zoom) as f32).clamp(6.0, 260.0);
+                    let (center, w, _) = item.unrotated_bounds();
+                    let anchor_w = item.unrot_to_world(Vec2::new(pos.x, pos.y));
+                    let s = cam.world_to_screen(canvas_rect, anchor_w);
+                    let galley = p.layout_no_wrap(text.clone(), FontId::proportional(font_px), col);
+                    if item.rotation_deg.abs() < 0.25 {
+                        let _ = (center, w);
+                        let top_left = Pos2::new(s.x, s.y - galley.size().y * 0.5);
+                        p.galley(top_left, galley, col);
+                    } else {
+                        let angle_rad = (-item.rotation_deg).to_radians() as f32;
+                        let half_h = galley.size().y * 0.5;
+                        let top_left = Pos2::new(
+                            s.x + half_h * angle_rad.sin(),
+                            s.y - half_h * angle_rad.cos(),
+                        );
+                        let mut ts = egui::epaint::TextShape::new(top_left, galley, col);
+                        ts.angle = angle_rad;
+                        p.add(egui::Shape::Text(ts));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws interactive 2D transform handles (border, 4 corner + 4 side scale squares, top rotation knob)
+/// for any selected `PhotoLayer` or `PaintItem`.
+pub fn draw_box_handles(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    corners: [Vec2; 4],
+    mids: [Vec2; 4],
+    rot_world: Vec2,
+    accent: Color32,
+) {
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
     let sc: [Pos2; 4] = [
         cam.world_to_screen(canvas_rect, corners[0]),
         cam.world_to_screen(canvas_rect, corners[1]),
         cam.world_to_screen(canvas_rect, corners[2]),
         cam.world_to_screen(canvas_rect, corners[3]),
     ];
-    let mids = art.world_edge_mids();
     let sm: [Pos2; 4] = [
         cam.world_to_screen(canvas_rect, mids[0]),
         cam.world_to_screen(canvas_rect, mids[1]),
         cam.world_to_screen(canvas_rect, mids[2]),
         cam.world_to_screen(canvas_rect, mids[3]),
     ];
-    let accent = Color32::from_rgb(0xa7, 0x8b, 0xfa);
     let stroke = Stroke::new(1.5_f32, accent);
     for i in 0..4 {
         p.line_segment([sc[i], sc[(i + 1) % 4]], stroke);
     }
-    // 4 corner scale handles (free aspect ratio; Shift locks aspect ratio)
     for &pt in &sc {
         let r = Rect::from_center_size(pt, EguiVec2::splat(9.0));
         p.rect_filled(r, 1.5, Color32::WHITE);
         p.rect_stroke(r, 1.5, Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
     }
-    // 4 mid-edge handles for independent width/height scaling
     for &pt in &sm {
         let r = Rect::from_center_size(pt, EguiVec2::splat(7.5));
         p.rect_filled(r, 1.5, Color32::from_rgb(0xe9, 0xd5, 0xff));
         p.rect_stroke(r, 1.5, Stroke::new(1.3_f32, accent), egui::StrokeKind::Inside);
     }
-    // Top rotation handle
-    let top_mid = sm[0];
-    let rot_s = cam.world_to_screen(canvas_rect, art.rotate_handle_world(cam.zoom));
-    p.line_segment([top_mid, rot_s], Stroke::new(1.4_f32, accent));
+    let rot_s = cam.world_to_screen(canvas_rect, rot_world);
+    p.line_segment([sm[0], rot_s], Stroke::new(1.4_f32, accent));
     p.circle_filled(rot_s, 6.0, accent);
     p.circle_stroke(rot_s, 6.0, Stroke::new(1.3_f32, Color32::WHITE));
 }
@@ -1745,14 +2337,11 @@ pub fn draw_dimension_typed_styled(
     }
 }
 
-pub fn draw_cad_scene(
+pub fn draw_cad_background_and_grid(
     painter: &Painter,
     canvas_rect: Rect,
     cam: &Camera2D,
-    doc: &Document,
-    selected_ids: &HashSet<u64>,
     show_grid: bool,
-    dim_scale: f32,
     light_canvas: bool,
 ) {
     // 1. CAD background: pure deep black OR crisp white paper artboard
@@ -1836,14 +2425,14 @@ pub fn draw_cad_scene(
         let oy = origin.y.round() + 0.5;
         p.line_segment(
             [Pos2::new(ox, draw_rect.min.y), Pos2::new(ox, draw_rect.max.y)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 176, 92, 135)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 176, 92, 135)),
         );
         p.line_segment(
             [Pos2::new(draw_rect.min.x, oy), Pos2::new(draw_rect.max.x, oy)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(216, 78, 78, 110)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(216, 78, 78, 110)),
         );
 
-        let ucs_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(210, 222, 236, 185));
+        let ucs_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 222, 236, 185));
         let ucs_box = Rect::from_center_size(Pos2::new(ox, oy), EguiVec2::splat(7.0));
         p.rect_stroke(ucs_box, 0.0, ucs_stroke, egui::StrokeKind::Middle);
         p.line_segment([Pos2::new(ox, oy - 3.5), Pos2::new(ox, oy - 26.0)], ucs_stroke);
@@ -1863,6 +2452,28 @@ pub fn draw_cad_scene(
             Color32::from_rgba_unmultiplied(210, 222, 236, 200),
         );
     }
+}
+
+pub fn draw_cad_entities(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    doc: &Document,
+    selected_ids: &HashSet<u64>,
+    _dim_scale: f32,
+    light_canvas: bool,
+) {
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+    let w_tl = cam.screen_to_world(canvas_rect, draw_rect.left_top());
+    let w_br = cam.screen_to_world(canvas_rect, draw_rect.right_bottom());
+    let min_wx = w_tl.x.min(w_br.x);
+    let max_wx = w_tl.x.max(w_br.x);
+    let min_wy = w_tl.y.min(w_br.y);
+    let max_wy = w_tl.y.max(w_br.y);
 
     // Selection color: pure white on dark canvas (dark ink on white paper so it remains visible)
     let sel_rgb = if light_canvas {
@@ -1874,8 +2485,8 @@ pub fn draw_cad_scene(
 
     // 3. Infinite Guides (subtle dark gray; turns white when selected)
     let diag = canvas_rect.width().hypot(canvas_rect.height()) + 200.0;
-    let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(88, 96, 108, 115));
-    let guide_sel = Stroke::new(1.0, sel_col);
+    let guide_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(88, 96, 108, 115));
+    let guide_sel = Stroke::new(1.0_f32, sel_col);
     for g in &doc.guides {
         let (p0, v) = g.line_def();
         let s0 = cam.world_to_screen(canvas_rect, p0);
@@ -2744,5 +3355,43 @@ pub fn draw_dimension_hover_area_overlay(
                 Align2::LEFT_CENTER,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_paint_item_move_scale_rotate_and_hit_test() {
+        let mut item = PaintItem {
+            kind: PaintItemKind::Rect {
+                p1: Vec2::new(10.0, 20.0),
+                p2: Vec2::new(50.0, 40.0),
+                stroke_mm: 2.0,
+                filled: false,
+            },
+            rgba: [220, 38, 38, 255],
+            rotation_deg: 0.0,
+        };
+        let (c, w, h) = item.unrotated_bounds();
+        assert!((c.x - 30.0).abs() < 1e-6 && (c.y - 30.0).abs() < 1e-6);
+        assert!((w - 40.0).abs() < 1e-6 && (h - 20.0).abs() < 1e-6);
+
+        // Translate outside any dieline
+        item.translate(Vec2::new(200.0, -100.0));
+        let (c2, _, _) = item.unrotated_bounds();
+        assert!((c2.x - 230.0).abs() < 1e-6 && (c2.y + 70.0).abs() < 1e-6);
+
+        // Rotate 90° around center (230, -70): a point at (230, -52) lies inside rotated 20x40 box!
+        item.rotation_deg = 90.0;
+        assert!(item.hit_test_world(Vec2::new(230.0, -52.0), 1.0));
+        assert!(!item.hit_test_world(Vec2::new(248.0, -70.0), 1.0));
+
+        // Scale cleanly from orig to double size
+        let scaled = PaintItem::scaled_from_orig(&item, c2, 80.0, 40.0);
+        let (_, sw, sh) = scaled.unrotated_bounds();
+        assert!((sw - 80.0).abs() < 1e-6 && (sh - 40.0).abs() < 1e-6);
+        assert!((scaled.rotation_deg - 90.0).abs() < 1e-6);
     }
 }

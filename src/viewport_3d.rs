@@ -6,6 +6,7 @@ use crate::fold_3d::{FoldedMesh3D, Vec3};
 pub struct Viewport3DResult {
     pub picked_face_id: Option<usize>,
     pub hovered_canvas: bool,
+    pub toggle_max_cap: bool,
 }
 
 fn pt_in_screen_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
@@ -386,6 +387,7 @@ fn draw_floor_grid(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_3d_viewport(
     ui: &mut Ui,
     cam: &mut Camera3D,
@@ -394,6 +396,8 @@ pub fn show_3d_viewport(
     fold_animating: &mut bool,
     fold_anim_dir: &mut f64,
     fold_step_5deg: &mut bool,
+    max_anim_progress: f64,
+    max_cap_info: Option<(&str, bool, f64)>,
     light_canvas: bool,
     wireframe: bool,
     exterior_texture: Option<(egui::TextureId, bool)>,
@@ -731,7 +735,7 @@ pub fn show_3d_viewport(
             "VISTA 3D{} · {:.0}° ({:.0}%) · {} caras",
             if wireframe { " (WIRE)" } else { "" },
             *fold_progress * 90.0,
-            *fold_progress * 100.0,
+            (*fold_progress * 50.0).clamp(0.0, 100.0),
             mesh_3d.folded_count
         ),
         FontId::proportional(12.0),
@@ -835,7 +839,7 @@ pub fn show_3d_viewport(
         .clicked()
     {
         *fold_animating = !*fold_animating;
-        if *fold_animating && *fold_progress >= 0.995 {
+        if *fold_animating && *fold_progress >= (max_anim_progress - 0.005).max(0.05) {
             *fold_progress = 0.0;
             *fold_anim_dir = 1.0;
         }
@@ -857,8 +861,9 @@ pub fn show_3d_viewport(
         *fold_progress = deg / 90.0;
     }
 
-    let right_controls_w = 150.0_f32;
-    let slider_w = (bar_ui.available_width() - right_controls_w).max(52.0);
+    let cap_extra_w = if max_cap_info.is_some() { 112.0_f32 } else { 0.0_f32 };
+    let right_controls_w = 152.0_f32 + cap_extra_w;
+    let slider_w = (bar_ui.available_width() - right_controls_w).max(48.0);
     bar_ui.spacing_mut().slider_width = slider_w;
     let mut deg_val = (*fold_progress * 90.0).clamp(0.0, 180.0);
     let mut slider = egui::Slider::new(&mut deg_val, 0.0..=180.0)
@@ -908,22 +913,82 @@ pub fn show_3d_viewport(
         }
     }
 
-    // Editable degree input (click to type exact number + Enter, or drag)
+    // Editable degree input (click to type exact number + Enter, drag, or scroll wheel on hover)
     let mut manual_deg = (*fold_progress * 90.0).clamp(0.0, 180.0);
     bar_ui.visuals_mut().override_text_color = Some(bar_text);
     let dv_resp = bar_ui
         .add_sized(
-            egui::vec2(58.0, 24.0),
+            egui::vec2(54.0, 24.0),
             egui::DragValue::new(&mut manual_deg)
                 .range(0.0..=180.0)
                 .speed(if *fold_step_5deg { 5.0 } else { 1.0 })
                 .max_decimals(0)
                 .suffix("°"),
         )
-        .on_hover_text("Haz clic para escribir los grados manualmente (0° – 180°)");
+        .on_hover_text("Haz clic para escribir los grados (0° – 180°) o usa la rueda del ratón");
+    if dv_resp.hovered() {
+        let sy = bar_ui.input(|i| {
+            if i.smooth_scroll_delta.y.abs() > 0.1 {
+                i.smooth_scroll_delta.y
+            } else {
+                i.raw_scroll_delta.y
+            }
+        });
+        if sy.abs() > 0.5 {
+            let step = if *fold_step_5deg { 5.0 } else { 1.0 };
+            let next = (manual_deg + if sy > 0.0 { step } else { -step }).clamp(0.0, 180.0);
+            *fold_animating = false;
+            *fold_progress = (next / 90.0).clamp(0.0, 2.0);
+            bar_ui.ctx().request_repaint();
+        }
+    }
     if dv_resp.changed() {
         *fold_animating = false;
         *fold_progress = (manual_deg.clamp(0.0, 180.0) / 90.0).clamp(0.0, 2.0);
+    }
+
+    // Max-angle lock check right inside the 3D bar (Foto 5): locks active area's current angle as its max cap
+    if let Some((face_lbl, is_locked, cap_deg)) = max_cap_info {
+        let lbl = if is_locked {
+            format!("☑ Máx. {:.0}°", cap_deg.abs())
+        } else {
+            "☐ Fijar máx.".to_string()
+        };
+        let tip = if is_locked {
+            format!(
+                "Tope máximo fijado en {:.0}° para «{face_lbl}»: no doblará más allá aunque avances el slider (clic para desbloquear)",
+                cap_deg.abs()
+            )
+        } else {
+            format!(
+                "Fijar la posición actual ({:.0}°) de «{face_lbl}» como ángulo máximo para que no vaya más allá",
+                cap_deg.abs()
+            )
+        };
+        let cap_btn = egui::Button::new(
+            RichText::new(lbl)
+                .size(10.5)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(if is_locked {
+            Color32::from_rgb(0xd9, 0x77, 0x06)
+        } else {
+            Color32::from_rgb(0x33, 0x41, 0x55)
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if is_locked {
+                Color32::from_rgb(0xfb, 0xbf, 0x24)
+            } else {
+                bar_border
+            },
+        ))
+        .corner_radius(4.0)
+        .min_size(egui::vec2(102.0, 24.0));
+        if bar_ui.add(cap_btn).on_hover_text(tip).clicked() {
+            result.toggle_max_cap = true;
+        }
     }
 
     result
