@@ -2,11 +2,25 @@ use egui::{Align2, Color32, CursorIcon, FontId, Mesh, Painter, Pos2, Rect, RichT
 
 use crate::fold_3d::{FoldedMesh3D, Vec3};
 
+/// Snapshot of an individual fold step for the 3D viewport's per-fold slider bar.
+#[derive(Debug, Clone)]
+pub struct FoldStepUi {
+    pub label: String,
+    pub angle_deg: f64,
+    pub negative: bool,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Viewport3DResult {
     pub picked_face_id: Option<usize>,
     pub hovered_canvas: bool,
-    pub toggle_max_cap: bool,
+    pub select_step: Option<usize>,
+    pub set_active_step_angle: Option<f64>,
+    pub toggle_active_step_lock: bool,
+    pub toggle_active_step_negative: bool,
+    pub delete_active_step: bool,
+    pub master_timeline_interacted: bool,
 }
 
 fn pt_in_screen_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
@@ -397,7 +411,8 @@ pub fn show_3d_viewport(
     fold_anim_dir: &mut f64,
     fold_step_5deg: &mut bool,
     max_anim_progress: f64,
-    max_cap_info: Option<(&str, bool, f64)>,
+    fold_steps: &[FoldStepUi],
+    active_step_idx: Option<usize>,
     light_canvas: bool,
     wireframe: bool,
     exterior_texture: Option<(egui::TextureId, bool)>,
@@ -407,8 +422,13 @@ pub fn show_3d_viewport(
     let mut result = Viewport3DResult::default();
     let picking_any = pick_banner.is_some();
     let total_avail = ui.available_size();
-    let bar_height = 40.0_f32;
-    let canvas_height = (total_avail.y - bar_height).max(80.0);
+    let has_steps = !fold_steps.is_empty();
+    let has_pills_row = fold_steps.len() > 1;
+    let pills_height = if has_pills_row { 28.0_f32 } else { 0.0_f32 };
+    let step_bar_height = if has_steps { 38.0_f32 } else { 0.0_f32 };
+    let master_bar_height = 40.0_f32;
+    let total_bars_h = pills_height + step_bar_height + master_bar_height;
+    let canvas_height = (total_avail.y - total_bars_h).max(80.0);
 
     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
@@ -728,16 +748,28 @@ pub fn show_3d_viewport(
     let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 104.0).max(rect.min.x + 80.0), rect.max.y));
     let hud_painter = painter.with_clip_rect(hud_clip);
     let badge_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0);
-    hud_painter.text(
-        badge_pos,
-        Align2::LEFT_TOP,
+    let hud_text = if has_steps {
+        let pct = (*fold_progress * 50.0).clamp(0.0, 100.0);
+        format!(
+            "VISTA 3D{} · Animación {:.0}% · {} doblez(ces) · {} caras",
+            if wireframe { " (WIRE)" } else { "" },
+            pct,
+            fold_steps.len(),
+            mesh_3d.folded_count
+        )
+    } else {
         format!(
             "VISTA 3D{} · {:.0}° ({:.0}%) · {} caras",
             if wireframe { " (WIRE)" } else { "" },
             *fold_progress * 90.0,
             (*fold_progress * 50.0).clamp(0.0, 100.0),
             mesh_3d.folded_count
-        ),
+        )
+    };
+    hud_painter.text(
+        badge_pos,
+        Align2::LEFT_TOP,
+        hud_text,
         FontId::proportional(12.0),
         if light_canvas {
             Color32::from_rgb(0x02, 0x84, 0xc7)
@@ -778,11 +810,19 @@ pub fn show_3d_viewport(
         Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 200),
     );
 
-    // 5. Bottom assembly animation slider bar inside the 3D area
+    // 5. Bottom dual-slider controls:
+    //    (a) Optional step pills row when >= 2 folds exist (click any fold to edit/lock/unlock it)
+    //    (b) Per-fold slider bar (0°..=180° + Neg. + Fijar + ×) when >= 1 fold exists
+    //    (c) Master unified Animation bar (▶ Play + 0%..=100% timeline) always at bottom
     let bar_bg = if light_canvas {
         Color32::from_rgb(0xe2, 0xe8, 0xf0)
     } else {
         Color32::from_rgb(0x0f, 0x17, 0x2a)
+    };
+    let step_bar_bg = if light_canvas {
+        Color32::from_rgb(0xd8, 0xe2, 0xee)
+    } else {
+        Color32::from_rgb(0x14, 0x1e, 0x33)
     };
     let bar_border = if light_canvas {
         Color32::from_rgb(0xcb, 0xd5, 0xe1)
@@ -800,7 +840,248 @@ pub fn show_3d_viewport(
         Color32::from_rgb(0x94, 0xa3, 0xb8)
     };
 
-    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(total_avail.x, bar_height), egui::Sense::hover());
+    let step_btn = |ui: &mut Ui, lbl: &str, tip: &str, enabled: bool| -> bool {
+        let b = egui::Button::new(RichText::new(lbl).size(10.5).strong().color(if enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x64, 0x74, 0x8b)
+        }))
+        .fill(if enabled {
+            Color32::from_rgb(0x33, 0x41, 0x55)
+        } else {
+            Color32::from_rgb(0x1e, 0x29, 0x3b)
+        })
+        .corner_radius(4.0)
+        .min_size(egui::vec2(26.0, 24.0));
+        ui.add_enabled(enabled, b).on_hover_text(tip).clicked()
+    };
+
+    // 5a. Clickable step pills row (when multiple folds exist)
+    if has_pills_row {
+        let (pills_rect, _) =
+            ui.allocate_exact_size(egui::vec2(total_avail.x, pills_height), egui::Sense::hover());
+        ui.painter().rect_filled(pills_rect, 0.0, step_bar_bg);
+        ui.painter().line_segment(
+            [pills_rect.left_top(), pills_rect.right_top()],
+            Stroke::new(1.0_f32, bar_border),
+        );
+        let inner = pills_rect.shrink2(egui::vec2(8.0, 3.0));
+        let mut p_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        p_ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("fold_steps_pills_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut p_ui, |ui| {
+                let sel = active_step_idx.unwrap_or(fold_steps.len() - 1);
+                for (i, st) in fold_steps.iter().enumerate() {
+                    let is_sel = i == sel;
+                    let sign_s = if st.negative { "-" } else { "" };
+                    let lock_s = if st.locked { " ☑" } else { "" };
+                    let txt = format!("#{} {} {sign_s}{:.0}°{lock_s}", i + 1, st.label, st.angle_deg);
+                    let fill = if is_sel {
+                        Color32::from_rgb(0x02, 0x84, 0xc7)
+                    } else if st.locked {
+                        Color32::from_rgb(0x92, 0x40, 0x0e)
+                    } else {
+                        Color32::from_rgb(0x33, 0x41, 0x55)
+                    };
+                    let btn = egui::Button::new(RichText::new(txt).size(10.5).strong().color(Color32::WHITE))
+                        .fill(fill)
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(40.0, 20.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Clic para editar o fijar/desbloquear este doblez")
+                        .clicked()
+                    {
+                        result.select_step = Some(i);
+                    }
+                }
+            });
+    }
+
+    // 5b. Per-Fold Slider Bar (each fold has its OWN angle 0°..180°, its OWN slider, Neg. toggle, and Fijar check!)
+    if has_steps {
+        let sel_idx = active_step_idx
+            .filter(|&i| i < fold_steps.len())
+            .unwrap_or(fold_steps.len() - 1);
+        let st = &fold_steps[sel_idx];
+        let unlocked = !st.locked;
+
+        let (sbar_rect, _) =
+            ui.allocate_exact_size(egui::vec2(total_avail.x, step_bar_height), egui::Sense::hover());
+        ui.painter().rect_filled(sbar_rect, 0.0, step_bar_bg);
+        ui.painter().line_segment(
+            [sbar_rect.left_top(), sbar_rect.right_top()],
+            Stroke::new(1.0_f32, bar_border),
+        );
+
+        let inner = sbar_rect.shrink2(egui::vec2(10.0, 5.0));
+        let mut s_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        s_ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+
+        let step_tag = format!("#{} {}", sel_idx + 1, st.label);
+        s_ui.label(
+            RichText::new(step_tag)
+                .size(11.5)
+                .strong()
+                .color(if light_canvas {
+                    Color32::from_rgb(0x03, 0x69, 0xa1)
+                } else {
+                    Color32::from_rgb(0x38, 0xbd, 0xf8)
+                }),
+        );
+
+        let mut ang_val = st.angle_deg.clamp(0.0, 180.0);
+        if step_btn(&mut s_ui, "-5°", "Restar 5° a este doblez", unlocked) {
+            let next = ((ang_val / 5.0).round() * 5.0 - 5.0).clamp(0.0, 180.0);
+            result.set_active_step_angle = Some(next);
+        }
+
+        let right_w = 246.0_f32;
+        let sl_w = (s_ui.available_width() - right_w).max(48.0);
+        s_ui.spacing_mut().slider_width = sl_w;
+        let mut sl = egui::Slider::new(&mut ang_val, 0.0..=180.0)
+            .show_value(false)
+            .trailing_fill(true);
+        if *fold_step_5deg {
+            sl = sl.step_by(5.0);
+        }
+        let sl_resp = s_ui
+            .add_enabled(unlocked, sl)
+            .on_hover_text(if unlocked {
+                "Ángulo individual de este doblez (0° – 180°)"
+            } else {
+                "Doblez fijado: pulsa «Fijado» para desbloquearlo y cambiar su ángulo"
+            });
+        if unlocked && (sl_resp.changed() || sl_resp.dragged()) {
+            let next = if *fold_step_5deg {
+                (ang_val / 5.0).round() * 5.0
+            } else {
+                ang_val
+            };
+            result.set_active_step_angle = Some(next.clamp(0.0, 180.0));
+        }
+
+        if step_btn(&mut s_ui, "+5°", "Sumar 5° a este doblez", unlocked) {
+            let next = ((st.angle_deg / 5.0).round() * 5.0 + 5.0).clamp(0.0, 180.0);
+            result.set_active_step_angle = Some(next);
+        }
+
+        // Editable degree input for THIS fold (type, drag, or mouse wheel on hover)
+        let mut num_deg = st.angle_deg.clamp(0.0, 180.0);
+        s_ui.visuals_mut().override_text_color = Some(bar_text);
+        let dv_resp = s_ui
+            .add_enabled(
+                unlocked,
+                egui::DragValue::new(&mut num_deg)
+                    .range(0.0..=180.0)
+                    .speed(if *fold_step_5deg { 5.0 } else { 1.0 })
+                    .max_decimals(0)
+                    .prefix(if st.negative { "-" } else { "" })
+                    .suffix("°"),
+            )
+            .on_hover_text("Ángulo de este doblez (escribe, arrastra o usa la rueda del ratón)");
+        if unlocked && dv_resp.hovered() {
+            let sy = s_ui.input(|i| {
+                if i.smooth_scroll_delta.y.abs() > 0.1 {
+                    i.smooth_scroll_delta.y
+                } else {
+                    i.raw_scroll_delta.y
+                }
+            });
+            if sy.abs() > 0.5 {
+                let inc = if *fold_step_5deg { 5.0 } else { 1.0 };
+                let next = (st.angle_deg + if sy > 0.0 { inc } else { -inc }).clamp(0.0, 180.0);
+                result.set_active_step_angle = Some(next);
+                s_ui.ctx().request_repaint();
+            }
+        }
+        if unlocked && dv_resp.changed() {
+            result.set_active_step_angle = Some(num_deg.clamp(0.0, 180.0));
+        }
+
+        // Invert direction (± / Neg.) toggle for THIS fold
+        let neg_btn = egui::Button::new(
+            RichText::new(if st.negative { "−Neg" } else { "+Pos" })
+                .size(10.0)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(if st.negative {
+            Color32::from_rgb(0xea, 0x58, 0x0c)
+        } else {
+            Color32::from_rgb(0x33, 0x41, 0x55)
+        })
+        .corner_radius(4.0)
+        .min_size(egui::vec2(40.0, 24.0));
+        if s_ui
+            .add(neg_btn)
+            .on_hover_text("Invertir sentido de este doblez (positivo / negativo)")
+            .clicked()
+        {
+            result.toggle_active_step_negative = true;
+        }
+
+        // Lock / Fijar check for THIS fold!
+        let lock_lbl = if st.locked {
+            format!("☑ Fijado {:.0}°", st.angle_deg)
+        } else {
+            "☐ Fijar".to_string()
+        };
+        let lock_btn = egui::Button::new(RichText::new(lock_lbl).size(10.5).strong().color(Color32::WHITE))
+            .fill(if st.locked {
+                Color32::from_rgb(0xd9, 0x77, 0x06)
+            } else {
+                Color32::from_rgb(0x16, 0xa3, 0x4a)
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if st.locked {
+                    Color32::from_rgb(0xfb, 0xbf, 0x24)
+                } else {
+                    Color32::from_rgb(0x4a, 0xde, 0x80)
+                },
+            ))
+            .corner_radius(4.0)
+            .min_size(egui::vec2(88.0, 24.0));
+        if s_ui
+            .add(lock_btn)
+            .on_hover_text(if st.locked {
+                "Doblez fijado: clic para desbloquear y ajustar su ángulo"
+            } else {
+                "Fijar este ángulo como tope definitivo de este doblez (al elegir otra área empezará en 0°)"
+            })
+            .clicked()
+        {
+            result.toggle_active_step_lock = true;
+        }
+
+        // Remove this step button
+        let del_btn = egui::Button::new(RichText::new("×").size(12.0).strong().color(Color32::WHITE))
+            .fill(Color32::from_rgb(0x99, 0x1b, 0x1b))
+            .corner_radius(4.0)
+            .min_size(egui::vec2(24.0, 24.0));
+        if s_ui
+            .add(del_btn)
+            .on_hover_text("Quitar este doblez de la animación")
+            .clicked()
+        {
+            result.delete_active_step = true;
+        }
+    }
+
+    // 5c. Master Unified Animation Bar (always at bottom)
+    let (bar_rect, _) =
+        ui.allocate_exact_size(egui::vec2(total_avail.x, master_bar_height), egui::Sense::hover());
     ui.painter().rect_filled(bar_rect, 0.0, bar_bg);
     ui.painter().line_segment(
         [bar_rect.left_top(), bar_rect.right_top()],
@@ -832,59 +1113,90 @@ pub fn show_3d_viewport(
     if bar_ui
         .add(play_btn)
         .on_hover_text(if play_active {
-            "Pausar animación de montaje"
+            "Pausar animación completa"
         } else {
-            "Reproducir animación de montaje"
+            "Reproducir toda la animación secuencial (0% – 100%)"
         })
         .clicked()
     {
         *fold_animating = !*fold_animating;
+        result.master_timeline_interacted = true;
         if *fold_animating && *fold_progress >= (max_anim_progress - 0.005).max(0.05) {
             *fold_progress = 0.0;
             *fold_anim_dir = 1.0;
         }
     }
 
-    bar_ui.label(RichText::new("Montaje").size(11.5).strong().color(bar_muted));
+    bar_ui.label(
+        RichText::new(if has_steps { "Animación" } else { "Montaje" })
+            .size(11.5)
+            .strong()
+            .color(bar_muted),
+    );
 
-    // Step -5° button
-    let step_btn = |ui: &mut Ui, lbl: &str, tip: &str| -> bool {
-        let b = egui::Button::new(RichText::new(lbl).size(10.5).strong().color(Color32::WHITE))
-            .fill(Color32::from_rgb(0x33, 0x41, 0x55))
-            .corner_radius(4.0)
-            .min_size(egui::vec2(26.0, 24.0));
-        ui.add(b).on_hover_text(tip).clicked()
-    };
-    if step_btn(&mut bar_ui, "-5°", "Retroceder 5°") {
-        *fold_animating = false;
-        let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 - 5.0).clamp(0.0, 180.0);
-        *fold_progress = deg / 90.0;
-    }
-
-    let cap_extra_w = if max_cap_info.is_some() { 112.0_f32 } else { 0.0_f32 };
-    let right_controls_w = 152.0_f32 + cap_extra_w;
-    let slider_w = (bar_ui.available_width() - right_controls_w).max(48.0);
-    bar_ui.spacing_mut().slider_width = slider_w;
-    let mut deg_val = (*fold_progress * 90.0).clamp(0.0, 180.0);
-    let mut slider = egui::Slider::new(&mut deg_val, 0.0..=180.0)
-        .show_value(false)
-        .trailing_fill(true);
-    if *fold_step_5deg {
-        slider = slider.step_by(5.0);
-    }
-    let slider_resp = bar_ui.add(slider);
-    if slider_resp.changed() || slider_resp.dragged() {
-        *fold_animating = false;
-        if *fold_step_5deg {
-            deg_val = (deg_val / 5.0).round() * 5.0;
+    if has_steps {
+        // Unified 0%..=100% master timeline playing ALL fold steps in sequence!
+        if step_btn(&mut bar_ui, "-5%", "Retroceder 5% en la animación", true) {
+            *fold_animating = false;
+            let pct = ((*fold_progress * 50.0 / 5.0).round() * 5.0 - 5.0).clamp(0.0, 100.0);
+            *fold_progress = pct / 50.0;
+            result.master_timeline_interacted = true;
         }
-        *fold_progress = (deg_val / 90.0).clamp(0.0, 2.0);
-    }
-
-    if step_btn(&mut bar_ui, "+5°", "Avanzar 5°") {
-        *fold_animating = false;
-        let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 + 5.0).clamp(0.0, 180.0);
-        *fold_progress = deg / 90.0;
+        let right_controls_w = 152.0_f32;
+        let slider_w = (bar_ui.available_width() - right_controls_w).max(48.0);
+        bar_ui.spacing_mut().slider_width = slider_w;
+        let mut pct_val = (*fold_progress * 50.0).clamp(0.0, 100.0);
+        let sl_resp = bar_ui
+            .add(
+                egui::Slider::new(&mut pct_val, 0.0..=100.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .on_hover_text("Línea de tiempo de la animación completa (0% abierto → 100% montado)");
+        if sl_resp.changed() || sl_resp.dragged() {
+            *fold_animating = false;
+            *fold_progress = (pct_val / 50.0).clamp(0.0, 2.0);
+            result.master_timeline_interacted = true;
+        }
+        if step_btn(&mut bar_ui, "+5%", "Avanzar 5% en la animación", true) {
+            *fold_animating = false;
+            let pct = ((*fold_progress * 50.0 / 5.0).round() * 5.0 + 5.0).clamp(0.0, 100.0);
+            *fold_progress = pct / 50.0;
+            result.master_timeline_interacted = true;
+        }
+    } else {
+        // Direct 0°..=180° slider (for Animación automática)
+        if step_btn(&mut bar_ui, "-5°", "Retroceder 5°", true) {
+            *fold_animating = false;
+            let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 - 5.0).clamp(0.0, 180.0);
+            *fold_progress = deg / 90.0;
+            result.master_timeline_interacted = true;
+        }
+        let right_controls_w = 152.0_f32;
+        let slider_w = (bar_ui.available_width() - right_controls_w).max(48.0);
+        bar_ui.spacing_mut().slider_width = slider_w;
+        let mut deg_val = (*fold_progress * 90.0).clamp(0.0, 180.0);
+        let mut slider = egui::Slider::new(&mut deg_val, 0.0..=180.0)
+            .show_value(false)
+            .trailing_fill(true);
+        if *fold_step_5deg {
+            slider = slider.step_by(5.0);
+        }
+        let slider_resp = bar_ui.add(slider);
+        if slider_resp.changed() || slider_resp.dragged() {
+            *fold_animating = false;
+            if *fold_step_5deg {
+                deg_val = (deg_val / 5.0).round() * 5.0;
+            }
+            *fold_progress = (deg_val / 90.0).clamp(0.0, 2.0);
+            result.master_timeline_interacted = true;
+        }
+        if step_btn(&mut bar_ui, "+5°", "Avanzar 5°", true) {
+            *fold_animating = false;
+            let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 + 5.0).clamp(0.0, 180.0);
+            *fold_progress = deg / 90.0;
+            result.master_timeline_interacted = true;
+        }
     }
 
     // 5° snap toggle
@@ -907,87 +1219,76 @@ pub fn show_3d_viewport(
         .clicked()
     {
         *fold_step_5deg = !*fold_step_5deg;
-        if *fold_step_5deg {
-            let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0).clamp(0.0, 180.0);
-            *fold_progress = deg / 90.0;
-        }
     }
 
-    // Editable degree input (click to type exact number + Enter, drag, or scroll wheel on hover)
-    let mut manual_deg = (*fold_progress * 90.0).clamp(0.0, 180.0);
+    // Master numeric readout (0%..=100% when steps exist, else 0°..=180°)
     bar_ui.visuals_mut().override_text_color = Some(bar_text);
-    let dv_resp = bar_ui
-        .add_sized(
-            egui::vec2(54.0, 24.0),
-            egui::DragValue::new(&mut manual_deg)
-                .range(0.0..=180.0)
-                .speed(if *fold_step_5deg { 5.0 } else { 1.0 })
-                .max_decimals(0)
-                .suffix("°"),
-        )
-        .on_hover_text("Haz clic para escribir los grados (0° – 180°) o usa la rueda del ratón");
-    if dv_resp.hovered() {
-        let sy = bar_ui.input(|i| {
-            if i.smooth_scroll_delta.y.abs() > 0.1 {
-                i.smooth_scroll_delta.y
-            } else {
-                i.raw_scroll_delta.y
+    if has_steps {
+        let mut pct_num = (*fold_progress * 50.0).clamp(0.0, 100.0);
+        let dv_resp = bar_ui
+            .add_sized(
+                egui::vec2(56.0, 24.0),
+                egui::DragValue::new(&mut pct_num)
+                    .range(0.0..=100.0)
+                    .speed(1.0)
+                    .max_decimals(0)
+                    .suffix("%"),
+            )
+            .on_hover_text("Progreso de la animación completa (0% – 100%, rueda o escribir)");
+        if dv_resp.hovered() {
+            let sy = bar_ui.input(|i| {
+                if i.smooth_scroll_delta.y.abs() > 0.1 {
+                    i.smooth_scroll_delta.y
+                } else {
+                    i.raw_scroll_delta.y
+                }
+            });
+            if sy.abs() > 0.5 {
+                let next = (pct_num + if sy > 0.0 { 5.0 } else { -5.0 }).clamp(0.0, 100.0);
+                *fold_animating = false;
+                *fold_progress = next / 50.0;
+                result.master_timeline_interacted = true;
+                bar_ui.ctx().request_repaint();
             }
-        });
-        if sy.abs() > 0.5 {
-            let step = if *fold_step_5deg { 5.0 } else { 1.0 };
-            let next = (manual_deg + if sy > 0.0 { step } else { -step }).clamp(0.0, 180.0);
-            *fold_animating = false;
-            *fold_progress = (next / 90.0).clamp(0.0, 2.0);
-            bar_ui.ctx().request_repaint();
         }
-    }
-    if dv_resp.changed() {
-        *fold_animating = false;
-        *fold_progress = (manual_deg.clamp(0.0, 180.0) / 90.0).clamp(0.0, 2.0);
-    }
-
-    // Max-angle lock check right inside the 3D bar (Foto 5): locks active area's current angle as its max cap
-    if let Some((face_lbl, is_locked, cap_deg)) = max_cap_info {
-        let lbl = if is_locked {
-            format!("☑ Máx. {:.0}°", cap_deg.abs())
-        } else {
-            "☐ Fijar máx.".to_string()
-        };
-        let tip = if is_locked {
-            format!(
-                "Tope máximo fijado en {:.0}° para «{face_lbl}»: no doblará más allá aunque avances el slider (clic para desbloquear)",
-                cap_deg.abs()
+        if dv_resp.changed() {
+            *fold_animating = false;
+            *fold_progress = (pct_num.clamp(0.0, 100.0) / 50.0).clamp(0.0, 2.0);
+            result.master_timeline_interacted = true;
+        }
+    } else {
+        let mut manual_deg = (*fold_progress * 90.0).clamp(0.0, 180.0);
+        let dv_resp = bar_ui
+            .add_sized(
+                egui::vec2(56.0, 24.0),
+                egui::DragValue::new(&mut manual_deg)
+                    .range(0.0..=180.0)
+                    .speed(if *fold_step_5deg { 5.0 } else { 1.0 })
+                    .max_decimals(0)
+                    .suffix("°"),
             )
-        } else {
-            format!(
-                "Fijar la posición actual ({:.0}°) de «{face_lbl}» como ángulo máximo para que no vaya más allá",
-                cap_deg.abs()
-            )
-        };
-        let cap_btn = egui::Button::new(
-            RichText::new(lbl)
-                .size(10.5)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(if is_locked {
-            Color32::from_rgb(0xd9, 0x77, 0x06)
-        } else {
-            Color32::from_rgb(0x33, 0x41, 0x55)
-        })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if is_locked {
-                Color32::from_rgb(0xfb, 0xbf, 0x24)
-            } else {
-                bar_border
-            },
-        ))
-        .corner_radius(4.0)
-        .min_size(egui::vec2(102.0, 24.0));
-        if bar_ui.add(cap_btn).on_hover_text(tip).clicked() {
-            result.toggle_max_cap = true;
+            .on_hover_text("Haz clic para escribir los grados (0° – 180°) o usa la rueda del ratón");
+        if dv_resp.hovered() {
+            let sy = bar_ui.input(|i| {
+                if i.smooth_scroll_delta.y.abs() > 0.1 {
+                    i.smooth_scroll_delta.y
+                } else {
+                    i.raw_scroll_delta.y
+                }
+            });
+            if sy.abs() > 0.5 {
+                let step = if *fold_step_5deg { 5.0 } else { 1.0 };
+                let next = (manual_deg + if sy > 0.0 { step } else { -step }).clamp(0.0, 180.0);
+                *fold_animating = false;
+                *fold_progress = (next / 90.0).clamp(0.0, 2.0);
+                result.master_timeline_interacted = true;
+                bar_ui.ctx().request_repaint();
+            }
+        }
+        if dv_resp.changed() {
+            *fold_animating = false;
+            *fold_progress = (manual_deg.clamp(0.0, 180.0) / 90.0).clamp(0.0, 2.0);
+            result.master_timeline_interacted = true;
         }
     }
 

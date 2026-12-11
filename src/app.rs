@@ -150,6 +150,7 @@ pub struct FoldTrack {
     pub start_deg: f64,
     pub end_deg: f64,
     pub max_locked: bool,
+    pub negative: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3027,6 +3028,7 @@ impl CadApp {
             } else if self.fold_pick_mode == FoldPickMode::FoldOrder && !self.fold_order_pts.is_empty() {
                 self.fold_order_pts.pop();
                 self.fold_tracks.pop();
+                self.recompute_fold_track_timings();
                 self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
                 if self.view_mode != ViewMode::Mode2D {
                     self.ensure_mesh_3d();
@@ -9326,161 +9328,228 @@ public class MapiHelper {{\n\
         )
     }
 
-    /// Returns `(face_label, is_locked, current_or_locked_deg)` for the active fold area
-    /// so the 3D bottom bar can display the "☐ Fijar máx." / "☑ Máx. XX°" check (Foto 5).
-    fn active_max_cap_info(&self) -> Option<(String, bool, f64)> {
-        let angles = self.current_fold_angles_vec();
-        let angle_of = |fid: usize| -> f64 {
-            angles
-                .iter()
-                .find(|&&(id, _)| id == fid)
-                .map(|&(_, r)| r.to_degrees())
-                .unwrap_or(0.0)
-        };
-        // 1. Selected fold track in Orden de doblado
-        if let Some(sel_idx) = self.selected_fold_track {
-            if let Some(tr) = self.fold_tracks.get(sel_idx) {
-                let fid = self.planar.face_at_point(tr.pt)?;
-                let lbl = self
-                    .planar
-                    .faces
-                    .get(fid)
-                    .map(|f| f.label.clone())
-                    .unwrap_or_else(|| format!("#{}", sel_idx + 1));
-                let deg = if tr.max_locked { tr.end_deg.abs() } else { angle_of(fid).abs() };
-                return Some((lbl, tr.max_locked, deg));
-            }
+    fn recompute_fold_track_timings(&mut self) {
+        let total = self.fold_tracks.len();
+        if total == 0 {
+            return;
         }
-        // 2. Last selected face in Doblado manual
-        if self.manual_fold_enabled {
-            if let Some(&pt) = self.manual_fold_pts.last() {
-                if let Some(fid) = self.planar.face_at_point(pt) {
-                    let lbl = self
-                        .planar
-                        .faces
-                        .get(fid)
-                        .map(|f| f.label.clone())
-                        .unwrap_or_else(|| format!("Cara #{fid}"));
-                    if let Some(&(_, cap)) = self
-                        .fold_max_caps_pts
-                        .iter()
-                        .find(|&&(p, _)| self.planar.face_at_point(p) == Some(fid))
-                    {
-                        return Some((lbl, true, cap));
-                    }
-                    return Some((lbl, false, angle_of(fid).abs()));
-                }
-            }
+        let n = total as f64;
+        for (i, tr) in self.fold_tracks.iter_mut().enumerate() {
+            tr.start_t = (i as f64) / n;
+            tr.end_t = ((i + 1) as f64) / n;
         }
-        // 3. Fallback to last fold track if any
-        if let Some(tr) = self.fold_tracks.last() {
-            let fid = self.planar.face_at_point(tr.pt)?;
-            let lbl = self
-                .planar
-                .faces
-                .get(fid)
-                .map(|f| f.label.clone())
-                .unwrap_or_else(|| format!("#{}", self.fold_tracks.len()));
-            let deg = if tr.max_locked { tr.end_deg.abs() } else { angle_of(fid).abs() };
-            return Some((lbl, tr.max_locked, deg));
-        }
-        None
     }
 
-    fn toggle_active_max_cap(&mut self) {
-        let angles = self.current_fold_angles_vec();
-        let angle_of = |fid: usize| -> f64 {
-            angles
-                .iter()
-                .find(|&&(id, _)| id == fid)
-                .map(|&(_, r)| r.to_degrees())
-                .unwrap_or(0.0)
-        };
-        let track_idx = self
-            .selected_fold_track
-            .filter(|&i| i < self.fold_tracks.len())
-            .or_else(|| {
-                if !self.manual_fold_enabled && !self.fold_tracks.is_empty() {
-                    Some(self.fold_tracks.len() - 1)
-                } else {
-                    None
+    fn build_fold_steps_ui(&self) -> Vec<viewport_3d::FoldStepUi> {
+        self.fold_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, tr)| {
+                let label = self
+                    .planar
+                    .face_at_point(tr.pt)
+                    .and_then(|fid| self.planar.faces.get(fid))
+                    .map(|f| f.label.clone())
+                    .unwrap_or_else(|| format!("Área {}", i + 1));
+                let delta = tr.end_deg - tr.start_deg;
+                viewport_3d::FoldStepUi {
+                    label,
+                    angle_deg: delta.abs().clamp(0.0, 180.0),
+                    negative: tr.negative,
+                    locked: tr.max_locked,
                 }
-            });
+            })
+            .collect()
+    }
 
-        if let Some(idx) = track_idx {
-            let pt = self.fold_tracks[idx].pt;
-            let Some(fid) = self.planar.face_at_point(pt) else {
-                return;
-            };
-            let lbl = self
-                .planar
-                .faces
-                .get(fid)
-                .map(|f| f.label.clone())
-                .unwrap_or_else(|| format!("#{}", idx + 1));
+    fn apply_viewport_3d_result(&mut self, res: viewport_3d::Viewport3DResult) -> bool {
+        let mut changed = false;
+        if let Some(idx) = res.select_step {
+            if idx < self.fold_tracks.len() {
+                self.selected_fold_track = Some(idx);
+                self.fold_animating = false;
+                self.fold_progress = 2.0;
+                changed = true;
+            }
+        }
+        if let Some(deg) = res.set_active_step_angle {
+            let sel = self
+                .selected_fold_track
+                .filter(|&i| i < self.fold_tracks.len())
+                .or_else(|| self.fold_tracks.len().checked_sub(1));
+            if let Some(idx) = sel {
+                let tr = &mut self.fold_tracks[idx];
+                if !tr.max_locked {
+                    let mag = deg.clamp(0.0, 180.0);
+                    let signed = if tr.negative { -mag } else { mag };
+                    tr.end_deg = (tr.start_deg + signed).clamp(-180.0, 180.0);
+                    self.fold_animating = false;
+                    self.fold_auto_finish = false;
+                    self.fold_progress = 2.0;
+                    changed = true;
+                }
+            }
+        }
+        if res.toggle_active_step_negative {
+            let sel = self
+                .selected_fold_track
+                .filter(|&i| i < self.fold_tracks.len())
+                .or_else(|| self.fold_tracks.len().checked_sub(1));
+            if let Some(idx) = sel {
+                let pt = self.fold_tracks[idx].pt;
+                let fid_opt = self.planar.face_at_point(pt);
+                let tr = &mut self.fold_tracks[idx];
+                tr.negative = !tr.negative;
+                let mag = (tr.end_deg - tr.start_deg).abs();
+                let signed = if tr.negative { -mag } else { mag };
+                tr.end_deg = (tr.start_deg + signed).clamp(-180.0, 180.0);
+                let is_neg = tr.negative;
+                if let Some(fid) = fid_opt {
+                    if is_neg {
+                        if !self
+                            .negative_fold_pts
+                            .iter()
+                            .any(|&p| self.planar.face_at_point(p) == Some(fid))
+                        {
+                            self.negative_fold_pts.push(pt);
+                        }
+                    } else {
+                        self.negative_fold_pts
+                            .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                    }
+                }
+                self.fold_animating = false;
+                self.fold_progress = 2.0;
+                changed = true;
+            }
+        }
+        if res.toggle_active_step_lock {
+            let sel = self
+                .selected_fold_track
+                .filter(|&i| i < self.fold_tracks.len())
+                .or_else(|| self.fold_tracks.len().checked_sub(1));
+            if let Some(idx) = sel {
+                let pt = self.fold_tracks[idx].pt;
+                let lbl = self
+                    .planar
+                    .face_at_point(pt)
+                    .and_then(|fid| self.planar.faces.get(fid))
+                    .map(|f| f.label.clone())
+                    .unwrap_or_else(|| format!("#{}", idx + 1));
+                let tr = &mut self.fold_tracks[idx];
+                tr.max_locked = !tr.max_locked;
+                let locked = tr.max_locked;
+                let mag = (tr.end_deg - tr.start_deg).abs();
+                let sign_s = if tr.negative { "-" } else { "" };
+                self.fold_animating = false;
+                self.fold_progress = 2.0;
+                self.status = if locked {
+                    format!(
+                        "Doblez #{} («{lbl}») FIJADO en {sign_s}{mag:.0}°. Ahora puedes elegir otra área (empezará en 0°).",
+                        idx + 1
+                    )
+                } else {
+                    format!(
+                        "Doblez #{} («{lbl}») desbloqueado: ya puedes ajustar su ángulo.",
+                        idx + 1
+                    )
+                };
+                changed = true;
+            }
+        }
+        if res.delete_active_step {
+            let sel = self
+                .selected_fold_track
+                .filter(|&i| i < self.fold_tracks.len())
+                .or_else(|| self.fold_tracks.len().checked_sub(1));
+            if let Some(idx) = sel {
+                let removed = self.fold_tracks.remove(idx);
+                if let Some(fid) = self.planar.face_at_point(removed.pt) {
+                    self.fold_order_pts
+                        .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                    self.manual_fold_pts
+                        .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                }
+                self.recompute_fold_track_timings();
+                self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
+                if self.fold_tracks.is_empty() {
+                    self.fold_progress = 0.0;
+                }
+                self.status = format!("Doblez #{} eliminado de la animación.", idx + 1);
+                changed = true;
+            }
+        }
+        if let Some(fid) = res.picked_face_id {
+            self.handle_3d_face_pick(fid, None);
+            changed = true;
+        }
+        if res.master_timeline_interacted {
+            changed = true;
+        }
+        if changed && self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+        changed
+    }
+
+    fn add_or_select_fold_step(&mut self, fid: usize, pt: Vec2, lbl: &str) {
+        if let Some(pos) = self
+            .fold_tracks
+            .iter()
+            .position(|t| self.planar.face_at_point(t.pt) == Some(fid))
+        {
+            self.selected_fold_track = Some(pos);
+            self.fold_animating = false;
+            self.fold_progress = 2.0;
+            let tr = self.fold_tracks[pos];
+            let deg = (tr.end_deg - tr.start_deg).abs();
+            self.status = format!(
+                "Doblez #{} («{lbl}») seleccionado ({:.0}°{}). Ajusta su slider o pulsa Fijar.",
+                pos + 1,
+                deg,
+                if tr.max_locked { " · fijado" } else { "" }
+            );
+        } else {
+            if !self
+                .fold_order_pts
+                .iter()
+                .any(|&p| self.planar.face_at_point(p) == Some(fid))
+            {
+                self.fold_order_pts.push(pt);
+            }
             let neg = self
                 .negative_fold_pts
                 .iter()
                 .any(|&p| self.planar.face_at_point(p) == Some(fid));
-            let next_start = self
-                .fold_tracks
-                .get(idx + 1)
-                .map(|nt| nt.start_t)
-                .unwrap_or(1.0);
-            let tr = &mut self.fold_tracks[idx];
-            if !tr.max_locked {
-                let cur_deg = angle_of(fid);
-                tr.max_locked = true;
-                tr.end_deg = cur_deg;
-                let t_norm = (self.fold_progress * 0.5).clamp(0.0, 1.0);
-                if t_norm > tr.start_t + 0.005 {
-                    tr.end_t = t_norm;
-                }
-                self.status = format!(
-                    "Tope máximo fijado en {:.0}° para «{lbl}»: no doblará más allá aunque avances el slider.",
-                    cur_deg.abs()
-                );
-            } else {
-                tr.max_locked = false;
-                tr.end_deg = if neg { -180.0 } else { 180.0 };
-                tr.end_t = next_start.max(tr.start_t + 0.05).min(1.0);
-                self.status = format!("Tope máximo desbloqueado para «{lbl}» (vuelve a poder doblar hasta 180°).");
-            }
-            if self.view_mode != ViewMode::Mode2D {
-                self.ensure_mesh_3d();
-            }
-            return;
+            let frozen_start_deg = self
+                .base_fold_angles_pts
+                .iter()
+                .find(|&&(p, _)| self.planar.face_at_point(p) == Some(fid))
+                .map(|&(_, rad)| rad.to_degrees())
+                .unwrap_or(0.0);
+            // Every newly chosen area starts at 0° delta (its own slider resets to 0°!),
+            // while ALL previously fixed areas stay rock-solid at their fixed angles!
+            self.fold_tracks.push(FoldTrack {
+                pt,
+                start_t: 0.0,
+                end_t: 1.0,
+                start_deg: frozen_start_deg,
+                end_deg: frozen_start_deg,
+                max_locked: false,
+                negative: neg,
+            });
+            self.recompute_fold_track_timings();
+            let n = self.fold_tracks.len();
+            self.selected_fold_track = Some(n - 1);
+            self.fold_animating = false;
+            self.fold_auto_finish = false;
+            self.fold_progress = 2.0;
+            self.status = format!(
+                "Doblez #{n} («{lbl}») listo en 0°: mueve su slider individual (0°–180°) y pulsa «Fijar»."
+            );
         }
-
-        if self.manual_fold_enabled {
-            if let Some(&pt) = self.manual_fold_pts.last() {
-                if let Some(fid) = self.planar.face_at_point(pt) {
-                    let lbl = self
-                        .planar
-                        .faces
-                        .get(fid)
-                        .map(|f| f.label.clone())
-                        .unwrap_or_else(|| format!("Cara #{fid}"));
-                    if let Some(pos) = self
-                        .fold_max_caps_pts
-                        .iter()
-                        .position(|&(p, _)| self.planar.face_at_point(p) == Some(fid))
-                    {
-                        self.fold_max_caps_pts.remove(pos);
-                        self.status = format!("Tope máximo desbloqueado para «{lbl}» (puede doblar hasta 180°).");
-                    } else {
-                        let cur_deg = angle_of(fid).abs().clamp(0.0, 180.0);
-                        self.fold_max_caps_pts.push((pt, cur_deg));
-                        self.status = format!(
-                            "Tope máximo fijado en {:.0}° para «{lbl}»: no doblará más allá aunque avances el slider.",
-                            cur_deg
-                        );
-                    }
-                    if self.view_mode != ViewMode::Mode2D {
-                        self.ensure_mesh_3d();
-                    }
-                }
-            }
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
         }
     }
 
@@ -9550,68 +9619,7 @@ public class MapiHelper {{\n\
         match self.fold_pick_mode {
             FoldPickMode::None => {}
             FoldPickMode::FoldOrder => {
-                if let Some(pos) = self
-                    .fold_order_pts
-                    .iter()
-                    .position(|&p| self.planar.face_at_point(p) == Some(fid))
-                {
-                    // Selecting an already-ordered face opens its per-fold settings (Ini%, Fin%, Áng. ini/fin)
-                    self.selected_fold_track = Some(pos);
-                    self.status = format!(
-                        "Doblez #{} («{lbl}») seleccionado: ajusta abajo Inicio %, Fin % y ángulos inicial/final.",
-                        pos + 1
-                    );
-                } else {
-                    self.fold_order_pts.push(pt);
-                    let n = self.fold_order_pts.len();
-                    let neg = self
-                        .negative_fold_pts
-                        .iter()
-                        .any(|&p| self.planar.face_at_point(p) == Some(fid));
-                    // Preserve any frozen angle from "Reset animación" as start_deg so the face NEVER jumps back to 0°!
-                    let frozen_start_deg = self
-                        .base_fold_angles_pts
-                        .iter()
-                        .find(|&&(p, _)| self.planar.face_at_point(p) == Some(fid))
-                        .map(|&(_, rad)| rad.to_degrees())
-                        .unwrap_or(0.0);
-                    self.fold_tracks.push(FoldTrack {
-                        pt,
-                        start_t: 0.0,
-                        end_t: 1.0,
-                        start_deg: frozen_start_deg,
-                        end_deg: if neg { -180.0 } else { 180.0 },
-                        max_locked: false,
-                    });
-                    // Redistribute ONLY unlocked tracks while keeping any locked tracks untouched!
-                    let last_locked_end = self
-                        .fold_tracks
-                        .iter()
-                        .filter(|t| t.max_locked)
-                        .map(|t| t.end_t)
-                        .fold(0.0_f64, f64::max)
-                        .min(0.95);
-                    let unlocked_indices: Vec<usize> = self
-                        .fold_tracks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| !t.max_locked)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let rem_span = (1.0 - last_locked_end).max(0.05);
-                    let u_count = unlocked_indices.len().max(1) as f64;
-                    for (slot, &ti) in unlocked_indices.iter().enumerate() {
-                        self.fold_tracks[ti].start_t = last_locked_end + rem_span * (slot as f64) / u_count;
-                        self.fold_tracks[ti].end_t = last_locked_end + rem_span * ((slot + 1) as f64) / u_count;
-                    }
-                    self.selected_fold_track = Some(n - 1);
-                    self.status = format!(
-                        "Orden de doblado: #{n} → «{lbl}». Mueve el slider hasta el ángulo deseado y marca «Fijar máx.» si quieres tope."
-                    );
-                }
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
+                self.add_or_select_fold_step(fid, pt, &lbl);
             }
             FoldPickMode::NegativeFold => {
                 if let Some(pos) = self
@@ -9625,7 +9633,9 @@ public class MapiHelper {{\n\
                         .iter_mut()
                         .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
                     {
-                        tr.end_deg = tr.end_deg.abs();
+                        tr.negative = false;
+                        let mag = (tr.end_deg - tr.start_deg).abs();
+                        tr.end_deg = (tr.start_deg + mag).clamp(-180.0, 180.0);
                     }
                     self.status = format!("Doblado negativo desactivado en «{lbl}» (vuelve a sentido positivo).");
                 } else {
@@ -9635,7 +9645,9 @@ public class MapiHelper {{\n\
                         .iter_mut()
                         .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
                     {
-                        tr.end_deg = -tr.end_deg.abs();
+                        tr.negative = true;
+                        let mag = (tr.end_deg - tr.start_deg).abs();
+                        tr.end_deg = (tr.start_deg - mag).clamp(-180.0, 180.0);
                     }
                     self.status = format!("Doblado negativo activado en «{lbl}» (doblará en sentido contrario).");
                 }
@@ -9645,26 +9657,14 @@ public class MapiHelper {{\n\
             }
             FoldPickMode::ManualFold => {
                 self.manual_fold_enabled = true;
-                if let Some(pos) = self
+                if !self
                     .manual_fold_pts
                     .iter()
-                    .position(|&p| self.planar.face_at_point(p) == Some(fid))
+                    .any(|&p| self.planar.face_at_point(p) == Some(fid))
                 {
-                    self.manual_fold_pts.remove(pos);
-                    self.status = format!(
-                        "Doblado manual: «{lbl}» deseleccionada ({} activa(s)).",
-                        self.manual_fold_pts.len()
-                    );
-                } else {
                     self.manual_fold_pts.push(pt);
-                    self.status = format!(
-                        "Doblado manual: «{lbl}» seleccionada ({} activa(s) · solo estas se doblan).",
-                        self.manual_fold_pts.len()
-                    );
                 }
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
+                self.add_or_select_fold_step(fid, pt, &lbl);
             }
         }
     }
@@ -14948,13 +14948,17 @@ impl eframe::App for CadApp {
                                     self.picking_support = false;
                                     self.parts.picking_face = false;
                                     self.editing_artwork = false;
-                                    self.fold_progress = 0.0;
+                                    if self.fold_tracks.is_empty() {
+                                        self.fold_progress = 0.0;
+                                    } else {
+                                        self.fold_progress = 2.0;
+                                    }
                                     self.fold_animating = false;
                                     self.fold_pick_mode = FoldPickMode::FoldOrder;
                                     if self.view_mode != ViewMode::Mode2D {
                                         self.ensure_mesh_3d();
                                     }
-                                    self.status = "Orden de doblado (animación a 0%): pincha en el troquel (2D o 3D) el orden de doblado.".into();
+                                    self.status = "Orden de doblado: pincha cada área (2D o 3D). Cada doblez tiene su propio slider en 0° y su botón «Fijar».".into();
                                 }
                             }
                             if ord_group_open {
@@ -15058,25 +15062,23 @@ impl eframe::App for CadApp {
                                             changed = true;
                                         }
                                         let lock_now = tr.max_locked;
-                                        let mut toggle_track_lock = false;
                                         if opt_mode_btn(
                                             ui,
-                                            if lock_now { "Máx. fijado" } else { "Fijar máx." },
+                                            if lock_now { "Fijado" } else { "Fijar" },
                                             lock_now,
                                             Color32::from_rgb(0xd9, 0x77, 0x06),
                                         ) {
-                                            toggle_track_lock = true;
-                                        }
-                                        if opt_action_btn(ui, "×", Color32::from_rgb(0x64, 0x74, 0x8b)) {
-                                            self.fold_tracks.remove(sel_idx);
-                                            if sel_idx < self.fold_order_pts.len() {
-                                                self.fold_order_pts.remove(sel_idx);
-                                            }
-                                            self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
+                                            tr.max_locked = !tr.max_locked;
                                             changed = true;
                                         }
-                                        if toggle_track_lock {
-                                            self.toggle_active_max_cap();
+                                        if opt_action_btn(ui, "×", Color32::from_rgb(0x64, 0x74, 0x8b)) {
+                                            let rem = self.fold_tracks.remove(sel_idx);
+                                            if let Some(fid) = self.planar.face_at_point(rem.pt) {
+                                                self.fold_order_pts.retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                                                self.manual_fold_pts.retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                                            }
+                                            self.recompute_fold_track_timings();
+                                            self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
                                             changed = true;
                                         }
                                         if changed && self.view_mode != ViewMode::Mode2D {
@@ -15702,12 +15704,9 @@ impl eframe::App for CadApp {
         let pick_banner_3d = self.current_3d_pick_banner();
         let exterior_tex_3d = self.artwork.as_ref().map(|a| (a.texture.id(), a.multiply));
         let max_anim_prog_3d = self.max_anim_progress();
-        let max_cap_owned_3d = self.active_max_cap_info();
-        let max_cap_ref_3d = max_cap_owned_3d
-            .as_ref()
-            .map(|(s, locked, deg)| (s.as_str(), *locked, *deg));
-        let mut picked_3d_face: Option<usize> = None;
-        let mut toggle_cap_3d = false;
+        let fold_steps_ui_3d = self.build_fold_steps_ui();
+        let active_step_idx_3d = self.selected_fold_track;
+        let mut vp3d_res_split = viewport_3d::Viewport3DResult::default();
         self.mouse_over_3d = false;
 
         let prev_fold_progress = self.fold_progress;
@@ -15733,7 +15732,8 @@ impl eframe::App for CadApp {
                         &mut self.fold_anim_dir,
                         &mut self.fold_step_5deg,
                         max_anim_prog_3d,
-                        max_cap_ref_3d,
+                        &fold_steps_ui_3d,
+                        active_step_idx_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
@@ -15743,22 +15743,12 @@ impl eframe::App for CadApp {
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
                     }
-                    if res.picked_face_id.is_some() {
-                        picked_3d_face = res.picked_face_id;
-                    }
-                    if res.toggle_max_cap {
-                        toggle_cap_3d = true;
-                    }
+                    vp3d_res_split = res;
                 });
         }
-        if toggle_cap_3d {
-            self.toggle_active_max_cap();
-            ctx.request_repaint();
-        }
-        if let Some(fid) = picked_3d_face {
-            self.handle_3d_face_pick(fid, None);
-            ctx.request_repaint();
-        } else if (self.fold_progress - prev_fold_progress).abs() > 1e-9
+        let split_changed = self.apply_viewport_3d_result(vp3d_res_split);
+        if split_changed
+            || (self.fold_progress - prev_fold_progress).abs() > 1e-9
             || self.fold_animating != prev_fold_animating
         {
             self.ensure_mesh_3d();
@@ -15783,7 +15773,8 @@ impl eframe::App for CadApp {
                         &mut self.fold_anim_dir,
                         &mut self.fold_step_5deg,
                         max_anim_prog_3d,
-                        max_cap_ref_3d,
+                        &fold_steps_ui_3d,
+                        active_step_idx_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
@@ -15793,14 +15784,9 @@ impl eframe::App for CadApp {
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
                     }
-                    if res.toggle_max_cap {
-                        self.toggle_active_max_cap();
-                        ctx.request_repaint();
-                    }
-                    if let Some(fid) = res.picked_face_id {
-                        self.handle_3d_face_pick(fid, None);
-                        ctx.request_repaint();
-                    } else if (self.fold_progress - prev_fp).abs() > 1e-9
+                    let full_changed = self.apply_viewport_3d_result(res);
+                    if full_changed
+                        || (self.fold_progress - prev_fp).abs() > 1e-9
                         || self.fold_animating != prev_fa
                     {
                         self.ensure_mesh_3d();

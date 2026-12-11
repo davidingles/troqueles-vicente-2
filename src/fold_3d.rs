@@ -1280,4 +1280,98 @@ mod tests {
         assert!((get_deg(&cont_0, flaps[0]) - 45.0).abs() < 1e-6);
         assert!((get_deg(&cont_45, flaps[0]) - 90.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn test_multi_step_per_fold_builder_and_unified_master_animation() {
+        let mut doc = Document::new();
+        // Base 100x80 with 4 fold hinges + 4 flaps of 30mm
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, -30.0), Vec2::new(100.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, -30.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 110.0), Vec2::new(100.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 110.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-30.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 0.0), Vec2::new(-30.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(130.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 0.0), Vec2::new(130.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| Some(f.id) != graph.base_face_id)
+            .map(|f| f.id)
+            .collect();
+        let get_deg = |v: &[(usize, f64)], id: usize| -> f64 {
+            v.iter().find(|&&(i, _)| i == id).map(|&(_, r)| r.to_degrees()).unwrap_or(0.0)
+        };
+
+        // Step 1 picked & folded to 90° and Fijado; Step 2 just picked -> starts at 0°!
+        let tracks_step2_start = [
+            FoldTrackSpec { face_id: flaps[0], start_t: 0.0, end_t: 0.5, start_deg: 0.0, end_deg: 90.0 },
+            FoldTrackSpec { face_id: flaps[1], start_t: 0.5, end_t: 1.0, start_deg: 0.0, end_deg: 0.0 },
+        ];
+        // In Pose Builder view (global_p = 2.0 / 100%): flap[0] stays at 90°, new flap[1] starts at exact 0°!
+        let pose_after_pick2 = compute_current_face_angles(
+            &graph,
+            2.0,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0], flaps[1]]),
+                fold_tracks: &tracks_step2_start,
+                ..Default::default()
+            },
+        );
+        assert!((get_deg(&pose_after_pick2, flaps[0]) - 90.0).abs() < 1e-6);
+        assert!((get_deg(&pose_after_pick2, flaps[1]) - 0.0).abs() < 1e-6);
+
+        // User folds Step 2 to 135° & fixes it, then adds Step 3 negative -180° & fixes it
+        let tracks_final = [
+            FoldTrackSpec { face_id: flaps[0], start_t: 0.0, end_t: 1.0 / 3.0, start_deg: 0.0, end_deg: 90.0 },
+            FoldTrackSpec { face_id: flaps[1], start_t: 1.0 / 3.0, end_t: 2.0 / 3.0, start_deg: 0.0, end_deg: 135.0 },
+            FoldTrackSpec { face_id: flaps[2], start_t: 2.0 / 3.0, end_t: 1.0, start_deg: 0.0, end_deg: -180.0 },
+        ];
+        let eval_pct = |pct: f64| {
+            compute_current_face_angles(
+                &graph,
+                pct / 50.0, // 0..100% -> 0.0..2.0
+                FoldOptions {
+                    root_face_id: graph.base_face_id,
+                    manual_faces: Some(&[flaps[0], flaps[1], flaps[2]]),
+                    fold_tracks: &tracks_final,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // 0%: all flat
+        let a0 = eval_pct(0.0);
+        assert!(a0.is_empty(), "Master animation at 0% must be completely flat");
+
+        // 33.33%: Step 1 reaches 90°, Step 2 & 3 still 0°
+        let a1 = eval_pct(100.0 / 3.0);
+        assert!((get_deg(&a1, flaps[0]) - 90.0).abs() < 1e-4);
+        assert!((get_deg(&a1, flaps[1]) - 0.0).abs() < 1e-4);
+        assert!((get_deg(&a1, flaps[2]) - 0.0).abs() < 1e-4);
+
+        // 66.67%: Step 1 holds 90°, Step 2 reaches 135°, Step 3 still 0°
+        let a2 = eval_pct(200.0 / 3.0);
+        assert!((get_deg(&a2, flaps[0]) - 90.0).abs() < 1e-4);
+        assert!((get_deg(&a2, flaps[1]) - 135.0).abs() < 1e-4);
+        assert!((get_deg(&a2, flaps[2]) - 0.0).abs() < 1e-4);
+
+        // 100%: Step 1=90°, Step 2=135°, Step 3=-180°, untouched flap[3]=0°
+        let a3 = eval_pct(100.0);
+        assert!((get_deg(&a3, flaps[0]) - 90.0).abs() < 1e-4);
+        assert!((get_deg(&a3, flaps[1]) - 135.0).abs() < 1e-4);
+        assert!((get_deg(&a3, flaps[2]) + 180.0).abs() < 1e-4);
+        assert!((get_deg(&a3, flaps[3]) - 0.0).abs() < 1e-4);
+    }
 }
