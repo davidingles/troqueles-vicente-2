@@ -151,28 +151,33 @@ impl Transform3D {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoardMaterial {
-    Kraft,
-    White,
-    DarkGray,
+    /// Blanco por fuera y por dentro
+    WhiteWhite,
+    /// Blanco por fuera y marrón (kraft) por dentro
+    WhiteKraft,
+    /// Marrón (kraft) por fuera y por dentro
+    KraftKraft,
 }
 
 impl BoardMaterial {
     pub fn label(self) -> &'static str {
         match self {
-            BoardMaterial::Kraft => "Kraft",
-            BoardMaterial::White => "Blanco",
-            BoardMaterial::DarkGray => "Gris",
+            BoardMaterial::WhiteWhite => "Blanco / Blanco",
+            BoardMaterial::WhiteKraft => "Blanco / Marrón",
+            BoardMaterial::KraftKraft => "Marrón / Marrón",
         }
     }
 
+    /// Returns `(interior_top_rgb, exterior_bottom_rgb, corrugated_edge_rgb)`.
+    /// Note: when folding upwards (+Z), the flat sheet's top (+half_t) becomes the INSIDE
+    /// of the box, and the flat sheet's bottom (-half_t) becomes the OUTSIDE of the box.
     pub fn colors(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
-        // (outer_top, inner_bottom, corrugated_edge)
         match self {
-            BoardMaterial::Kraft => ([202, 162, 114], [176, 136, 92], [140, 102, 64]),
-            BoardMaterial::White => ([238, 241, 246], [208, 214, 222], [170, 146, 114]),
-            BoardMaterial::DarkGray => ([72, 82, 96], [56, 65, 78], [128, 104, 78]),
+            BoardMaterial::WhiteWhite => ([226, 231, 238], [244, 246, 250], [186, 166, 138]),
+            BoardMaterial::WhiteKraft => ([186, 144, 96], [244, 246, 250], [154, 118, 78]),
+            BoardMaterial::KraftKraft => ([198, 158, 110], [176, 136, 92], [140, 102, 64]),
         }
     }
 }
@@ -184,13 +189,34 @@ pub struct Tri3D {
     pub c: Vec3,
     pub normal: Vec3,
     pub color: [u8; 3],
+    pub uv_a: [f32; 2],
+    pub uv_b: [f32; 2],
+    pub uv_c: [f32; 2],
     pub is_base: bool,
+    pub is_exterior: bool,
+    pub face_id: usize,
+}
+
+/// Optional per-face folding controls and exterior texture mapping for 3D assembly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FoldOptions<'a> {
+    pub root_face_id: Option<usize>,
+    /// Ordered sequence of face IDs to fold one after another as `fold_progress` goes 0..1.
+    pub fold_order: &'a [usize],
+    /// Face IDs that fold in the negative (opposite) direction.
+    pub negative_faces: &'a [usize],
+    /// When `Some(list)`, ONLY faces in `list` fold; unselected faces stay flat (0°).
+    pub manual_faces: Option<&'a [usize]>,
+    /// Optional 2D artwork bounds `(center, width_mm, height_mm)` for UV projection on exterior faces.
+    pub artwork_rect: Option<(Vec2, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FoldedMesh3D {
     pub tris: Vec<Tri3D>,
     pub outline_edges: Vec<(Vec3, Vec3, bool)>, // (a, b, is_fold_hinge)
+    pub support_footprint: Vec<Vec3>,
+    pub root_face_id: Option<usize>,
     pub center: Vec3,
     pub radius: f64,
     pub face_count: usize,
@@ -262,14 +288,73 @@ pub fn build_folded_mesh(
     thickness_mm: f64,
     material: BoardMaterial,
 ) -> FoldedMesh3D {
+    build_folded_mesh_with_root(planar, planar.base_face_id, fold_progress, thickness_mm, material)
+}
+
+/// Builds a 3D folded solid mesh keeping `root_face_id` (falling back to `planar.base_face_id`)
+/// resting flat on the Z = 0.0 floor plane of the 3D space while all connected faces fold up from it.
+pub fn build_folded_mesh_with_root(
+    planar: &PlanarGraph,
+    root_face_id: Option<usize>,
+    fold_progress: f64,
+    thickness_mm: f64,
+    material: BoardMaterial,
+) -> FoldedMesh3D {
+    build_folded_mesh_with_options(
+        planar,
+        fold_progress,
+        thickness_mm,
+        material,
+        FoldOptions {
+            root_face_id,
+            ..Default::default()
+        },
+    )
+}
+
+/// Builds a 3D folded solid mesh with full support for custom Apoyo root, sequential fold order,
+/// negative-direction folds, manual-only face folding, and 2D-to-3D exterior UV texture mapping.
+pub fn build_folded_mesh_with_options(
+    planar: &PlanarGraph,
+    fold_progress: f64,
+    thickness_mm: f64,
+    material: BoardMaterial,
+    opts: FoldOptions<'_>,
+) -> FoldedMesh3D {
     let mut mesh = FoldedMesh3D::default();
     if planar.faces.is_empty() {
         return mesh;
     }
 
     let n_faces = planar.faces.len();
-    let root = planar.base_face_id.unwrap_or(0).min(n_faces - 1);
-    let fold_rad = (fold_progress.clamp(0.0, 2.0) * 90.0).to_radians();
+    let root = opts
+        .root_face_id
+        .or(planar.base_face_id)
+        .unwrap_or(0)
+        .min(n_faces - 1);
+    mesh.root_face_id = Some(root);
+    let global_p = fold_progress.clamp(0.0, 2.0);
+
+    // Precompute sequential stage slots if user defined a custom fold order (ignoring root).
+    let mut order_slot: Vec<Option<usize>> = vec![None; n_faces];
+    let mut ordered_count = 0usize;
+    for &fid in opts.fold_order {
+        if fid < n_faces && fid != root && order_slot[fid].is_none() {
+            order_slot[fid] = Some(ordered_count);
+            ordered_count += 1;
+        }
+    }
+    let has_unordered = ordered_count > 0
+        && (0..n_faces).any(|fid| {
+            fid != root
+                && order_slot[fid].is_none()
+                && opts.manual_faces.map_or(true, |m| m.contains(&fid))
+        });
+    let total_stages = if ordered_count > 0 {
+        ordered_count + usize::from(has_unordered)
+    } else {
+        1
+    };
 
     // Build adjacency list from fold hinges
     let mut adj: Vec<Vec<(usize, Vec2, Vec2)>> = vec![Vec::new(); n_faces];
@@ -280,7 +365,7 @@ pub fn build_folded_mesh(
         }
     }
 
-    // BFS kinematic tree from root (BASE)
+    // BFS kinematic tree from root (APOYO / BASE)
     let mut transforms: Vec<Option<Transform3D>> = vec![None; n_faces];
     transforms[root] = Some(Transform3D::IDENTITY);
     let mut queue = VecDeque::new();
@@ -293,6 +378,32 @@ pub fn build_folded_mesh(
             if transforms[child].is_some() {
                 continue;
             }
+            // Manual fold mode: only fold explicitly selected faces; others stay flat (0°)
+            let should_fold = opts
+                .manual_faces
+                .map_or(true, |selected| selected.contains(&child));
+
+            let child_t = if !should_fold {
+                0.0
+            } else if ordered_count > 0 {
+                let stage = order_slot[child].unwrap_or(ordered_count) as f64;
+                let n = total_stages as f64;
+                if global_p <= 1.0 {
+                    (global_p * n - stage).clamp(0.0, 1.0)
+                } else {
+                    global_p
+                }
+            } else {
+                global_p
+            };
+
+            let sign = if opts.negative_faces.contains(&child) {
+                -1.0
+            } else {
+                1.0
+            };
+            let local_rad = sign * (child_t * 90.0).to_radians();
+
             // Orient hinge vector u = (p2 - p1) so that u x (child_centroid - p1) > 0,
             // guaranteeing positive rotation folds the child UPWARDS (+Z)!
             let child_c = planar.faces[child].centroid;
@@ -305,7 +416,7 @@ pub fn build_folded_mesh(
             };
             let origin = Vec3::new(a.x, a.y, 0.0);
             let axis = Vec3::new(b.x - a.x, b.y - a.y, 0.0).normalized();
-            let local_rot = Transform3D::rotation_around_axis(origin, axis, fold_rad);
+            let local_rot = Transform3D::rotation_around_axis(origin, axis, local_rad);
             let child_xf = parent_xf.compose(&local_rot);
             transforms[child] = Some(child_xf);
             folded_count += 1;
@@ -320,8 +431,29 @@ pub fn build_folded_mesh(
         }
     }
 
-    let (top_col, bot_col, edge_col) = material.colors();
+    let (inner_col, outer_col, edge_col) = material.colors();
     let half_t = (thickness_mm.clamp(0.2, 12.0)) * 0.5;
+    // Lift entire solid by +half_t so the support/root face underside rests flush on the Z = 0.0 3D surface.
+    let z_lift = Vec3::new(0.0, 0.0, half_t);
+
+    if let Some(root_face) = planar.faces.get(root) {
+        mesh.support_footprint = root_face
+            .polygon
+            .iter()
+            .map(|&p| Vec3::new(p.x, p.y, 0.0))
+            .collect();
+    }
+
+    let compute_uv = |p: Vec2| -> [f32; 2] {
+        if let Some((center, w, h)) = opts.artwork_rect {
+            if w > 1e-6 && h > 1e-6 {
+                let u = ((p.x - (center.x - w * 0.5)) / w) as f32;
+                let v = (((center.y + h * 0.5) - p.y) / h) as f32;
+                return [u, v];
+            }
+        }
+        [0.0, 0.0]
+    };
 
     let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -342,11 +474,13 @@ pub fn build_folded_mesh(
             continue;
         }
 
+        let uvs: Vec<[f32; 2]> = face.polygon.iter().map(|&p| compute_uv(p)).collect();
+
         let top_pts: Vec<Vec3> = face
             .polygon
             .iter()
             .map(|&p| {
-                let v = xf.transform_point(Vec3::new(p.x, p.y, half_t));
+                let v = xf.transform_point(Vec3::new(p.x, p.y, half_t)) + z_lift;
                 expand(v);
                 v
             })
@@ -355,7 +489,7 @@ pub fn build_folded_mesh(
             .polygon
             .iter()
             .map(|&p| {
-                let v = xf.transform_point(Vec3::new(p.x, p.y, -half_t));
+                let v = xf.transform_point(Vec3::new(p.x, p.y, -half_t)) + z_lift;
                 expand(v);
                 v
             })
@@ -364,24 +498,34 @@ pub fn build_folded_mesh(
         let n_top = xf.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
         let n_bot = n_top * -1.0;
 
-        // Top (outer) and Bottom (inner) surfaces
+        // Top (inner when folded up) and Bottom (outer / exterior when folded up) surfaces
         for [i0, i1, i2] in tris_2d {
             mesh.tris.push(Tri3D {
                 a: top_pts[i0],
                 b: top_pts[i1],
                 c: top_pts[i2],
                 normal: n_top,
-                color: top_col,
+                color: inner_col,
+                uv_a: [0.0, 0.0],
+                uv_b: [0.0, 0.0],
+                uv_c: [0.0, 0.0],
                 is_base,
+                is_exterior: false,
+                face_id: face.id,
             });
-            // Reversed winding for bottom face
+            // Reversed winding for exterior bottom face (carries exterior print UV)
             mesh.tris.push(Tri3D {
                 a: bot_pts[i0],
                 b: bot_pts[i2],
                 c: bot_pts[i1],
                 normal: n_bot,
-                color: bot_col,
+                color: outer_col,
+                uv_a: uvs[i0],
+                uv_b: uvs[i2],
+                uv_c: uvs[i1],
                 is_base,
+                is_exterior: true,
+                face_id: face.id,
             });
         }
 
@@ -400,7 +544,12 @@ pub fn build_folded_mesh(
                 c: b1,
                 normal: side_n,
                 color: edge_col,
+                uv_a: [0.0, 0.0],
+                uv_b: [0.0, 0.0],
+                uv_c: [0.0, 0.0],
                 is_base,
+                is_exterior: false,
+                face_id: face.id,
             });
             mesh.tris.push(Tri3D {
                 a: t0,
@@ -408,7 +557,12 @@ pub fn build_folded_mesh(
                 c: t1,
                 normal: side_n,
                 color: edge_col,
+                uv_a: [0.0, 0.0],
+                uv_b: [0.0, 0.0],
+                uv_c: [0.0, 0.0],
                 is_base,
+                is_exterior: false,
+                face_id: face.id,
             });
             mesh.outline_edges.push((t0, t1, false));
         }
@@ -417,8 +571,8 @@ pub fn build_folded_mesh(
     // Add highlighted fold hinge lines
     for h in &planar.hinges {
         if let Some(xf) = transforms.get(h.face_a).and_then(|x| *x) {
-            let a = xf.transform_point(Vec3::new(h.p1.x, h.p1.y, half_t + 0.15));
-            let b = xf.transform_point(Vec3::new(h.p2.x, h.p2.y, half_t + 0.15));
+            let a = xf.transform_point(Vec3::new(h.p1.x, h.p1.y, half_t + 0.15)) + z_lift;
+            let b = xf.transform_point(Vec3::new(h.p2.x, h.p2.y, half_t + 0.15)) + z_lift;
             mesh.outline_edges.push((a, b, true));
         }
     }
@@ -505,7 +659,7 @@ pub fn export_glb(mesh: &FoldedMesh3D, material: BoardMaterial) -> Vec<u8> {
         pos_max = [0.0; 3];
     }
 
-    let (base_rgb, _, _) = material.colors();
+    let (_, base_rgb, _) = material.colors();
     let r = (base_rgb[0] as f32 / 255.0).powf(2.2);
     let g = (base_rgb[1] as f32 / 255.0).powf(2.2);
     let b = (base_rgb[2] as f32 / 255.0).powf(2.2);
@@ -575,7 +729,7 @@ mod tests {
         doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
 
         let graph = build_planar_graph(&doc, None);
-        let mesh = build_folded_mesh(&graph, 1.0, 2.0, BoardMaterial::Kraft);
+        let mesh = build_folded_mesh(&graph, 1.0, 2.0, BoardMaterial::KraftKraft);
         assert_eq!(mesh.face_count, 5);
         assert_eq!(mesh.folded_count, 5);
         // Verify flaps folded upwards to Z ≈ 30 mm
@@ -589,8 +743,111 @@ mod tests {
         let obj = export_obj(&mesh);
         assert!(obj.contains("v ") && obj.contains("f "));
 
-        let glb = export_glb(&mesh, BoardMaterial::Kraft);
+        let glb = export_glb(&mesh, BoardMaterial::KraftKraft);
         assert!(glb.len() > 200);
         assert_eq!(&glb[0..4], b"glTF", "GLB must start with glTF magic");
+
+        // Verify choosing a side flap as custom Apoyo leaves THAT flap flat on Z = 0.0
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| Some(f.id) != graph.base_face_id)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(flaps.len(), 4);
+        let side_flap = flaps[0];
+        let mesh_alt = build_folded_mesh_with_root(&graph, Some(side_flap), 1.0, 2.0, BoardMaterial::KraftKraft);
+        assert_eq!(mesh_alt.root_face_id, Some(side_flap));
+        assert_eq!(mesh_alt.folded_count, 5);
+        let flap_tris: Vec<&Tri3D> = mesh_alt
+            .tris
+            .iter()
+            .filter(|t| t.face_id == side_flap)
+            .collect();
+        assert!(!flap_tris.is_empty());
+        let flap_min_z = flap_tris
+            .iter()
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::INFINITY, f64::min);
+        let flap_max_z = flap_tris
+            .iter()
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(flap_min_z.abs() < 1e-6, "Support face bottom should sit on Z=0, got {flap_min_z}");
+        assert!((flap_max_z - 2.0).abs() < 1e-6, "Support face top should sit on Z=thickness, got {flap_max_z}");
+
+        // Verify negative fold bends flap downward (-Z)
+        let mesh_neg = build_folded_mesh_with_options(
+            &graph,
+            1.0,
+            2.0,
+            BoardMaterial::WhiteKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                negative_faces: &[flaps[0]],
+                ..Default::default()
+            },
+        );
+        let neg_min_z = mesh_neg
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::INFINITY, f64::min);
+        assert!(neg_min_z < -25.0, "Negative fold flap should go downward (-Z), got {neg_min_z}");
+
+        // Verify manual fold only folds selected flap while others stay flat
+        let mesh_man = build_folded_mesh_with_options(
+            &graph,
+            1.0,
+            2.0,
+            BoardMaterial::WhiteWhite,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&[flaps[0]]),
+                ..Default::default()
+            },
+        );
+        let f0_max_z = mesh_man
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let f1_max_z = mesh_man
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[1])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(f0_max_z > 29.0, "Manually selected flap should fold up, got {f0_max_z}");
+        assert!((f1_max_z - 2.0).abs() < 1e-6, "Unselected flap should remain flat, got {f1_max_z}");
+
+        // Verify fold order: at 25% progress with 4 ordered flaps, flaps[0] is 90° while flaps[1..3] are still flat
+        let mesh_ord = build_folded_mesh_with_options(
+            &graph,
+            0.25,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                fold_order: &flaps,
+                ..Default::default()
+            },
+        );
+        let ord0_max_z = mesh_ord
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[0])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ord1_max_z = mesh_ord
+            .tris
+            .iter()
+            .filter(|t| t.face_id == flaps[1])
+            .flat_map(|t| [t.a.z, t.b.z, t.c.z])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(ord0_max_z > 29.0, "First ordered flap should be fully folded at 25%, got {ord0_max_z}");
+        assert!((ord1_max_z - 2.0).abs() < 1e-6, "Second ordered flap should still be flat at 25%, got {ord1_max_z}");
     }
 }

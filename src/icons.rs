@@ -453,6 +453,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::Palletize => {
             draw_palletize_icon(painter, rect, col);
         }
+        Tool::View3D => {
+            draw_3d_card_icon(painter, rect, col);
+        }
     }
 }
 
@@ -1328,5 +1331,55 @@ pub fn draw_palletize_icon(painter: &Painter, rect: Rect, col: Color32) {
     for b in [b3, b4] {
         painter.rect_filled(b, 0.8, box90_fill);
         painter.rect_stroke(b, 0.8, box90_stroke, egui::StrokeKind::Inside);
+    }
+}
+
+/// Draws a crisp isometric 3D folding cube icon for the "3D" top card.
+pub fn draw_3d_card_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let c = rect.center();
+    let rx = (rect.width() * 0.34).min(13.0);
+    let ry = (rect.height() * 0.24).min(7.5);
+    let h = (rect.height() * 0.44).min(13.0);
+
+    let top_c = Pos2::new(c.x, c.y - h * 0.22);
+    let p_top = Pos2::new(top_c.x, top_c.y - ry);
+    let p_right = Pos2::new(top_c.x + rx, top_c.y);
+    let p_front = Pos2::new(top_c.x, top_c.y + ry);
+    let p_left = Pos2::new(top_c.x - rx, top_c.y);
+
+    let b_right = Pos2::new(p_right.x, p_right.y + h);
+    let b_front = Pos2::new(p_front.x, p_front.y + h);
+    let b_left = Pos2::new(p_left.x, p_left.y + h);
+
+    // Subtle shaded faces
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_top, p_right, p_front, p_left],
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 68),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_left, p_front, b_front, b_left],
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 38),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![p_front, p_right, b_right, b_front],
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 22),
+        Stroke::NONE,
+    ));
+
+    let s = Stroke::new(1.5_f32, col);
+    for (a, b) in [
+        (p_top, p_right),
+        (p_right, p_front),
+        (p_front, p_left),
+        (p_left, p_top),
+        (p_left, b_left),
+        (p_front, b_front),
+        (p_right, b_right),
+        (b_left, b_front),
+        (b_front, b_right),
+    ] {
+        painter.line_segment([a, b], s);
     }
 }

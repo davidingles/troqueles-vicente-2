@@ -1484,12 +1484,99 @@ fn draw_filled_polygon(painter: &Painter, pts: &[Pos2], fill: Color32) {
     }
 }
 
+/// Draws 2D visual badges for 3D fold settings: fold order numbers (`#1`, `#2`...),
+/// negative-fold markers (`−`), and manual-fold selected areas.
+pub fn draw_fold_3d_overlay(
+    painter: &Painter,
+    canvas_rect: Rect,
+    cam: &Camera2D,
+    planar: &PlanarGraph,
+    fold_order: &[usize],
+    negative_faces: &[usize],
+    manual_faces: Option<&[usize]>,
+) {
+    if fold_order.is_empty() && negative_faces.is_empty() && manual_faces.map_or(true, |m| m.is_empty()) {
+        return;
+    }
+    let draw_rect = Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + RULER_SIZE, canvas_rect.min.y + RULER_SIZE),
+        canvas_rect.max,
+    );
+    let p = painter.with_clip_rect(draw_rect);
+
+    for face in &planar.faces {
+        let ord_idx = fold_order.iter().position(|&id| id == face.id);
+        let is_neg = negative_faces.contains(&face.id);
+        let is_manual = manual_faces.map_or(false, |m| m.contains(&face.id));
+        if ord_idx.is_none() && !is_neg && !is_manual {
+            continue;
+        }
+        let pts: Vec<Pos2> = face
+            .polygon
+            .iter()
+            .map(|&v| cam.world_to_screen(canvas_rect, v))
+            .collect();
+        if is_manual {
+            draw_filled_polygon(&p, &pts, Color32::from_rgba_unmultiplied(0x10, 0xb9, 0x81, 46));
+            let s = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x34, 0xd3, 0x99, 200));
+            for i in 0..pts.len() {
+                p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+            }
+        }
+        if is_neg {
+            draw_filled_polygon(&p, &pts, Color32::from_rgba_unmultiplied(0xf9, 0x73, 0x16, 48));
+            let s = Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(0xfb, 0x92, 0x3c, 210));
+            for i in 0..pts.len() {
+                p.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+            }
+        }
+
+        let c = cam.world_to_screen(canvas_rect, face.centroid);
+        if !draw_rect.contains(c) {
+            continue;
+        }
+        let mut badge_parts: Vec<String> = Vec::new();
+        if let Some(idx) = ord_idx {
+            badge_parts.push(format!("#{}", idx + 1));
+        }
+        if is_neg {
+            badge_parts.push("−".to_string());
+        }
+        if is_manual {
+            badge_parts.push("M".to_string());
+        }
+        if !badge_parts.is_empty() {
+            let badge_txt = badge_parts.join(" ");
+            let badge_c = Pos2::new(c.x, c.y + 16.0);
+            let pill_w = (badge_txt.len() as f32 * 7.5 + 12.0).max(24.0);
+            let pill = Rect::from_center_size(badge_c, EguiVec2::new(pill_w, 17.0));
+            let pill_bg = if is_neg {
+                Color32::from_rgba_unmultiplied(0xea, 0x58, 0x0c, 220)
+            } else if ord_idx.is_some() {
+                Color32::from_rgba_unmultiplied(0x02, 0x84, 0xc7, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(0x05, 0x96, 0x69, 220)
+            };
+            p.rect_filled(pill, 8.0, pill_bg);
+            p.text(
+                badge_c,
+                Align2::CENTER_CENTER,
+                badge_txt,
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
 /// Draws detected planar faces (highlighting BASE/Apoyo), area labels, and automatic dimensions.
 pub fn draw_planar_overlay(
     painter: &Painter,
     canvas_rect: Rect,
     cam: &Camera2D,
     planar: &PlanarGraph,
+    support_face_id: Option<usize>,
+    hovered_pick_face_id: Option<usize>,
     show_faces: bool,
     show_area_names: bool,
     area_name_size: f32,
@@ -1502,7 +1589,7 @@ pub fn draw_planar_overlay(
     );
     let p = painter.with_clip_rect(draw_rect);
 
-    // 1. Face tints (BASE highlighted in crisp translucent cyan-blue)
+    // 1. Face tints (BASE in translucent cyan-blue, explicit APOYO in indigo, hovered pick in bright highlight)
     if show_faces {
         for face in &planar.faces {
             let pts: Vec<Pos2> = face
@@ -1511,17 +1598,33 @@ pub fn draw_planar_overlay(
                 .map(|&v| cam.world_to_screen(canvas_rect, v))
                 .collect();
             let is_base = Some(face.id) == planar.base_face_id;
-            let fill = if is_base {
+            let is_support = Some(face.id) == support_face_id;
+            let is_hovered = Some(face.id) == hovered_pick_face_id;
+            let fill = if is_hovered {
+                Color32::from_rgba_unmultiplied(0x63, 0x66, 0xf1, 95)
+            } else if is_support {
+                Color32::from_rgba_unmultiplied(0x4f, 0x46, 0xe5, 64)
+            } else if is_base {
                 let [cr, cg, cb] = StrokeKind::Cut.default_rgb();
                 Color32::from_rgba_unmultiplied(cr, cg, cb, 56)
             } else {
                 Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 16)
             };
             draw_filled_polygon(&p, &pts, fill);
+            if (is_hovered || is_support) && pts.len() >= 3 {
+                let stroke = if is_hovered {
+                    Stroke::new(2.0_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
+                } else {
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x81, 0x8c, 0xf8, 190))
+                };
+                for i in 0..pts.len() {
+                    p.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+                }
+            }
         }
     }
 
-    // 2. Area names (BASE, A1, A2...)
+    // 2. Area names (BASE, APOYO, A1, A2...)
     if show_area_names {
         for face in &planar.faces {
             let c = cam.world_to_screen(canvas_rect, face.centroid);
@@ -1529,15 +1632,23 @@ pub fn draw_planar_overlay(
                 continue;
             }
             let is_base = Some(face.id) == planar.base_face_id;
-            let col = if is_base {
+            let is_support = Some(face.id) == support_face_id;
+            let col = if is_support {
+                Color32::from_rgb(0x81, 0x8c, 0xf8)
+            } else if is_base {
                 Color32::from_rgb(0x38, 0xbd, 0xf8)
             } else {
                 Color32::from_rgba_unmultiplied(0xcb, 0xd5, 0xe1, 210)
             };
-            let text = if is_base {
+            let base_text = if is_base {
                 format!("BASE ({:.0}×{:.0})", face.bbox_max.x - face.bbox_min.x, face.bbox_max.y - face.bbox_min.y)
             } else {
                 face.label.clone()
+            };
+            let text = if is_support {
+                format!("{base_text}\n[APOYO]")
+            } else {
+                base_text
             };
             p.text(
                 c,

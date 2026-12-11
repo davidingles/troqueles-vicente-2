@@ -70,6 +70,15 @@ pub enum Tool {
     Align,
     Tecnico,
     Palletize,
+    View3D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldPickMode {
+    None,
+    FoldOrder,
+    NegativeFold,
+    ManualFold,
 }
 
 impl Tool {
@@ -111,6 +120,7 @@ impl Tool {
             Tool::Align => "Centrado",
             Tool::Tecnico => "Técnico",
             Tool::Palletize => "Paletizado",
+            Tool::View3D => "3D",
         }
     }
 
@@ -151,6 +161,7 @@ impl Tool {
                 | Tool::Align
                 | Tool::Tecnico
                 | Tool::Palletize
+                | Tool::View3D
         )
     }
 
@@ -213,6 +224,7 @@ impl Tool {
             Tool::Align => Color32::from_rgb(0xc0, 0x84, 0xfc),
             Tool::Tecnico => Color32::from_rgb(0x22, 0xd3, 0xee),
             Tool::Palletize => Color32::from_rgb(0x10, 0xb9, 0x81),
+            Tool::View3D => Color32::from_rgb(0x81, 0x8c, 0xf8),
         }
     }
 
@@ -275,6 +287,7 @@ impl Tool {
             Tool::Align => "Centrado (alinear y repartir elementos seleccionados)",
             Tool::Tecnico => "Técnico (limpieza de solapadas, El dibujante, Elegir Base y Apoyo)",
             Tool::Palletize => "Paletizado (Palé Americano 1200×1000 / Palé Europeo 1200×800 · giro automático 0°/90°)",
+            Tool::View3D => "3D (orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D)",
         }
     }
 }
@@ -658,6 +671,8 @@ pub struct CadApp {
     pub planar: PlanarGraph,
     pub preferred_base_pt: Option<Vec2>,
     pub picking_base: bool,
+    pub support_face_pt: Option<Vec2>,
+    pub picking_support: bool,
     pub show_faces: bool,
     pub dims_mode: DimsMode,
     pub dims_font_size: f32,
@@ -669,13 +684,20 @@ pub struct CadApp {
     // Fase 3: Real-time 3D Kinematic Folding & GLB/OBJ Export
     pub view_mode: ViewMode,
     pub cam_3d: Camera3D,
+    pub mouse_over_3d: bool,
     pub fold_progress: f64,
     pub fold_animating: bool,
     pub fold_anim_dir: f64,
     pub board_thickness_mm: f64,
     pub board_material: BoardMaterial,
+    pub wireframe_3d: bool,
+    pub fold_pick_mode: FoldPickMode,
+    pub fold_order_pts: Vec<Vec2>,
+    pub negative_fold_pts: Vec<Vec2>,
+    pub manual_fold_enabled: bool,
+    pub manual_fold_pts: Vec<Vec2>,
     cached_mesh_3d: FoldedMesh3D,
-    mesh_3d_key: (u64, u64, u64, BoardMaterial, Option<usize>),
+    mesh_3d_key: u64,
 
     // Fase 4: Catalog Database (5 categories), Parametric B1, Piezas & Artwork Overlay
     pub show_b1_modal: bool,
@@ -857,6 +879,8 @@ impl Default for CadApp {
             planar: PlanarGraph::default(),
             preferred_base_pt: None,
             picking_base: false,
+            support_face_pt: None,
+            picking_support: false,
             show_faces: false,
             dims_mode: DimsMode::Hidden,
             dims_font_size: 11.5,
@@ -866,13 +890,20 @@ impl Default for CadApp {
             last_project_path: None,
             view_mode: ViewMode::Mode2D,
             cam_3d: Camera3D::default(),
+            mouse_over_3d: false,
             fold_progress: 0.75,
             fold_animating: false,
             fold_anim_dir: 1.0,
             board_thickness_mm: 2.0,
-            board_material: BoardMaterial::Kraft,
+            board_material: BoardMaterial::KraftKraft,
+            wireframe_3d: false,
+            fold_pick_mode: FoldPickMode::None,
+            fold_order_pts: Vec::new(),
+            negative_fold_pts: Vec::new(),
+            manual_fold_enabled: false,
+            manual_fold_pts: Vec::new(),
             cached_mesh_3d: FoldedMesh3D::default(),
-            mesh_3d_key: (u64::MAX, 0, 0, BoardMaterial::Kraft, None),
+            mesh_3d_key: u64::MAX,
             show_b1_modal: false,
             b1_params: B1Params::default(),
             quick_b1_active: false,
@@ -1118,16 +1149,23 @@ impl CadApp {
     }
 
     #[inline]
+    fn any_face_pick_active(&self) -> bool {
+        self.picking_base
+            || self.picking_support
+            || self.fold_pick_mode != FoldPickMode::None
+            || self.parts.picking_face
+    }
+
+    #[inline]
     fn smart_guides_active(&self) -> bool {
         self.smart_guides_enabled
             && self.tool.uses_smart_guides()
-            && !self.picking_base
-            && !self.parts.picking_face
+            && !self.any_face_pick_active()
     }
 
     #[inline]
     fn live_corners_active(&self) -> bool {
-        self.tool.uses_live_corners() && !self.picking_base && !self.parts.picking_face
+        self.tool.uses_live_corners() && !self.any_face_pick_active()
     }
 
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
@@ -3498,18 +3536,28 @@ impl CadApp {
             }
             return;
         }
-        // Q: Encuadrar todo el lienzo en el viewport
+        // Q: Encuadrar vista (si el ratón está sobre el canvas 3D, solo afecta al 3D y NO al 2D)
         if ctx.input(|i| i.key_pressed(Key::Q)) {
-            self.pending_fit = true;
-            if self.view_mode != ViewMode::Mode2D {
+            if self.view_mode != ViewMode::Mode2D && (self.mouse_over_3d || self.view_mode == ViewMode::Mode3D) {
                 self.cam_3d.auto_fitted = false;
+                self.status = "Vista 3D encuadrada al modelo (Q).".into();
+            } else {
+                self.pending_fit = true;
+                self.status = "Vista 2D encuadrada al contenido (Q).".into();
             }
-            self.status = "Vista encuadrada al contenido (Q).".into();
             return;
         }
-        // Z: Zoom rápido apuntando al cursor (5 pulsaciones ≈ 10 mm en todo el viewport · Shift+Z: alejar)
+        // Z: Zoom rápido apuntando al cursor (si el ratón está sobre el canvas 3D, solo afecta al 3D y NO al 2D)
         if ctx.input(|i| i.key_pressed(Key::Z)) {
-            if let Some(rect) = self.last_canvas_rect {
+            if self.view_mode != ViewMode::Mode2D && (self.mouse_over_3d || self.view_mode == ViewMode::Mode3D) {
+                let factor = if shift { 1.38 } else { 1.0 / 1.38 };
+                self.cam_3d.distance = (self.cam_3d.distance * factor).clamp(35.0, 9000.0);
+                self.status = if shift {
+                    "Zoom 3D alejado (Shift+Z).".into()
+                } else {
+                    "Zoom 3D acercado (Z).".into()
+                };
+            } else if let Some(rect) = self.last_canvas_rect {
                 let target = self.last_screen_mouse.unwrap_or_else(|| rect.center());
                 let factor = if shift { 1.0 / 2.15 } else { 2.15 };
                 self.cam.zoom_at(rect, target, factor);
@@ -4789,7 +4837,7 @@ impl CadApp {
             return;
         }
         match self.tool {
-            Tool::Select | Tool::Align | Tool::Tecnico | Tool::Palletize => {
+            Tool::Select | Tool::Align | Tool::Tecnico | Tool::Palletize | Tool::View3D => {
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if self.selected.remove(&tid) {
@@ -8348,6 +8396,18 @@ impl CadApp {
         if let Some(bp) = self.preferred_base_pt {
             self.preferred_base_pt = Some(xform(bp));
         }
+        if let Some(sp) = self.support_face_pt {
+            self.support_face_pt = Some(xform(sp));
+        }
+        for p in &mut self.fold_order_pts {
+            *p = xform(*p);
+        }
+        for p in &mut self.negative_fold_pts {
+            *p = xform(*p);
+        }
+        for p in &mut self.manual_fold_pts {
+            *p = xform(*p);
+        }
         if let Some(c) = self.parts.selected_face_centroid {
             self.parts.selected_face_centroid = Some(xform(c));
         }
@@ -8408,6 +8468,7 @@ impl CadApp {
                 self.draft = None;
                 self.preferred_base_pt = None;
                 self.picking_base = false;
+                self.reset_3d_fold_state();
                 self.pending_fit = true;
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archivo");
                 self.status = format!("Importado '{name}': {count} trazos (escala 1:1 mm).");
@@ -8461,6 +8522,7 @@ impl CadApp {
                 self.draft = None;
                 self.preferred_base_pt = None;
                 self.picking_base = false;
+                self.reset_3d_fold_state();
                 self.pending_fit = true;
                 self.last_project_path = Some(path);
                 self.status = format!("Archivo reciente abierto: '{name}' ({count} trazos).");
@@ -8741,6 +8803,7 @@ public class MapiHelper {{\n\
                 self.draft = None;
                 self.preferred_base_pt = None;
                 self.picking_base = false;
+                self.reset_3d_fold_state();
                 self.pending_fit = true;
                 let name = path
                     .file_name()
@@ -8754,20 +8817,199 @@ public class MapiHelper {{\n\
         }
     }
 
+    fn reset_3d_fold_state(&mut self) {
+        self.support_face_pt = None;
+        self.picking_support = false;
+        self.fold_pick_mode = FoldPickMode::None;
+        self.fold_order_pts.clear();
+        self.negative_fold_pts.clear();
+        self.manual_fold_enabled = false;
+        self.manual_fold_pts.clear();
+    }
+
+    fn resolve_face_pts(&self, pts: &[Vec2]) -> Vec<usize> {
+        let mut out = Vec::with_capacity(pts.len());
+        for &pt in pts {
+            if let Some(fid) = self.planar.face_at_point(pt) {
+                if !out.contains(&fid) {
+                    out.push(fid);
+                }
+            }
+        }
+        out
+    }
+
+    fn current_3d_pick_banner(&self) -> Option<&'static str> {
+        if self.picking_support {
+            Some("MODO APOYO: haz clic en un área (2D o 3D) para apoyarla en la superficie")
+        } else {
+            match self.fold_pick_mode {
+                FoldPickMode::None => None,
+                FoldPickMode::FoldOrder => {
+                    Some("ORDEN DE DOBLADO: pincha áreas en el orden que deben doblarse (clic de nuevo para quitar)")
+                }
+                FoldPickMode::NegativeFold => {
+                    Some("DOBLADO NEGATIVO: pincha un área para invertir su sentido de doblado")
+                }
+                FoldPickMode::ManualFold => {
+                    Some("DOBLADO MANUAL: pincha las áreas que quieres doblar (solo las seleccionadas se doblan)")
+                }
+            }
+        }
+    }
+
+    fn handle_3d_face_pick(&mut self, fid: usize, click_pt: Option<Vec2>) {
+        let Some(face) = self.planar.faces.get(fid) else {
+            return;
+        };
+        let pt = click_pt.unwrap_or(face.centroid);
+        let lbl = face.label.clone();
+
+        if self.picking_support {
+            self.set_support_face_by_id(fid, Some(pt));
+            return;
+        }
+
+        match self.fold_pick_mode {
+            FoldPickMode::None => {}
+            FoldPickMode::FoldOrder => {
+                if let Some(pos) = self
+                    .fold_order_pts
+                    .iter()
+                    .position(|&p| self.planar.face_at_point(p) == Some(fid))
+                {
+                    self.fold_order_pts.remove(pos);
+                    self.status = format!(
+                        "Orden de doblado: «{lbl}» eliminada ({} área(s) en orden).",
+                        self.fold_order_pts.len()
+                    );
+                } else {
+                    self.fold_order_pts.push(pt);
+                    let n = self.fold_order_pts.len();
+                    self.status = format!(
+                        "Orden de doblado: #{n} → «{lbl}». Sigue pinchando áreas o mueve el slider 3D."
+                    );
+                }
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+            }
+            FoldPickMode::NegativeFold => {
+                if let Some(pos) = self
+                    .negative_fold_pts
+                    .iter()
+                    .position(|&p| self.planar.face_at_point(p) == Some(fid))
+                {
+                    self.negative_fold_pts.remove(pos);
+                    self.status = format!("Doblado negativo desactivado en «{lbl}» (vuelve a sentido positivo).");
+                } else {
+                    self.negative_fold_pts.push(pt);
+                    self.status = format!("Doblado negativo activado en «{lbl}» (doblará en sentido contrario).");
+                }
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+            }
+            FoldPickMode::ManualFold => {
+                self.manual_fold_enabled = true;
+                if let Some(pos) = self
+                    .manual_fold_pts
+                    .iter()
+                    .position(|&p| self.planar.face_at_point(p) == Some(fid))
+                {
+                    self.manual_fold_pts.remove(pos);
+                    self.status = format!(
+                        "Doblado manual: «{lbl}» deseleccionada ({} activa(s)).",
+                        self.manual_fold_pts.len()
+                    );
+                } else {
+                    self.manual_fold_pts.push(pt);
+                    self.status = format!(
+                        "Doblado manual: «{lbl}» seleccionada ({} activa(s) · solo estas se doblan).",
+                        self.manual_fold_pts.len()
+                    );
+                }
+                if self.view_mode != ViewMode::Mode2D {
+                    self.ensure_mesh_3d();
+                }
+            }
+        }
+    }
+
+    fn explicit_support_face_id(&self) -> Option<usize> {
+        self.support_face_pt.and_then(|pt| self.planar.face_at_point(pt))
+    }
+
+    fn effective_support_face_id(&self) -> Option<usize> {
+        self.explicit_support_face_id().or(self.planar.base_face_id)
+    }
+
+    fn set_support_face_by_id(&mut self, fid: usize, click_pt: Option<Vec2>) {
+        if let Some(face) = self.planar.faces.get(fid) {
+            let pt = click_pt.unwrap_or(face.centroid);
+            let lbl = face.label.clone();
+            let area = face.area_mm2;
+            self.support_face_pt = Some(pt);
+            self.picking_support = false;
+            self.cam_3d.auto_fitted = false;
+            if self.view_mode != ViewMode::Mode2D {
+                self.ensure_mesh_3d();
+            }
+            self.status = format!(
+                "Apoyo 3D fijado en «{lbl}» ({area:.0} mm²): esta área queda apoyada en la superficie 3D."
+            );
+        }
+    }
+
     fn ensure_mesh_3d(&mut self) {
-        let key = (
-            self.planar.revision,
-            self.fold_progress.to_bits(),
-            self.board_thickness_mm.to_bits(),
-            self.board_material,
-            self.planar.base_face_id,
-        );
+        use std::hash::{Hash, Hasher};
+
+        let support_root = self.effective_support_face_id();
+        let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
+        let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
+        let manual_ids_vec = if self.manual_fold_enabled {
+            Some(self.resolve_face_pts(&self.manual_fold_pts))
+        } else {
+            None
+        };
+        let artwork_rect = self
+            .artwork
+            .as_ref()
+            .map(|a| (a.center, a.width_mm, a.height_mm));
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.planar.revision.hash(&mut hasher);
+        self.fold_progress.to_bits().hash(&mut hasher);
+        self.board_thickness_mm.to_bits().hash(&mut hasher);
+        self.board_material.hash(&mut hasher);
+        support_root.hash(&mut hasher);
+        fold_order_ids.hash(&mut hasher);
+        negative_ids.hash(&mut hasher);
+        manual_ids_vec.hash(&mut hasher);
+        if let Some((c, w, h)) = artwork_rect {
+            1u8.hash(&mut hasher);
+            c.x.to_bits().hash(&mut hasher);
+            c.y.to_bits().hash(&mut hasher);
+            w.to_bits().hash(&mut hasher);
+            h.to_bits().hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+
         if self.mesh_3d_key != key {
-            self.cached_mesh_3d = fold_3d::build_folded_mesh(
+            self.cached_mesh_3d = fold_3d::build_folded_mesh_with_options(
                 &self.planar,
                 self.fold_progress,
                 self.board_thickness_mm,
                 self.board_material,
+                fold_3d::FoldOptions {
+                    root_face_id: support_root,
+                    fold_order: &fold_order_ids,
+                    negative_faces: &negative_ids,
+                    manual_faces: manual_ids_vec.as_deref(),
+                    artwork_rect,
+                },
             );
             self.mesh_3d_key = key;
         }
@@ -8830,6 +9072,7 @@ public class MapiHelper {{\n\
         self.draft = None;
         self.preferred_base_pt = None;
         self.picking_base = false;
+        self.reset_3d_fold_state();
         self.show_area_names = true;
         self.dims_mode = DimsMode::Principales;
         self.spatial.ensure_fresh(&self.doc);
@@ -10622,6 +10865,14 @@ impl eframe::App for CadApp {
             self.picking_base = false;
             self.status = "Selección de Base cancelada.".into();
         }
+        if self.picking_support && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.picking_support = false;
+            self.status = "Selección de Apoyo cancelada.".into();
+        }
+        if self.fold_pick_mode != FoldPickMode::None && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.fold_pick_mode = FoldPickMode::None;
+            self.status = "Modo de selección 3D desactivado.".into();
+        }
         if self.parts.picking_face && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.parts.picking_face = false;
             self.status = "Selección de área para piezas cancelada.".into();
@@ -10716,6 +10967,8 @@ impl eframe::App for CadApp {
                         self.draft = None;
                         self.last_paste = None;
                         self.preferred_base_pt = None;
+                        self.picking_base = false;
+                        self.reset_3d_fold_state();
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
                     }
@@ -11883,6 +12136,69 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    // Card '3D' a la derecha de 'Paletizado': orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D
+                    {
+                        let is_active = self.tool == Tool::View3D;
+                        let accent = Color32::from_rgb(0x81, 0x8c, 0xf8);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            EguiVec2::new(82.0, 60.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let disp_accent = if light { darken_for_light(accent) } else { accent };
+                        let bg = if is_active {
+                            if light {
+                                Color32::from_rgb(0x4f, 0x46, 0xe5)
+                            } else {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                            }
+                        } else if hovered {
+                            btn_hover
+                        } else {
+                            card_bg
+                        };
+                        let border = if is_active || hovered {
+                            Stroke::new(1.5_f32, disp_accent)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                if light {
+                                    btn_border
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                },
+                            )
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8.0, bg);
+                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.min.y + 22.0),
+                            EguiVec2::new(38.0, 28.0),
+                        );
+                        icons::draw_3d_card_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                        p.text(
+                            Pos2::new(rect.center().x, rect.max.y - 11.0),
+                            Align2::CENTER_CENTER,
+                            "3D",
+                            FontId::proportional(12.5),
+                            if is_active { Color32::WHITE } else { text_primary },
+                        );
+
+                        if resp
+                            .on_hover_text("3D: orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D (abajo en Opciones)")
+                            .clicked()
+                        {
+                            self.set_tool(Tool::View3D);
+                            if self.view_mode == ViewMode::Mode2D {
+                                self.view_mode = ViewMode::Split;
+                                self.cam_3d.auto_fitted = false;
+                            }
+                            self.status = "3D activo: elige orden de doblado, doblado negativo, doblado manual, vista wire, material o textura abajo.".into();
+                        }
+                    }
+
                     // Round '?' Ayuda button aligned at the far right of the toolbar row
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let is_open = self.show_help_modal;
@@ -11968,6 +12284,7 @@ impl eframe::App for CadApp {
                         Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
                         Tool::Tecnico => "Técnico: Cruz roja elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo) · Elegir Base y Apoyo para plegado 3D.",
                         Tool::Palletize => "Paletizado: Palé Americano/Europeo · Solo dibuja el palé · Calcular / Recalcular (alterna disposiciones 0°/90°) · Fijar (fija el palé y dibuja el siguiente justo al lado).",
+                        Tool::View3D => "3D: Seleccionar orden de doblado · Doblado negativo · Doblado manual · Vista wire · Material (Blanco/Marrón) · Añadir textura 3D (y ocultar en 2D).",
                         Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
                         Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
                         Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
@@ -12590,6 +12907,8 @@ impl eframe::App for CadApp {
                                 self.parts.picking_face = !self.parts.picking_face;
                                 if self.parts.picking_face {
                                     self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
                                     self.show_area_names = true;
                                     self.status = "Seleccionar área: haz clic en una o varias áreas para aplicar piezas de «Cambiar piezas» · Clic der./Esc: terminar.".into();
                                 } else {
@@ -13556,17 +13875,29 @@ impl eframe::App for CadApp {
                             ) {
                                 self.picking_base = !self.picking_base;
                                 if self.picking_base {
+                                    self.picking_support = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.parts.picking_face = false;
                                     self.status = "Haz clic dentro de cualquier cara cerrada para fijarla como BASE.".into();
                                 }
                             }
 
-                            // 4. Apoyo (movido desde la barra superior)
-                            if opt_action_btn(ui, "Apoyo", Color32::from_rgb(0x4f, 0x46, 0xe5)) {
-                                self.picking_base = false;
-                                self.preferred_base_pt = None;
-                                self.planar.revision = 0;
-                                self.cam_3d.auto_fitted = false;
-                                self.status = "Apoyo automático restablecido a la cara principal.".into();
+                            // 4. Apoyo (elige el área que queda apoyada sobre la superficie del espacio 3D)
+                            if opt_mode_btn(
+                                ui,
+                                if self.picking_support { "Clic en área..." } else { "Apoyo" },
+                                self.picking_support,
+                                Color32::from_rgb(0x4f, 0x46, 0xe5),
+                            ) {
+                                self.picking_support = !self.picking_support;
+                                if self.picking_support {
+                                    self.picking_base = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.parts.picking_face = false;
+                                    self.status = "Haz clic dentro de cualquier área (2D o 3D) para dejarla apoyada en la superficie 3D.".into();
+                                } else {
+                                    self.status = "Selección de Apoyo cancelada.".into();
+                                }
                             }
                         }
                         Tool::Palletize => {
@@ -13663,6 +13994,167 @@ impl eframe::App for CadApp {
                                         Color32::from_rgb(0x34, 0xd3, 0x99)
                                     }),
                                 );
+                            }
+                        }
+                        Tool::View3D => {
+                            // 1. Seleccionar orden de doblado
+                            let ord_active = self.fold_pick_mode == FoldPickMode::FoldOrder;
+                            let ord_lbl = if self.fold_order_pts.is_empty() {
+                                if ord_active { "Pincha áreas (orden)..." } else { "Orden de doblado" }.to_string()
+                            } else {
+                                format!("Orden de doblado ({})", self.fold_order_pts.len())
+                            };
+                            if opt_mode_btn(ui, &ord_lbl, ord_active, Color32::from_rgb(0x02, 0x84, 0xc7)) {
+                                if ord_active {
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.status = "Selección de orden de doblado finalizada.".into();
+                                } else {
+                                    self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.parts.picking_face = false;
+                                    self.fold_pick_mode = FoldPickMode::FoldOrder;
+                                    self.status = "Orden de doblado: pincha en el troquel (2D o 3D) el orden en que deben doblarse las áreas.".into();
+                                }
+                            }
+                            if !self.fold_order_pts.is_empty()
+                                && opt_action_btn(ui, "× Orden", Color32::from_rgb(0x64, 0x74, 0x8b))
+                            {
+                                self.fold_order_pts.clear();
+                                self.status = "Orden de doblado restablecido (simultáneo).".into();
+                            }
+
+                            // 2. Doblado negativo
+                            let neg_active = self.fold_pick_mode == FoldPickMode::NegativeFold;
+                            let neg_lbl = if self.negative_fold_pts.is_empty() {
+                                if neg_active { "Pincha área (−)..." } else { "Doblado negativo" }.to_string()
+                            } else {
+                                format!("Doblado negativo ({})", self.negative_fold_pts.len())
+                            };
+                            if opt_mode_btn(ui, &neg_lbl, neg_active, Color32::from_rgb(0xea, 0x58, 0x0c)) {
+                                if neg_active {
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.status = "Selección de doblado negativo desactivada.".into();
+                                } else {
+                                    self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.parts.picking_face = false;
+                                    self.fold_pick_mode = FoldPickMode::NegativeFold;
+                                    self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
+                                }
+                            }
+                            if !self.negative_fold_pts.is_empty()
+                                && opt_action_btn(ui, "× Neg.", Color32::from_rgb(0x64, 0x74, 0x8b))
+                            {
+                                self.negative_fold_pts.clear();
+                                self.status = "Doblados negativos limpiados.".into();
+                            }
+
+                            // 3. Doblado manual (solo se doblan las áreas seleccionadas)
+                            let man_picking = self.fold_pick_mode == FoldPickMode::ManualFold;
+                            let man_lbl = if self.manual_fold_pts.is_empty() {
+                                if man_picking { "Pincha áreas..." } else { "Doblado manual" }.to_string()
+                            } else {
+                                format!("Doblado manual ({})", self.manual_fold_pts.len())
+                            };
+                            if opt_mode_btn(
+                                ui,
+                                &man_lbl,
+                                man_picking || self.manual_fold_enabled,
+                                Color32::from_rgb(0x05, 0x96, 0x69),
+                            ) {
+                                if man_picking {
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    if self.manual_fold_pts.is_empty() {
+                                        self.manual_fold_enabled = false;
+                                    }
+                                    self.status = if self.manual_fold_enabled {
+                                        format!(
+                                            "Doblado manual activo ({} área(s) seleccionada(s)).",
+                                            self.manual_fold_pts.len()
+                                        )
+                                    } else {
+                                        "Doblado manual desactivado (vuelven a doblarse todas las áreas).".into()
+                                    };
+                                } else {
+                                    self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.parts.picking_face = false;
+                                    self.manual_fold_enabled = true;
+                                    self.fold_pick_mode = FoldPickMode::ManualFold;
+                                    self.status = "Doblado manual: pincha las áreas (2D o 3D) que quieres doblar; solo esas se doblarán.".into();
+                                }
+                            }
+                            if self.manual_fold_enabled
+                                && opt_action_btn(ui, "Todas", Color32::from_rgb(0x64, 0x74, 0x8b))
+                            {
+                                self.manual_fold_enabled = false;
+                                self.manual_fold_pts.clear();
+                                if self.fold_pick_mode == FoldPickMode::ManualFold {
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                }
+                                self.status = "Doblado manual desactivado: se doblan todas las áreas.".into();
+                            }
+
+                            ui.separator();
+
+                            // 4. Vista wire (sin material)
+                            if opt_mode_btn(
+                                ui,
+                                "Vista wire",
+                                self.wireframe_3d,
+                                Color32::from_rgb(0x0e, 0xa5, 0xe9),
+                            ) {
+                                self.wireframe_3d = !self.wireframe_3d;
+                                self.status = if self.wireframe_3d {
+                                    "Vista wire 3D activada (sin material).".into()
+                                } else {
+                                    "Vista sólida 3D restaurada.".into()
+                                };
+                            }
+
+                            ui.separator();
+
+                            // 5. Material (3 opciones: Blanco/Blanco, Blanco/Marrón, Marrón/Marrón)
+                            ui.label(RichText::new("Material:").size(11.5).strong().color(text_muted));
+                            for (mat, lbl, col) in [
+                                (BoardMaterial::WhiteWhite, "Blanco / Blanco", Color32::from_rgb(0x47, 0x55, 0x69)),
+                                (BoardMaterial::WhiteKraft, "Blanco / Marrón", Color32::from_rgb(0x9a, 0x6b, 0x3f)),
+                                (BoardMaterial::KraftKraft, "Marrón / Marrón", Color32::from_rgb(0x85, 0x4d, 0x0e)),
+                            ] {
+                                if opt_mode_btn(ui, lbl, self.board_material == mat, col) {
+                                    self.board_material = mat;
+                                    self.status = format!("Material 3D: {lbl}.");
+                                }
+                            }
+
+                            ui.separator();
+
+                            // 6. Añadir textura (imagen sobre el troquel visible en 3D) + sub-botón "Ocultar en el 2D"
+                            if opt_action_btn(ui, "Añadir textura", Color32::from_rgb(0x7c, 0x3a, 0xed)) {
+                                self.action_load_artwork(ctx);
+                                if self.artwork.is_some() && self.view_mode == ViewMode::Mode2D {
+                                    self.view_mode = ViewMode::Split;
+                                }
+                            }
+                            if let Some(art) = &mut self.artwork {
+                                let hidden_2d = !art.visible;
+                                if opt_mode_btn(
+                                    ui,
+                                    "Ocultar en el 2D",
+                                    hidden_2d,
+                                    Color32::from_rgb(0x4f, 0x46, 0xe5),
+                                ) {
+                                    art.visible = !art.visible;
+                                    self.status = if art.visible {
+                                        "Textura visible en 2D y 3D.".into()
+                                    } else {
+                                        "Textura oculta en el 2D (sigue visible en el 3D).".into()
+                                    };
+                                }
+                                if opt_action_btn(ui, "× Textura", Color32::from_rgb(0xef, 0x44, 0x44)) {
+                                    self.artwork = None;
+                                    self.status = "Textura 3D eliminada.".into();
+                                }
                             }
                         }
                         Tool::Guide => {
@@ -13974,6 +14466,19 @@ impl eframe::App for CadApp {
         // ====================================================================
         // OPTIONAL SPLIT-SCREEN 3D PANEL (when ViewMode::Split)
         // ====================================================================
+        let support_label_3d: Option<String> = self
+            .cached_mesh_3d
+            .root_face_id
+            .and_then(|id| self.planar.faces.get(id))
+            .map(|f| f.label.clone());
+        let pick_banner_3d = self.current_3d_pick_banner();
+        let exterior_tex_3d = self.artwork.as_ref().map(|a| a.texture.id());
+        let mut picked_3d_face: Option<usize> = None;
+        self.mouse_over_3d = false;
+
+        let prev_fold_progress = self.fold_progress;
+        let prev_fold_animating = self.fold_animating;
+
         if self.view_mode == ViewMode::Split {
             egui::SidePanel::right("cad_3d_split_panel")
                 .resizable(true)
@@ -13985,14 +14490,35 @@ impl eframe::App for CadApp {
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x1e, 0x29, 0x3b))),
                 )
                 .show(ctx, |ui| {
-                    viewport_3d::show_3d_viewport(
+                    let res = viewport_3d::show_3d_viewport(
                         ui,
                         &mut self.cam_3d,
                         &self.cached_mesh_3d,
-                        self.fold_progress,
+                        &mut self.fold_progress,
+                        &mut self.fold_animating,
+                        &mut self.fold_anim_dir,
                         self.light_canvas,
+                        self.wireframe_3d,
+                        exterior_tex_3d,
+                        pick_banner_3d,
+                        support_label_3d.as_deref(),
                     );
+                    if res.hovered_canvas {
+                        self.mouse_over_3d = true;
+                    }
+                    if res.picked_face_id.is_some() {
+                        picked_3d_face = res.picked_face_id;
+                    }
                 });
+        }
+        if let Some(fid) = picked_3d_face {
+            self.handle_3d_face_pick(fid, None);
+            ctx.request_repaint();
+        } else if (self.fold_progress - prev_fold_progress).abs() > 1e-9
+            || self.fold_animating != prev_fold_animating
+        {
+            self.ensure_mesh_3d();
+            ctx.request_repaint();
         }
 
         // ====================================================================
@@ -14002,13 +14528,33 @@ impl eframe::App for CadApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 if self.view_mode == ViewMode::Mode3D {
-                    viewport_3d::show_3d_viewport(
+                    let prev_fp = self.fold_progress;
+                    let prev_fa = self.fold_animating;
+                    let res = viewport_3d::show_3d_viewport(
                         ui,
                         &mut self.cam_3d,
                         &self.cached_mesh_3d,
-                        self.fold_progress,
+                        &mut self.fold_progress,
+                        &mut self.fold_animating,
+                        &mut self.fold_anim_dir,
                         self.light_canvas,
+                        self.wireframe_3d,
+                        exterior_tex_3d,
+                        pick_banner_3d,
+                        support_label_3d.as_deref(),
                     );
+                    if res.hovered_canvas {
+                        self.mouse_over_3d = true;
+                    }
+                    if let Some(fid) = res.picked_face_id {
+                        self.handle_3d_face_pick(fid, None);
+                        ctx.request_repaint();
+                    } else if (self.fold_progress - prev_fp).abs() > 1e-9
+                        || self.fold_animating != prev_fa
+                    {
+                        self.ensure_mesh_3d();
+                        ctx.request_repaint();
+                    }
                     return;
                 }
                 let (canvas_rect, response) =
@@ -14022,7 +14568,7 @@ impl eframe::App for CadApp {
 
                 // Native Windows hardware crosshair cursor (0 ms latency!)
                 if response.hovered() {
-                    ctx.set_cursor_icon(if self.picking_base || self.parts.picking_face {
+                    ctx.set_cursor_icon(if self.any_face_pick_active() {
                         CursorIcon::PointingHand
                     } else {
                         CursorIcon::Crosshair
@@ -14368,6 +14914,12 @@ impl eframe::App for CadApp {
                     } else if self.picking_base {
                         self.picking_base = false;
                         self.status = "Selección de Base cancelada.".into();
+                    } else if self.picking_support {
+                        self.picking_support = false;
+                        self.status = "Selección de Apoyo cancelada.".into();
+                    } else if self.fold_pick_mode != FoldPickMode::None {
+                        self.fold_pick_mode = FoldPickMode::None;
+                        self.status = "Modo de selección 3D desactivado.".into();
                     } else if self.parts.picking_face {
                         self.parts.picking_face = false;
                         self.status = "Selección de área para piezas cancelada.".into();
@@ -14960,8 +15512,7 @@ impl eframe::App for CadApp {
                             | Draft::DimAnglePlace { .. }
                     )
                 );
-                let marquee_tool = !self.picking_base
-                    && !self.parts.picking_face
+                let marquee_tool = !self.any_face_pick_active()
                     && !live_corner_consumed
                     && !is_clipboard_modal
                     && !is_ruler_drag
@@ -15199,8 +15750,7 @@ impl eframe::App for CadApp {
                 }
 
                 // Freehand Pencil (Lápiz): press + drag + release -> RDP-simplified vector stroke
-                let pencil_active = !self.picking_base
-                    && !self.parts.picking_face
+                let pencil_active = !self.any_face_pick_active()
                     && !live_corner_consumed
                     && !is_clipboard_modal
                     && self.tool == Tool::Pencil
@@ -15297,12 +15847,21 @@ impl eframe::App for CadApp {
                         .filter(|p| canvas_rect.contains(*p));
                     if let Some(sp) = click_pos {
                         let raw = self.cam.screen_to_world(canvas_rect, sp);
-                        if self.picking_base {
+                        if self.picking_support || self.fold_pick_mode != FoldPickMode::None {
+                            if let Some(fid) = self.planar.face_at_point(raw) {
+                                self.handle_3d_face_pick(fid, Some(raw));
+                            } else {
+                                self.status = "Haz clic dentro de un área cerrada del troquel.".into();
+                            }
+                        } else if self.picking_base {
                             if let Some(fid) = self.planar.select_base_at(raw) {
                                 self.preferred_base_pt = Some(raw);
                                 self.picking_base = false;
+                                if self.support_face_pt.is_none() {
+                                    self.cam_3d.auto_fitted = false;
+                                }
                                 let area = self.planar.faces[fid].area_mm2;
-                                self.status = format!("BASE / Apoyo fijada en cara #{fid} ({area:.0} mm²).");
+                                self.status = format!("BASE fijada en cara #{fid} ({area:.0} mm²).");
                             } else {
                                 self.status = "Haz clic dentro de una cara cerrada para fijar la BASE.".into();
                             }
@@ -15378,17 +15937,55 @@ impl eframe::App for CadApp {
                 if let Some(art) = &self.artwork {
                     renderer_2d::draw_artwork_overlay(&painter, canvas_rect, &self.cam, art);
                 }
+                let explicit_support_id = self.explicit_support_face_id();
+                let hovered_pick_face_id = if (self.picking_support
+                    || self.picking_base
+                    || self.fold_pick_mode != FoldPickMode::None)
+                    && self.mouse_over_canvas
+                {
+                    self.planar.face_at_point(self.last_world_mouse)
+                } else {
+                    None
+                };
                 renderer_2d::draw_planar_overlay(
                     &painter,
                     canvas_rect,
                     &self.cam,
                     &self.planar,
-                    self.show_faces || self.picking_base || self.parts.picking_face,
-                    self.show_area_names || self.parts.picking_face,
+                    explicit_support_id,
+                    hovered_pick_face_id,
+                    self.show_faces || self.any_face_pick_active(),
+                    self.show_area_names
+                        || self.picking_support
+                        || self.fold_pick_mode != FoldPickMode::None
+                        || self.parts.picking_face,
                     self.area_name_size,
                     self.dims_mode,
                     self.dims_font_size,
                 );
+                if self.tool == Tool::View3D
+                    || self.fold_pick_mode != FoldPickMode::None
+                    || !self.fold_order_pts.is_empty()
+                    || !self.negative_fold_pts.is_empty()
+                    || self.manual_fold_enabled
+                {
+                    let ord_ids = self.resolve_face_pts(&self.fold_order_pts);
+                    let neg_ids = self.resolve_face_pts(&self.negative_fold_pts);
+                    let man_ids = if self.manual_fold_enabled {
+                        Some(self.resolve_face_pts(&self.manual_fold_pts))
+                    } else {
+                        None
+                    };
+                    renderer_2d::draw_fold_3d_overlay(
+                        &painter,
+                        canvas_rect,
+                        &self.cam,
+                        &self.planar,
+                        &ord_ids,
+                        &neg_ids,
+                        man_ids.as_deref(),
+                    );
+                }
                 if self.tool == Tool::Dimension && self.mouse_over_canvas {
                     renderer_2d::draw_dimension_hover_area_overlay(
                         &painter,
@@ -16182,6 +16779,8 @@ impl CadApp {
                 self.selected.clear();
                 self.draft = None;
                 self.preferred_base_pt = None;
+                self.picking_base = false;
+                self.reset_3d_fold_state();
                 self.board_thickness_mm = meta.2.thickness_mm();
                 self.parts.reset_all();
                 self.library.active_model_num = Some(meta.0);
@@ -16813,6 +17412,8 @@ impl CadApp {
                 self.parts.picking_face = !self.parts.picking_face;
                 if self.parts.picking_face {
                     self.picking_base = false;
+                    self.picking_support = false;
+                    self.fold_pick_mode = FoldPickMode::None;
                     self.status = "Haz clic sobre cualquier área del plano 2D para aplicarle piezas.".into();
                 }
             }
