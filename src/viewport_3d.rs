@@ -98,8 +98,8 @@ fn draw_3d_axis_gizmo(
     let center = Pos2::new(rect.max.x - radius - 14.0, rect.min.y + radius + 14.0);
     let gizmo_circle_rect = Rect::from_center_size(center, egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 4.0));
     let btn_y = center.y + radius + 8.0;
-    let btn_w = 34.0_f32;
-    let btn_h = 20.0_f32;
+    let btn_w = 42.0_f32;
+    let btn_h = 22.0_f32;
     let proj_rect = Rect::from_min_size(Pos2::new(center.x - btn_w - 2.0, btn_y), egui::vec2(btn_w, btn_h));
     let iso_rect = Rect::from_min_size(Pos2::new(center.x + 2.0, btn_y), egui::vec2(btn_w, btn_h));
     let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect);
@@ -184,25 +184,25 @@ fn draw_3d_axis_gizmo(
     for (idx, n) in nodes.iter().enumerate() {
         let is_hov = hovered_idx == Some(idx);
         if n.positive {
-            painter.line_segment([center, n.pos], Stroke::new(2.2_f32, n.color));
+            painter.line_segment([center, n.pos], Stroke::new(2.0_f32, n.color));
         }
         let r = if n.positive {
-            if is_hov { 9.5_f32 } else { 8.2_f32 }
+            if is_hov { 7.6_f32 } else { 6.4_f32 }
         } else if is_hov {
-            7.5_f32
+            5.6_f32
         } else {
-            5.8_f32
+            4.2_f32
         };
         painter.circle_filled(n.pos, r, n.color);
         if is_hov {
-            painter.circle_stroke(n.pos, r + 1.0, Stroke::new(1.4_f32, Color32::WHITE));
+            painter.circle_stroke(n.pos, r + 1.0, Stroke::new(1.3_f32, Color32::WHITE));
         }
         if n.positive || is_hov {
             painter.text(
                 n.pos,
                 Align2::CENTER_CENTER,
                 n.label,
-                FontId::proportional(if n.positive { 9.5 } else { 8.0 }),
+                FontId::proportional(if n.positive { 12.0 } else { 9.5 }),
                 Color32::WHITE,
             );
         }
@@ -210,7 +210,7 @@ fn draw_3d_axis_gizmo(
     }
 
     // Center hub dot
-    painter.circle_filled(center, 3.2, Color32::from_rgb(0x38, 0xbd, 0xf8));
+    painter.circle_filled(center, 2.4, Color32::from_rgb(0x38, 0xbd, 0xf8));
 
     if primary_clicked {
         if let Some(idx) = hovered_idx {
@@ -248,7 +248,7 @@ fn draw_3d_axis_gizmo(
         proj_rect.center(),
         Align2::CENTER_CENTER,
         if cam.orthographic { "Orto" } else { "Persp" },
-        FontId::proportional(9.5),
+        FontId::proportional(11.5),
         if cam.orthographic || !light_canvas {
             Color32::WHITE
         } else {
@@ -288,7 +288,7 @@ fn draw_3d_axis_gizmo(
         iso_rect.center(),
         Align2::CENTER_CENTER,
         "Iso",
-        FontId::proportional(9.5),
+        FontId::proportional(11.5),
         if !light_canvas || iso_hov {
             Color32::WHITE
         } else {
@@ -393,6 +393,7 @@ pub fn show_3d_viewport(
     fold_progress: &mut f64,
     fold_animating: &mut bool,
     fold_anim_dir: &mut f64,
+    fold_step_5deg: &mut bool,
     light_canvas: bool,
     wireframe: bool,
     exterior_texture: Option<(egui::TextureId, bool)>,
@@ -416,8 +417,8 @@ pub fn show_3d_viewport(
 
     // Check if pointer is over the top-right 3D axis gizmo so clicks on gizmo don't orbit/pick
     let gizmo_guard_rect = Rect::from_min_max(
-        Pos2::new(rect.max.x - 86.0, rect.min.y + 4.0),
-        Pos2::new(rect.max.x - 4.0, rect.min.y + 114.0),
+        Pos2::new(rect.max.x - 102.0, rect.min.y + 4.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 118.0),
     );
     let over_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p));
 
@@ -720,15 +721,17 @@ pub fn show_3d_viewport(
     // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo
     let _ = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas);
 
+    let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 104.0).max(rect.min.x + 80.0), rect.max.y));
+    let hud_painter = painter.with_clip_rect(hud_clip);
     let badge_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0);
-    painter.text(
+    hud_painter.text(
         badge_pos,
         Align2::LEFT_TOP,
         format!(
-            "VISTA 3D{} · Plegado {:.0}% ({:.0}°) · {} caras",
+            "VISTA 3D{} · {:.0}° ({:.0}%) · {} caras",
             if wireframe { " (WIRE)" } else { "" },
-            *fold_progress * 100.0,
             *fold_progress * 90.0,
+            *fold_progress * 100.0,
             mesh_3d.folded_count
         ),
         FontId::proportional(12.0),
@@ -739,7 +742,7 @@ pub fn show_3d_viewport(
         },
     );
     if let Some(banner) = pick_banner {
-        painter.text(
+        hud_painter.text(
             Pos2::new(rect.min.x + 12.0, rect.min.y + 28.0),
             Align2::LEFT_TOP,
             banner,
@@ -751,7 +754,7 @@ pub fn show_3d_viewport(
             },
         );
     } else if let Some(lbl) = support_label {
-        painter.text(
+        hud_painter.text(
             Pos2::new(rect.min.x + 12.0, rect.min.y + 27.0),
             Align2::LEFT_TOP,
             format!("Apoyo en superficie: {lbl}"),
@@ -840,31 +843,80 @@ pub fn show_3d_viewport(
 
     bar_ui.label(RichText::new("Montaje").size(11.5).strong().color(bar_muted));
 
-    let pct_width = 76.0_f32;
-    let slider_w = (bar_ui.available_width() - pct_width - 8.0).max(60.0);
+    // Step -5° button
+    let step_btn = |ui: &mut Ui, lbl: &str, tip: &str| -> bool {
+        let b = egui::Button::new(RichText::new(lbl).size(10.5).strong().color(Color32::WHITE))
+            .fill(Color32::from_rgb(0x33, 0x41, 0x55))
+            .corner_radius(4.0)
+            .min_size(egui::vec2(26.0, 24.0));
+        ui.add(b).on_hover_text(tip).clicked()
+    };
+    if step_btn(&mut bar_ui, "-5°", "Retroceder 5°") {
+        *fold_animating = false;
+        let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 - 5.0).clamp(0.0, 180.0);
+        *fold_progress = deg / 90.0;
+    }
+
+    let right_controls_w = 136.0_f32;
+    let slider_w = (bar_ui.available_width() - right_controls_w).max(52.0);
     bar_ui.spacing_mut().slider_width = slider_w;
-    let slider_resp = bar_ui.add(
-        egui::Slider::new(fold_progress, 0.0..=1.0)
-            .show_value(false)
-            .trailing_fill(true),
-    );
+    let mut deg_val = (*fold_progress * 90.0).clamp(0.0, 180.0);
+    let mut slider = egui::Slider::new(&mut deg_val, 0.0..=180.0)
+        .show_value(false)
+        .trailing_fill(true);
+    if *fold_step_5deg {
+        slider = slider.step_by(5.0);
+    }
+    let slider_resp = bar_ui.add(slider);
     if slider_resp.changed() || slider_resp.dragged() {
         *fold_animating = false;
+        if *fold_step_5deg {
+            deg_val = (deg_val / 5.0).round() * 5.0;
+        }
+        *fold_progress = (deg_val / 90.0).clamp(0.0, 2.0);
+    }
+
+    if step_btn(&mut bar_ui, "+5°", "Avanzar 5°") {
+        *fold_animating = false;
+        let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0 + 5.0).clamp(0.0, 180.0);
+        *fold_progress = deg / 90.0;
+    }
+
+    // 5° snap toggle
+    let snap_btn = egui::Button::new(
+        RichText::new("5°")
+            .size(10.5)
+            .strong()
+            .color(Color32::WHITE),
+    )
+    .fill(if *fold_step_5deg {
+        Color32::from_rgb(0x02, 0x84, 0xc7)
+    } else {
+        Color32::from_rgb(0x33, 0x41, 0x55)
+    })
+    .corner_radius(4.0)
+    .min_size(egui::vec2(26.0, 24.0));
+    if bar_ui
+        .add(snap_btn)
+        .on_hover_text("Activar/desactivar ajuste de 5° en 5° en el slider")
+        .clicked()
+    {
+        *fold_step_5deg = !*fold_step_5deg;
+        if *fold_step_5deg {
+            let deg = ((*fold_progress * 90.0 / 5.0).round() * 5.0).clamp(0.0, 180.0);
+            *fold_progress = deg / 90.0;
+        }
     }
 
     bar_ui.allocate_ui_with_layout(
-        egui::vec2(pct_width, 24.0),
+        egui::vec2(46.0, 24.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             ui.label(
-                RichText::new(format!(
-                    "{:.0}% ({:.0}°)",
-                    *fold_progress * 100.0,
-                    *fold_progress * 90.0
-                ))
-                .size(11.5)
-                .strong()
-                .color(bar_text),
+                RichText::new(format!("{:.0}°", *fold_progress * 90.0))
+                    .size(11.5)
+                    .strong()
+                    .color(bar_text),
             );
         },
     );

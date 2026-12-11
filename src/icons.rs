@@ -456,6 +456,9 @@ pub fn draw_tool_icon(painter: &Painter, rect: Rect, tool: Tool, col: Color32) {
         Tool::View3D => {
             draw_3d_card_icon(painter, rect, col);
         }
+        Tool::Texture => {
+            draw_texture_card_icon(painter, rect, col);
+        }
     }
 }
 
@@ -1382,4 +1385,37 @@ pub fn draw_3d_card_icon(painter: &Painter, rect: Rect, col: Color32) {
     ] {
         painter.line_segment([a, b], s);
     }
+}
+
+/// Draws a crisp image + marker brush icon for the independent "Textura" card.
+pub fn draw_texture_card_icon(painter: &Painter, rect: Rect, col: Color32) {
+    let frame = rect.shrink2(EguiVec2::new(3.0, 2.0));
+    painter.rect_filled(
+        frame,
+        3.0,
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34),
+    );
+    painter.rect_stroke(frame, 3.0, Stroke::new(1.4_f32, col), egui::StrokeKind::Inside);
+
+    // Mountain / graphic silhouette inside
+    let p1 = Pos2::new(frame.min.x + 3.0, frame.max.y - 3.0);
+    let p2 = Pos2::new(frame.min.x + frame.width() * 0.36, frame.min.y + frame.height() * 0.44);
+    let p3 = Pos2::new(frame.min.x + frame.width() * 0.62, frame.max.y - 3.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![p1, p2, p3],
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110),
+        Stroke::NONE,
+    ));
+
+    // Sun / dot
+    painter.circle_filled(
+        Pos2::new(frame.max.x - frame.width() * 0.28, frame.min.y + frame.height() * 0.28),
+        2.5,
+        col,
+    );
+
+    // Marker stroke diagonal at bottom-right
+    let m0 = Pos2::new(frame.center().x + 2.0, frame.max.y - 4.0);
+    let m1 = Pos2::new(frame.max.x - 2.0, frame.center().y - 2.0);
+    painter.line_segment([m0, m1], Stroke::new(2.6_f32, Color32::from_rgb(0xf5, 0x9e, 0x0b)));
 }

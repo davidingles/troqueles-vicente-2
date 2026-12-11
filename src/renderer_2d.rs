@@ -225,6 +225,10 @@ pub fn collect_visible_auto_dims(
 
 pub struct ArtworkOverlay {
     pub texture: egui::TextureHandle,
+    pub tex_w: usize,
+    pub tex_h: usize,
+    pub pixels: Vec<u8>,
+    pub base_pixels: Vec<u8>,
     pub center: Vec2,
     pub width_mm: f64,
     pub height_mm: f64,
@@ -257,6 +261,17 @@ impl ArtworkOverlay {
         ]
     }
 
+    /// Returns the 4 mid-edge handles `[Top, Right, Bottom, Left]` in world space for non-proportional scaling.
+    pub fn world_edge_mids(&self) -> [Vec2; 4] {
+        let c = self.world_corners();
+        [
+            (c[0] + c[1]) * 0.5, // Top
+            (c[1] + c[2]) * 0.5, // Right
+            (c[2] + c[3]) * 0.5, // Bottom
+            (c[3] + c[0]) * 0.5, // Left
+        ]
+    }
+
     /// World-space position of the top rotation handle above the artwork rectangle.
     pub fn rotate_handle_world(&self, zoom: f64) -> Vec2 {
         let hh = self.height_mm * 0.5 + 22.0 / zoom.max(0.05);
@@ -264,13 +279,121 @@ impl ArtworkOverlay {
         Vec2::new(self.center.x - hh * s, self.center.y + hh * c)
     }
 
-    /// True if world point `p` lies inside the rotated artwork rectangle.
-    pub fn contains_world(&self, p: Vec2) -> bool {
+    /// Converts a world-space point into local artwork coordinates `(lx, ly)` in mm.
+    pub fn world_to_local(&self, p: Vec2) -> Vec2 {
         let d = p - self.center;
         let (s, c) = (-self.rotation_deg).to_radians().sin_cos();
-        let lx = d.x * c - d.y * s;
-        let ly = d.x * s + d.y * c;
-        lx.abs() <= self.width_mm * 0.5 && ly.abs() <= self.height_mm * 0.5
+        Vec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
+    }
+
+    /// True if world point `p` lies inside the rotated artwork rectangle.
+    pub fn contains_world(&self, p: Vec2) -> bool {
+        let l = self.world_to_local(p);
+        l.x.abs() <= self.width_mm * 0.5 && l.y.abs() <= self.height_mm * 0.5
+    }
+
+    /// Maps a world-space point into pixel coordinates `(px, py)` inside `[1..tex_w-1, 1..tex_h-1]`.
+    fn world_to_pixel(&self, p: Vec2) -> (f64, f64) {
+        let l = self.world_to_local(p);
+        let mut u = l.x / self.width_mm.max(1e-6) + 0.5;
+        let mut v = 0.5 - l.y / self.height_mm.max(1e-6);
+        if self.flip_x {
+            u = 1.0 - u;
+        }
+        if self.flip_y {
+            v = 1.0 - v;
+        }
+        let inner_w = (self.tex_w.saturating_sub(2)).max(1) as f64;
+        let inner_h = (self.tex_h.saturating_sub(2)).max(1) as f64;
+        (1.0 + u * inner_w, 1.0 + v * inner_h)
+    }
+
+    /// Paints a smooth anti-aliased freehand marker capsule between `a_world` and `b_world`
+    /// directly into the RGBA texture buffer and uploads to GPU.
+    pub fn paint_stroke_world(
+        &mut self,
+        a_world: Vec2,
+        b_world: Vec2,
+        rgba: [u8; 4],
+        radius_mm: f64,
+        erase: bool,
+    ) -> bool {
+        if self.tex_w < 3 || self.tex_h < 3 {
+            return false;
+        }
+        let (ax, ay) = self.world_to_pixel(a_world);
+        let (bx, by) = self.world_to_pixel(b_world);
+        let px_per_mm_x = (self.tex_w - 2) as f64 / self.width_mm.max(1.0);
+        let px_per_mm_y = (self.tex_h - 2) as f64 / self.height_mm.max(1.0);
+        let r_px = (radius_mm * 0.5 * (px_per_mm_x + px_per_mm_y)).clamp(1.2, 80.0);
+
+        let min_x = ((ax.min(bx) - r_px - 1.0).floor() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let max_x = ((ax.max(bx) + r_px + 1.0).ceil() as i32).clamp(1, (self.tex_w - 2) as i32);
+        let min_y = ((ay.min(by) - r_px - 1.0).floor() as i32).clamp(1, (self.tex_h - 2) as i32);
+        let max_y = ((ay.max(by) + r_px + 1.0).ceil() as i32).clamp(1, (self.tex_h - 2) as i32);
+
+        if min_x > max_x || min_y > max_y {
+            return false;
+        }
+
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let mut modified = false;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let fx = px as f64 + 0.5;
+                let fy = py as f64 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((fx - ax) * dx + (fy - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = ax + dx * t;
+                let cy = ay + dy * t;
+                let dist = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt();
+                if dist <= r_px + 0.7 {
+                    let cov = (r_px + 0.7 - dist).clamp(0.0, 1.0);
+                    let off = (py as usize * self.tex_w + px as usize) * 4;
+                    if erase {
+                        // Restore original base_pixels smoothly
+                        for k in 0..4 {
+                            let cur = self.pixels[off + k] as f64;
+                            let base = self.base_pixels[off + k] as f64;
+                            self.pixels[off + k] = (cur + (base - cur) * cov).round().clamp(0.0, 255.0) as u8;
+                        }
+                    } else {
+                        let sa = (rgba[3] as f64 / 255.0) * cov;
+                        let da = self.pixels[off + 3] as f64 / 255.0;
+                        let out_a = sa + da * (1.0 - sa);
+                        if out_a > 1e-6 {
+                            for k in 0..3 {
+                                let sc = rgba[k] as f64;
+                                let dc = self.pixels[off + k] as f64;
+                                let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+                                self.pixels[off + k] = oc.round().clamp(0.0, 255.0) as u8;
+                            }
+                            self.pixels[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    modified = true;
+                }
+            }
+        }
+
+        if modified {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
+            self.texture.set(color_img, egui::TextureOptions::LINEAR);
+        }
+        modified
+    }
+
+    /// Clears all hand-drawn marker strokes, restoring the base image (or blank transparent canvas).
+    pub fn clear_drawing(&mut self) {
+        self.pixels = self.base_pixels.clone();
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
+        self.texture.set(color_img, egui::TextureOptions::LINEAR);
     }
 }
 
@@ -314,8 +437,8 @@ pub fn draw_artwork_overlay(
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// Draws interactive 2D canvas handles (border, 4 corner scale squares, and top rotation knob)
-/// to move, scale, and rotate the texture directly over the dieline.
+/// Draws interactive 2D canvas handles (border, 4 corner + 4 side scale squares, and top rotation knob)
+/// to move, scale (free or proportional), and rotate the texture directly over the dieline.
 pub fn draw_artwork_handles(
     painter: &Painter,
     canvas_rect: Rect,
@@ -337,19 +460,32 @@ pub fn draw_artwork_handles(
         cam.world_to_screen(canvas_rect, corners[2]),
         cam.world_to_screen(canvas_rect, corners[3]),
     ];
+    let mids = art.world_edge_mids();
+    let sm: [Pos2; 4] = [
+        cam.world_to_screen(canvas_rect, mids[0]),
+        cam.world_to_screen(canvas_rect, mids[1]),
+        cam.world_to_screen(canvas_rect, mids[2]),
+        cam.world_to_screen(canvas_rect, mids[3]),
+    ];
     let accent = Color32::from_rgb(0xa7, 0x8b, 0xfa);
     let stroke = Stroke::new(1.5_f32, accent);
     for i in 0..4 {
         p.line_segment([sc[i], sc[(i + 1) % 4]], stroke);
     }
-    // 4 corner scale handles
+    // 4 corner scale handles (free aspect ratio; Shift locks aspect ratio)
     for &pt in &sc {
         let r = Rect::from_center_size(pt, EguiVec2::splat(9.0));
         p.rect_filled(r, 1.5, Color32::WHITE);
         p.rect_stroke(r, 1.5, Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
     }
+    // 4 mid-edge handles for independent width/height scaling
+    for &pt in &sm {
+        let r = Rect::from_center_size(pt, EguiVec2::splat(7.5));
+        p.rect_filled(r, 1.5, Color32::from_rgb(0xe9, 0xd5, 0xff));
+        p.rect_stroke(r, 1.5, Stroke::new(1.3_f32, accent), egui::StrokeKind::Inside);
+    }
     // Top rotation handle
-    let top_mid = Pos2::new(0.5 * (sc[0].x + sc[1].x), 0.5 * (sc[0].y + sc[1].y));
+    let top_mid = sm[0];
     let rot_s = cam.world_to_screen(canvas_rect, art.rotate_handle_world(cam.zoom));
     p.line_segment([top_mid, rot_s], Stroke::new(1.4_f32, accent));
     p.circle_filled(rot_s, 6.0, accent);
