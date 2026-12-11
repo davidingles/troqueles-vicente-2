@@ -715,6 +715,7 @@ pub struct CadApp {
     pub manual_fold_enabled: bool,
     pub manual_fold_pts: Vec<Vec2>,
     pub base_fold_angles_pts: Vec<(Vec2, f64)>,
+    pub animation_cleared: bool,
     cached_mesh_3d: FoldedMesh3D,
     mesh_3d_key: u64,
 
@@ -924,6 +925,7 @@ impl Default for CadApp {
             manual_fold_enabled: false,
             manual_fold_pts: Vec::new(),
             base_fold_angles_pts: Vec::new(),
+            animation_cleared: false,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: u64::MAX,
             show_b1_modal: false,
@@ -8910,6 +8912,7 @@ public class MapiHelper {{\n\
         self.manual_fold_enabled = false;
         self.manual_fold_pts.clear();
         self.base_fold_angles_pts.clear();
+        self.animation_cleared = false;
     }
 
     fn resolve_base_fold_angles(&self) -> Vec<(usize, f64)> {
@@ -8970,6 +8973,7 @@ public class MapiHelper {{\n\
         match self.fold_pick_mode {
             FoldPickMode::None => {}
             FoldPickMode::FoldOrder => {
+                self.animation_cleared = false;
                 if let Some(pos) = self
                     .fold_order_pts
                     .iter()
@@ -8992,6 +8996,7 @@ public class MapiHelper {{\n\
                 }
             }
             FoldPickMode::NegativeFold => {
+                self.animation_cleared = false;
                 if let Some(pos) = self
                     .negative_fold_pts
                     .iter()
@@ -9008,6 +9013,7 @@ public class MapiHelper {{\n\
                 }
             }
             FoldPickMode::ManualFold => {
+                self.animation_cleared = false;
                 self.manual_fold_enabled = true;
                 if let Some(pos) = self
                     .manual_fold_pts
@@ -9064,7 +9070,9 @@ public class MapiHelper {{\n\
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
-        let manual_ids_vec = if self.manual_fold_enabled {
+        let manual_ids_vec = if self.animation_cleared {
+            Some(Vec::new())
+        } else if self.manual_fold_enabled {
             Some(self.resolve_face_pts(&self.manual_fold_pts))
         } else {
             None
@@ -14180,63 +14188,21 @@ impl eframe::App for CadApp {
                                 self.status = "Doblado manual desactivado: se doblan todas las áreas.".into();
                             }
 
-                            // Resetear / borrar la animación de doblado:
-                            // Si ya tiene una posición plegada (>0%), congela esa pose como posición inicial (0%)
-                            // de la nueva animación. Si ya está en 0%, borra también la pose congelada (plano 0°).
+                            // Resetear / borrar toda la animación: deja el 3D completamente desplegado (abierto) y sin ninguna animación
                             if opt_action_btn(ui, "Reset animación", Color32::from_rgb(0xef, 0x44, 0x44)) {
-                                if self.fold_progress > 1e-6 {
-                                    let support_root = self.effective_support_face_id();
-                                    let ord_ids = self.resolve_face_pts(&self.fold_order_pts);
-                                    let neg_ids = self.resolve_face_pts(&self.negative_fold_pts);
-                                    let man_ids = if self.manual_fold_enabled {
-                                        Some(self.resolve_face_pts(&self.manual_fold_pts))
-                                    } else {
-                                        None
-                                    };
-                                    let prev_base = self.resolve_base_fold_angles();
-                                    let current_angles = fold_3d::compute_current_face_angles(
-                                        &self.planar,
-                                        self.fold_progress,
-                                        fold_3d::FoldOptions {
-                                            root_face_id: support_root,
-                                            fold_order: &ord_ids,
-                                            negative_faces: &neg_ids,
-                                            manual_faces: man_ids.as_deref(),
-                                            base_angles_rad: &prev_base,
-                                            artwork: None,
-                                        },
-                                    );
-                                    self.base_fold_angles_pts = current_angles
-                                        .into_iter()
-                                        .filter_map(|(fid, ang)| {
-                                            self.planar.faces.get(fid).map(|f| (f.centroid, ang))
-                                        })
-                                        .collect();
-                                    self.fold_order_pts.clear();
-                                    self.negative_fold_pts.clear();
-                                    self.manual_fold_enabled = false;
-                                    self.manual_fold_pts.clear();
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.fold_animating = false;
-                                    self.fold_progress = 0.0;
-                                    if self.view_mode != ViewMode::Mode2D {
-                                        self.ensure_mesh_3d();
-                                    }
-                                    self.status = "Animación reseteada: la posición actual queda como inicio (0%) de la nueva animación. (Pulsa de nuevo en 0% para dejarlo plano.)".into();
-                                } else {
-                                    self.base_fold_angles_pts.clear();
-                                    self.fold_order_pts.clear();
-                                    self.negative_fold_pts.clear();
-                                    self.manual_fold_enabled = false;
-                                    self.manual_fold_pts.clear();
-                                    self.fold_pick_mode = FoldPickMode::None;
-                                    self.fold_animating = false;
-                                    self.fold_progress = 0.0;
-                                    if self.view_mode != ViewMode::Mode2D {
-                                        self.ensure_mesh_3d();
-                                    }
-                                    self.status = "Animación borrada por completo (troquel plano a 0%).".into();
+                                self.animation_cleared = true;
+                                self.base_fold_angles_pts.clear();
+                                self.fold_order_pts.clear();
+                                self.negative_fold_pts.clear();
+                                self.manual_fold_enabled = false;
+                                self.manual_fold_pts.clear();
+                                self.fold_pick_mode = FoldPickMode::None;
+                                self.fold_animating = false;
+                                self.fold_progress = 0.0;
+                                if self.view_mode != ViewMode::Mode2D {
+                                    self.ensure_mesh_3d();
                                 }
+                                self.status = "Animación borrada: el 3D queda completamente desplegado y sin animación.".into();
                             }
 
                             ui.separator();
